@@ -496,7 +496,7 @@ process.stdin.on('end', () => {
   }
 });
 
-test('OMP extension registers perch and board tools with strict: false so OMP does not auto-enforce strict schema', async () => {
+test('OMP extension registers perch and board tools with strict: false and nullable optional params', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'perch-omp-strict-'));
   try {
     const h = createHarness(dir);
@@ -506,7 +506,145 @@ test('OMP extension registers perch and board tools with strict: false so OMP do
     assert.ok(perch, 'perch tool must be registered');
     assert.equal(board.strict, false, 'board tool must explicitly set strict: false because OMP enables strict mode unless strict === false');
     assert.equal(perch.strict, false, 'perch tool must explicitly set strict: false because OMP enables strict mode unless strict === false');
+    for (const [toolName, tool] of [['board', board], ['perch', perch]]) {
+      for (const [key, def] of Object.entries(tool.parameters)) {
+        if (!key.endsWith('?')) continue;
+        assert.match(String(def), /\|\s*null\b/, `${toolName} optional param "${key}" must allow null for strict-defaulting Responses API gateways`);
+      }
+    }
   } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('OMP perch and board treat null optional params as omitted and keep native side-pane default in TUI mode', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'perch-omp-null-params-'));
+  const bin = join(dir, 'fake-perch');
+  const logPath = join(dir, 'calls.jsonl');
+  const sessionFile = join(dir, 'root-session.jsonl');
+  const nativeScript = `#!${process.execPath}
+const { appendFileSync, existsSync, writeFileSync } = require('node:fs');
+const args = process.argv.slice(2);
+const log = process.env.PERCH_FIXTURE_LOG;
+const marker = process.env.PERCH_NATIVE_MARKER;
+const chunks = [];
+process.stdin.on('data', chunk => chunks.push(chunk));
+process.stdin.on('end', () => {
+  const stdin = Buffer.concat(chunks).toString('utf8');
+  if (log) appendFileSync(log, JSON.stringify({ args, stdin }) + '\\n');
+  const cmd = args[0];
+  if (cmd === 'list') {
+    const rows = existsSync(marker)
+      ? [{ id: 'omp:33333333-3333-4333-8333-333333333333', provider: 'omp', kind: 'session', status: 'idle', cwd: process.env.PERCH_TEST_CWD, send: true }]
+      : [];
+    console.log(JSON.stringify(rows));
+    return;
+  }
+  if (cmd === 'start') {
+    writeFileSync(marker, 'started');
+    console.log(JSON.stringify({ provider: args[1], mode: 'native', pane: { backend: 'tern', id: '99999' } }));
+    return;
+  }
+  if (cmd === 'send') {
+    console.log(JSON.stringify({ accepted: true }));
+    return;
+  }
+  if (cmd === 'wait') {
+    console.log(JSON.stringify({ id: args[1], status: 'completed' }));
+    return;
+  }
+  if (cmd === 'history') {
+    console.log(JSON.stringify([{ role: 'assistant', text: 'Done.' }]));
+    return;
+  }
+  console.log(JSON.stringify({ ok: true }));
+});
+`;
+  const previous = {
+    PERCH_BIN: process.env.PERCH_BIN,
+    PERCH_FIXTURE_LOG: process.env.PERCH_FIXTURE_LOG,
+    PERCH_NATIVE_MARKER: process.env.PERCH_NATIVE_MARKER,
+    PERCH_TEST_CWD: process.env.PERCH_TEST_CWD,
+    PERCH_HEARTBEAT_MS: process.env.PERCH_HEARTBEAT_MS,
+  };
+  await writeFile(bin, nativeScript);
+  await chmod(bin, 0o700);
+  await writeFile(sessionFile, '');
+  process.env.PERCH_BIN = bin;
+  process.env.PERCH_FIXTURE_LOG = logPath;
+  process.env.PERCH_NATIVE_MARKER = join(dir, 'started');
+  process.env.PERCH_TEST_CWD = dir;
+  process.env.PERCH_HEARTBEAT_MS = '0';
+
+  const h = createHarness(dir);
+  h.ctx.mode = 'tui';
+  h.ctx.sessionManager.getSessionFile = () => sessionFile;
+  try {
+    const board = h.tools.get('board');
+    const perch = h.tools.get('perch');
+
+    const created = await board.execute('b-null', {
+      op: 'create',
+      item: null,
+      parentId: null,
+      decision: null,
+      title: 'Nullable params check',
+      description: 'Verify board accepts null for all unused optional fields.',
+      criteria: 'Item created cleanly.',
+      text: null,
+      worker: null,
+      role: null,
+      target: null,
+      revision: null,
+      source: null,
+      items: null,
+      priority: null,
+      handoff: null,
+      task: null,
+      phase: null,
+    }, undefined, undefined, h.ctx);
+    assert.ok(created.details.item.id, 'board create with null optional fields must succeed');
+
+    const started = await perch.execute('p-null', {
+      op: 'start',
+      role: null,
+      provider: 'omp',
+      id: null,
+      name: 'null-worker',
+      owned: null,
+      native: null,
+      cwd: null,
+      model: null,
+      executable: null,
+      pane: null,
+      workspace: null,
+      tab: null,
+      prompt: 'Run read-only check',
+      text: null,
+      item: null,
+      boardRole: null,
+      notify: false,
+      heartbeatSeconds: null,
+      timeout: null,
+      limit: null,
+      all: null,
+    }, undefined, undefined, h.ctx);
+
+    assert.equal(started.details.mode, 'native', 'native: null in TUI mode must fall back to default native side pane');
+    assert.equal(started.details.id, 'omp:33333333-3333-4333-8333-333333333333');
+    const calls = (await readFile(logPath, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+    const startCall = calls.find(c => c.args[0] === 'start');
+    assert.ok(startCall, 'start CLI call must be recorded');
+    assert.ok(startCall.args.includes('--native'), 'start must include --native');
+    assert.ok(!startCall.args.includes('--executable'), 'start must not pass --executable');
+    assert.ok(!startCall.args.includes('--workspace'), 'start must not pass --workspace');
+    assert.ok(!startCall.args.includes('--tab'), 'start must not pass --tab');
+  } finally {
+    await h.handlers.get('session_shutdown')?.({}, h.ctx).catch(() => {});
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
     await rm(dir, { recursive: true, force: true });
   }
 });
