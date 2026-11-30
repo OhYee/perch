@@ -1740,6 +1740,13 @@ export default function (pi: ExtensionAPI) {
 
   if (!isManagedWorker && typeof anyPi.registerTool === 'function' && typeof anyPi.arktype === 'function') {
     const type = anyPi.arktype;
+    const stripNullParams = <T extends Record<string, unknown>>(raw: T): T => {
+      const cleaned: Record<string, unknown> = {};
+      for (const [key, value] of Object.entries(raw)) {
+        if (value !== null && value !== undefined) cleaned[key] = value;
+      }
+      return cleaned as T;
+    };
 
     anyPi.registerTool({
       name: 'board',
@@ -1750,25 +1757,26 @@ export default function (pi: ExtensionAPI) {
       description: 'Inspect and update this root session’s shared work items and decisions.\nCommon ops & exact params:\n- snapshot: list items/decisions (optional item or decision ID for details)\n- create: title (<=80 chars), description, criteria (optional parentId)\n- edit: item, optional title/description/criteria/priority\n- assign: item, worker, role ("execute" | "review")\n- progress: item, text (set handoff=true for durable findings/blockers/next steps)\n- submit / approve / release / cancel: item, text\n- reject: item, target ("same" | "pool"), text\n- decide: title, text (optional items[]) — NOTE: decision body uses "text", NOT "decision"!\n- note_decision: decision (ID), revision, text\n- replace: decision (ID), revision, title, text (optional items[])',
       parameters: type({
         op: 'string > 0',
-        'item?': 'string',
+        'item?': 'string | null',
         'parentId?': 'string | null',
-        'decision?': 'string',
-        'title?': 'string',
-        'description?': 'string',
-        'criteria?': 'string',
-        'text?': 'string',
-        'worker?': 'string',
-        'role?': "'execute' | 'review'",
-        'target?': "'same' | 'pool'",
-        'revision?': 'number',
-        'source?': 'string',
-        'items?': 'string[]',
-        'priority?': 'number',
-        'handoff?': 'boolean',
-        'task?': 'string',
-        'phase?': 'string',
+        'decision?': 'string | null',
+        'title?': 'string | null',
+        'description?': 'string | null',
+        'criteria?': 'string | null',
+        'text?': 'string | null',
+        'worker?': 'string | null',
+        'role?': "'execute' | 'review' | null",
+        'target?': "'same' | 'pool' | null",
+        'revision?': 'number | null',
+        'source?': 'string | null',
+        'items?': 'string[] | null',
+        'priority?': 'number | null',
+        'handoff?': 'boolean | null',
+        'task?': 'string | null',
+        'phase?': 'string | null',
       }),
-      async execute(_id: string, params: Record<string, unknown>, _signal: AbortSignal | undefined, _update: unknown, ctx: ExtensionContext) {
+      async execute(_id: string, rawParams: Record<string, unknown>, _signal: AbortSignal | undefined, _update: unknown, ctx: ExtensionContext) {
+        const params = stripNullParams(rawParams);
         const root = rootSession(ctx as unknown as SessionContext);
         if (params.op === 'todos' || params.op === 'promote') {
           if (isSubAgent(ctx)) throw new Error('Only the main session can access its native todos.');
@@ -1816,29 +1824,30 @@ export default function (pi: ExtensionAPI) {
       description: 'Delegate work to Perch worker agents (agy, omp, codex, claude). Common ops:\n1) start: pass role (from perch.roles) or provider, short name, and prompt (optional item+boardRole for session board).\n2) send: reuse an existing worker by short name OR session id — if the worker stopped/closed, send automatically resumes its conversation and delivers text!\n3) list: inspect owned workers (including recently stopped resumable workers).\n4) history: read a worker\'s replies by name or id.\n5) close: close a finished worker by name or id.\nAlways rely on automatic [Perch async update] notifications instead of waiting/polling loops.',
       parameters: type({
         op: "'list' | 'start' | 'send' | 'wait' | 'history' | 'resume' | 'close'",
-        'role?': 'string > 0',
-        'provider?': "'omp' | 'codex' | 'claude' | 'agy'",
-        'id?': 'string > 0',
-        'name?': 'string > 0',
-        'owned?': 'boolean',
-        'native?': 'boolean',
-        'cwd?': 'string > 0',
-        'model?': 'string > 0',
-        'executable?': 'string > 0',
-        'pane?': "'right' | 'tern' | 'tmux' | 'herdr'",
-        'workspace?': 'string > 0',
-        'tab?': 'string > 0',
-        'prompt?': 'string > 0',
-        'text?': 'string > 0',
-        'item?': 'string > 0',
-        'boardRole?': "'execute' | 'review'",
-        'notify?': 'boolean',
-        'heartbeatSeconds?': 'number',
-        'timeout?': 'number',
-        'limit?': 'number',
-        'all?': 'boolean',
+        'role?': 'string | null',
+        'provider?': "'omp' | 'codex' | 'claude' | 'agy' | null",
+        'id?': 'string | null',
+        'name?': 'string | null',
+        'owned?': 'boolean | null',
+        'native?': 'boolean | null',
+        'cwd?': 'string | null',
+        'model?': 'string | null',
+        'executable?': 'string | null',
+        'pane?': "'right' | 'tern' | 'tmux' | 'herdr' | null",
+        'workspace?': 'string | null',
+        'tab?': 'string | null',
+        'prompt?': 'string | null',
+        'text?': 'string | null',
+        'item?': 'string | null',
+        'boardRole?': "'execute' | 'review' | null",
+        'notify?': 'boolean | null',
+        'heartbeatSeconds?': 'number | null',
+        'timeout?': 'number | null',
+        'limit?': 'number | null',
+        'all?': 'boolean | null',
       }),
-      async execute(_toolCallId: string, params: PerchToolParams, signal: AbortSignal | undefined, _update: unknown, ctx: ExtensionContext) {
+      async execute(_toolCallId: string, rawParams: PerchToolParams, signal: AbortSignal | undefined, _update: unknown, ctx: ExtensionContext) {
+        const params = stripNullParams(rawParams as Record<string, unknown>) as PerchToolParams;
         if (isSubAgent(ctx)) {
           throw new Error('perch tool is only available in the main orchestrator session, not inside subagents.');
         }
