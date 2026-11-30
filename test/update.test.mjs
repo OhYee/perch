@@ -394,3 +394,109 @@ test('rejects a global npm link into a source checkout', async t => {
   assert.equal(await readFile(join(source, 'cli.mjs'), 'utf8'), 'linked source');
   assert.equal((await lstat(join(prefix, 'lib', 'node_modules', 'perch'))).isSymbolicLink(), true);
 });
+
+test('falls back to github.com /releases/latest when GitHub API returns 403 or 429 for stable updates', async t => {
+  const { entry } = await fixture(t);
+  const contents = Buffer.from('rate-limited stable executable');
+  const manifest = `${sha256(contents)}  perch.mjs\n`;
+  for (const status of [403, 429]) {
+    const calls = [];
+    const fetch = async (input, opts) => {
+      const url = new URL(input);
+      calls.push(url.href);
+      assert.equal(opts.redirect, 'manual');
+      if (url.hostname === 'api.github.com') return new Response('rate limit exceeded', { status });
+      assert.equal(url.hostname, 'github.com');
+      if (url.pathname === `/${repository}/releases/latest`) {
+        return new Response(null, { status: 302, headers: { location: `https://github.com/${repository}/releases/tag/v1.2.0` } });
+      }
+      if (url.pathname === `/${repository}/releases/download/v1.2.0/SHA256SUMS.txt`) return new Response(manifest);
+      if (url.pathname === `/${repository}/releases/download/v1.2.0/perch.mjs`) return new Response(contents);
+      throw Error(`unexpected URL: ${url.href}`);
+    };
+    assert.deepEqual(await runUpdate(options({ version: '1.0.0', check: true }), { fetch }), {
+      current: '1.0.0', latest: '1.2.0', status: 'available',
+    });
+    assert.deepEqual(calls, [
+      `https://api.github.com/repos/${repository}/releases?per_page=30&page=1`,
+      `https://github.com/${repository}/releases/latest`,
+    ]);
+  }
+  const fetchUpdate = async (input, opts) => {
+    const url = new URL(input);
+    assert.equal(opts.redirect, 'manual');
+    if (url.hostname === 'api.github.com') return new Response('rate limit exceeded', { status: 403 });
+    if (url.pathname === `/${repository}/releases/latest`) {
+      return new Response(null, { status: 302, headers: { location: `https://github.com/${repository}/releases/tag/v1.2.0` } });
+    }
+    if (url.pathname === `/${repository}/releases/download/v1.2.0/SHA256SUMS.txt`) return new Response(manifest);
+    if (url.pathname === `/${repository}/releases/download/v1.2.0/perch.mjs`) return new Response(contents);
+    throw Error(`unexpected URL: ${url.href}`);
+  };
+  assert.deepEqual(await runUpdate(options({ version: '1.0.0', check: false, entry }), { fetch: fetchUpdate }), {
+    current: '1.0.0', latest: '1.2.0', status: 'updated',
+  });
+  assert.equal(await readFile(entry, 'utf8'), 'rate-limited stable executable');
+});
+
+test('handles missing stable release and untrusted redirects on /releases/latest fallback', async () => {
+  const noStableFetch = async input => {
+    const url = new URL(input);
+    if (url.hostname === 'api.github.com') return new Response('rate limit exceeded', { status: 403 });
+    return new Response(null, { status: 302, headers: { location: `https://github.com/${repository}/releases` } });
+  };
+  await assert.rejects(runUpdate(options({ check: true }), { fetch: noStableFetch }), /--beta/);
+
+  for (const location of [
+    'https://evil.example/fixture/project/releases/tag/v1.2.0',
+    'https://github.com/other/project/releases/tag/v1.2.0',
+    `https://github.com/${repository}/releases/tag/v1.2.0-beta-aaaaaaaaaaaa`,
+  ]) {
+    const badFetch = async input => {
+      const url = new URL(input);
+      if (url.hostname === 'api.github.com') return new Response('rate limit exceeded', { status: 403 });
+      return new Response(null, { status: 302, headers: { location } });
+    };
+    await assert.rejects(runUpdate(options({ check: true }), { fetch: badFetch }), /release/i);
+  }
+});
+
+test('falls back to github.com /releases.atom when GitHub API returns 403 for beta updates', async t => {
+  const { entry } = await fixture(t);
+  const contents = Buffer.from('rate-limited beta executable');
+  const manifest = `${sha256(contents)}  perch.mjs\n`;
+  const atom = `<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <updated>2026-02-02T00:00:00Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/${repository}/releases/tag/v2.0.0-beta-000000000000"/>
+  </entry>
+  <entry>
+    <updated>2026-02-01T00:00:00Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/${repository}/releases/tag/v2.0.0-beta-ffffffffffff"/>
+  </entry>
+  <entry>
+    <updated>2026-01-15T00:00:00Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/${repository}/releases/tag/v1.9.0"/>
+  </entry>
+</feed>`;
+  const fetch = async (input, opts) => {
+    const url = new URL(input);
+    assert.equal(opts.redirect, 'manual');
+    if (url.hostname === 'api.github.com') return new Response('rate limit exceeded', { status: 403 });
+    assert.equal(url.hostname, 'github.com');
+    if (url.pathname === `/${repository}/releases.atom`) return new Response(atom, { status: 200 });
+    if (url.pathname === `/${repository}/releases/download/v2.0.0-beta-000000000000/SHA256SUMS.txt`) return new Response(manifest);
+    if (url.pathname === `/${repository}/releases/download/v2.0.0-beta-000000000000/perch.mjs`) return new Response(contents);
+    throw Error(`unexpected URL: ${url.href}`);
+  };
+  assert.deepEqual(
+    await runUpdate(options({ version: '2.0.0-beta-ffffffffffff', beta: true, check: true }), { fetch }),
+    { current: '2.0.0-beta-ffffffffffff', latest: '2.0.0-beta-000000000000', status: 'available' },
+  );
+  assert.deepEqual(
+    await runUpdate(options({ version: '2.0.0-beta-ffffffffffff', beta: true, check: false, entry }), { fetch }),
+    { current: '2.0.0-beta-ffffffffffff', latest: '2.0.0-beta-000000000000', status: 'updated' },
+  );
+  assert.equal(await readFile(entry, 'utf8'), 'rate-limited beta executable');
+});

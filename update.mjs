@@ -93,34 +93,23 @@ async function readBody(response, limit) {
   return Buffer.concat(chunks, size);
 }
 
-async function latestRelease(fetch, repository, allowBeta, currentVersion, current) {
-  const releases = [];
-  const tags = new Set();
-  let complete = false;
-  for (let page = 1; page <= 100; page++) {
-    const url = `https://api.github.com/repos/${repository}/releases?per_page=${releasesPerPage}&page=${page}`;
-    const response = await request(fetch, url, { 'User-Agent': 'perch-updater', Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' });
-    if (response.status !== 200) throw Error(`GitHub releases request failed (HTTP ${response.status})`);
-    let pageReleases;
-    try { pageReleases = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(await readBody(response, maxReleaseMetadata))); }
-    catch { throw Error('Invalid GitHub release response'); }
-    if (!Array.isArray(pageReleases) || pageReleases.length > releasesPerPage) throw Error('Invalid GitHub release response');
-    for (const release of pageReleases) {
-      if (!release || release.draft !== false || typeof release.tag_name !== 'string' || !release.tag_name.startsWith('v')) continue;
-      const latest = release.tag_name.slice(1);
-      let parsed;
-      try { parsed = parseVersion(latest); } catch { continue; }
-      if (release.prerelease !== Boolean(parsed.beta)) continue;
-      if (tags.has(release.tag_name)) throw Error('Duplicate GitHub release tag');
-      tags.add(release.tag_name);
-      const published = typeof release.published_at === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(release.published_at)
-        ? Date.parse(release.published_at) : NaN;
-      if (!Number.isFinite(published) || new Date(published).toISOString() !== release.published_at.replace(/Z$/, '.000Z')) throw Error('Invalid GitHub release publication time');
-      releases.push({ release, latest, parsed, published });
-    }
-    if (pageReleases.length < releasesPerPage) { complete = true; break; }
+function parsePublishedTime(value) {
+  const published = typeof value === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(value)
+    ? Date.parse(value) : NaN;
+  if (!Number.isFinite(published) || new Date(published).toISOString() !== value.replace(/Z$/, '.000Z')) {
+    throw Error('Invalid GitHub release publication time');
   }
-  if (!complete) throw Error('Too many GitHub release pages to determine the latest release safely');
+  return published;
+}
+
+function repoPathMatch(parts, repository, expectedTail) {
+  const expected = [...repository.split('/'), ...expectedTail];
+  return parts.length === expected.length && parts.every((part, i) => (
+    i < 2 ? part.toLowerCase() === expected[i].toLowerCase() : part === expected[i]
+  ));
+}
+
+function selectBestRelease(releases, allowBeta, currentVersion, current) {
   let best, ambiguous = false;
   for (const candidate of releases) {
     if (candidate.parsed.beta && !allowBeta) continue;
@@ -145,21 +134,125 @@ async function latestRelease(fetch, repository, allowBeta, currentVersion, curre
   return { ...best, order };
 }
 
-function assetUrl(release, repository, tag, name, allowedNames) {
-  if (!Array.isArray(release.assets) || release.assets.length > 100) throw Error('Invalid release assets');
-  const seen = new Set();
-  let selected;
-  for (const asset of release.assets) {
-    if (!asset || typeof asset.name !== 'string' || !allowedNames.has(asset.name) || seen.has(asset.name)) throw Error('Invalid or duplicate release asset');
-    seen.add(asset.name);
-    if (asset.name === name) selected = asset;
+async function latestStableReleaseFromWeb(fetch, repository) {
+  const latestUrl = `https://github.com/${repository}/releases/latest`;
+  const response = await request(fetch, latestUrl, { 'User-Agent': 'perch-updater', Accept: 'text/html' });
+  await response.body?.cancel();
+  if (![301, 302, 303, 307, 308].includes(response.status)) {
+    throw Error(`GitHub releases request failed (HTTP ${response.status})`);
   }
-  if (!selected || selected.state !== 'uploaded' || typeof selected.browser_download_url !== 'string') throw Error(`Missing release asset ${name}`);
-  const url = secureUrl(selected.browser_download_url);
+  const location = response.headers.get('location');
+  if (!location || /[\x00-\x20\x7f]/.test(location)) throw Error('Invalid GitHub release redirect');
+  let target;
+  try { target = secureUrl(new URL(location, latestUrl).href); } catch { throw Error('Invalid GitHub release redirect'); }
+  if (target.hostname !== 'github.com' || target.search) throw Error('Untrusted GitHub release redirect');
+  let parts;
+  try { parts = target.pathname.split('/').slice(1).map(decodeURIComponent); } catch { throw Error('Invalid GitHub release redirect'); }
+  if (repoPathMatch(parts, repository, ['releases'])) {
+    throw Error('No published stable release found; use --beta to include beta releases');
+  }
+  if (parts.length !== 5 || !repoPathMatch(parts.slice(0, 4), repository, ['releases', 'tag'])) {
+    throw Error('Invalid GitHub release redirect');
+  }
+  const tag = parts[4];
+  if (!tag.startsWith('v')) throw Error('Invalid GitHub release tag');
+  const latest = tag.slice(1);
+  let parsed;
+  try { parsed = parseVersion(latest); } catch { throw Error('Invalid GitHub release tag'); }
+  if (parsed.beta) throw Error('Invalid GitHub stable release tag');
+  return [{ release: { tag_name: tag, assets: null }, latest, parsed, published: 0 }];
+}
+
+async function releasesFromAtom(fetch, repository) {
+  const feedUrl = `https://github.com/${repository}/releases.atom`;
+  const response = await request(fetch, feedUrl, { 'User-Agent': 'perch-updater', Accept: 'application/atom+xml, application/xml' });
+  if (response.status !== 200) throw Error(`GitHub releases request failed (HTTP ${response.status})`);
+  let xml;
+  try { xml = new TextDecoder('utf-8', { fatal: true }).decode(await readBody(response, maxReleaseMetadata)); }
+  catch { throw Error('Invalid GitHub release response'); }
+  if (!/<feed\b/.test(xml)) throw Error('Invalid GitHub release response');
+  const releases = [];
+  const tags = new Set();
+  for (const [, entry] of xml.matchAll(/<entry\b[^>]*>([\s\S]*?)<\/entry>/g)) {
+    const linkMatch = /<link\b[^>]*\bhref=(["'])([^"']+)\1[^>]*>/.exec(entry);
+    const updatedMatch = /<updated>([^<]+)<\/updated>/.exec(entry);
+    if (!linkMatch || !updatedMatch) continue;
+    let url;
+    try { url = secureUrl(linkMatch[2]); } catch { continue; }
+    if (url.hostname !== 'github.com' || url.search) continue;
+    let parts;
+    try { parts = url.pathname.split('/').slice(1).map(decodeURIComponent); } catch { continue; }
+    if (parts.length !== 5 || !repoPathMatch(parts.slice(0, 4), repository, ['releases', 'tag'])) continue;
+    const tag = parts[4];
+    if (!tag.startsWith('v')) continue;
+    const latest = tag.slice(1);
+    let parsed;
+    try { parsed = parseVersion(latest); } catch { continue; }
+    if (tags.has(tag)) throw Error('Duplicate GitHub release tag');
+    tags.add(tag);
+    const published = parsePublishedTime(updatedMatch[1].trim());
+    releases.push({ release: { tag_name: tag, assets: null }, latest, parsed, published });
+  }
+  return releases;
+}
+
+async function latestRelease(fetch, repository, allowBeta, currentVersion, current) {
+  const releases = [];
+  const tags = new Set();
+  let complete = false;
+  for (let page = 1; page <= 100; page++) {
+    const url = `https://api.github.com/repos/${repository}/releases?per_page=${releasesPerPage}&page=${page}`;
+    const response = await request(fetch, url, { 'User-Agent': 'perch-updater', Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' });
+    if (response.status === 403 || response.status === 429) {
+      await response.body?.cancel();
+      const fallback = allowBeta
+        ? await releasesFromAtom(fetch, repository)
+        : await latestStableReleaseFromWeb(fetch, repository);
+      return selectBestRelease(fallback, allowBeta, currentVersion, current);
+    }
+    if (response.status !== 200) throw Error(`GitHub releases request failed (HTTP ${response.status})`);
+    let pageReleases;
+    try { pageReleases = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(await readBody(response, maxReleaseMetadata))); }
+    catch { throw Error('Invalid GitHub release response'); }
+    if (!Array.isArray(pageReleases) || pageReleases.length > releasesPerPage) throw Error('Invalid GitHub release response');
+    for (const release of pageReleases) {
+      if (!release || release.draft !== false || typeof release.tag_name !== 'string' || !release.tag_name.startsWith('v')) continue;
+      const latest = release.tag_name.slice(1);
+      let parsed;
+      try { parsed = parseVersion(latest); } catch { continue; }
+      if (release.prerelease !== Boolean(parsed.beta)) continue;
+      if (tags.has(release.tag_name)) throw Error('Duplicate GitHub release tag');
+      tags.add(release.tag_name);
+      const published = parsePublishedTime(release.published_at);
+      releases.push({ release, latest, parsed, published });
+    }
+    if (pageReleases.length < releasesPerPage) { complete = true; break; }
+  }
+  if (!complete) throw Error('Too many GitHub release pages to determine the latest release safely');
+  return selectBestRelease(releases, allowBeta, currentVersion, current);
+}
+
+function assetUrl(release, repository, tag, name, allowedNames) {
+  if (!allowedNames.has(name)) throw Error(`Missing release asset ${name}`);
+  let rawUrl;
+  if (release.assets === null) {
+    rawUrl = `https://github.com/${repository}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(name)}`;
+  } else {
+    if (!Array.isArray(release.assets) || release.assets.length > 100) throw Error('Invalid release assets');
+    const seen = new Set();
+    let selected;
+    for (const asset of release.assets) {
+      if (!asset || typeof asset.name !== 'string' || !allowedNames.has(asset.name) || seen.has(asset.name)) throw Error('Invalid or duplicate release asset');
+      seen.add(asset.name);
+      if (asset.name === name) selected = asset;
+    }
+    if (!selected || selected.state !== 'uploaded' || typeof selected.browser_download_url !== 'string') throw Error(`Missing release asset ${name}`);
+    rawUrl = selected.browser_download_url;
+  }
+  const url = secureUrl(rawUrl);
   let parts;
   try { parts = url.pathname.split('/').slice(1).map(decodeURIComponent); } catch { throw Error('Invalid release asset URL'); }
-  const expected = [...repository.split('/'), 'releases', 'download', tag, name];
-  if (url.hostname !== 'github.com' || url.search || parts.length !== expected.length || parts.some((part, i) => i < 2 ? part.toLowerCase() !== expected[i].toLowerCase() : part !== expected[i])) {
+  if (url.hostname !== 'github.com' || url.search || !repoPathMatch(parts, repository, ['releases', 'download', tag, name])) {
     throw Error('Invalid release asset URL');
   }
   return url;
