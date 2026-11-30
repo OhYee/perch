@@ -496,7 +496,7 @@ process.stdin.on('end', () => {
   }
 });
 
-test('OMP extension registers perch and board tools without strict: true so optional fields stay omittable', async () => {
+test('OMP extension registers perch and board tools with strict: false so OMP does not auto-enforce strict schema', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'perch-omp-strict-'));
   try {
     const h = createHarness(dir);
@@ -504,8 +504,8 @@ test('OMP extension registers perch and board tools without strict: true so opti
     const perch = h.tools.get('perch');
     assert.ok(board, 'board tool must be registered');
     assert.ok(perch, 'perch tool must be registered');
-    assert.notEqual(board.strict, true, 'board tool must not set strict: true because optional params vary by op');
-    assert.notEqual(perch.strict, true, 'perch tool must not set strict: true because optional params vary by op');
+    assert.equal(board.strict, false, 'board tool must explicitly set strict: false because OMP enables strict mode unless strict === false');
+    assert.equal(perch.strict, false, 'perch tool must explicitly set strict: false because OMP enables strict mode unless strict === false');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
