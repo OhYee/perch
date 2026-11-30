@@ -495,3 +495,70 @@ process.stdin.on('end', () => {
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('OMP extension registers perch and board tools without strict: true so optional fields stay omittable', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'perch-omp-strict-'));
+  try {
+    const h = createHarness(dir);
+    const board = h.tools.get('board');
+    const perch = h.tools.get('perch');
+    assert.ok(board, 'board tool must be registered');
+    assert.ok(perch, 'perch tool must be registered');
+    assert.notEqual(board.strict, true, 'board tool must not set strict: true because optional params vary by op');
+    assert.notEqual(perch.strict, true, 'perch tool must not set strict: true because optional params vary by op');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('OMP perch start rejects executable for non-claude providers before reserving board spawn or invoking CLI', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'perch-omp-exec-'));
+  const bin = join(dir, 'fake-perch');
+  const logPath = join(dir, 'calls.jsonl');
+  const sessionFile = join(dir, 'root-session.jsonl');
+  const previous = {
+    PERCH_BIN: process.env.PERCH_BIN,
+    PERCH_FIXTURE_LOG: process.env.PERCH_FIXTURE_LOG,
+  };
+  await writeFile(bin, fakePerchScript);
+  await chmod(bin, 0o700);
+  await writeFile(sessionFile, '');
+  process.env.PERCH_BIN = bin;
+  process.env.PERCH_FIXTURE_LOG = logPath;
+
+  const h = createHarness(dir);
+  h.ctx.sessionManager.getSessionFile = () => sessionFile;
+  try {
+    const board = h.tools.get('board');
+    const perch = h.tools.get('perch');
+    const created = await board.execute('b1', {
+      op: 'create',
+      title: 'Verify executable validation',
+      description: 'Ensure invalid executable fails before board spawn reservation.',
+      criteria: 'No CLI invocation or pending spawn.',
+    }, undefined, undefined, h.ctx);
+    const itemId = created.details.item.id;
+
+    await assert.rejects(
+      perch.execute('p1', {
+        op: 'start',
+        provider: 'omp',
+        executable: 'unused',
+        item: itemId,
+        boardRole: 'execute',
+        prompt: 'Should fail before CLI',
+      }, undefined, undefined, h.ctx),
+      /--executable/i,
+    );
+
+    const logText = await readFile(logPath, 'utf8').catch(() => '');
+    assert.equal(logText, '', 'perch CLI must not be invoked when executable is passed for non-claude provider');
+  } finally {
+    await h.handlers.get('session_shutdown')?.({}, h.ctx).catch(() => {});
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await rm(dir, { recursive: true, force: true });
+  }
+});

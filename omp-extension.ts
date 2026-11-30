@@ -1746,7 +1746,6 @@ export default function (pi: ExtensionAPI) {
       label: 'Session Board',
       approval: 'write',
       loadMode: 'essential',
-      strict: true,
       description: 'Inspect and update this root session’s shared work items and decisions.\nCommon ops & exact params:\n- snapshot: list items/decisions (optional item or decision ID for details)\n- create: title (<=80 chars), description, criteria (optional parentId)\n- edit: item, optional title/description/criteria/priority\n- assign: item, worker, role ("execute" | "review")\n- progress: item, text (set handoff=true for durable findings/blockers/next steps)\n- submit / approve / release / cancel: item, text\n- reject: item, target ("same" | "pool"), text\n- decide: title, text (optional items[]) — NOTE: decision body uses "text", NOT "decision"!\n- note_decision: decision (ID), revision, text\n- replace: decision (ID), revision, title, text (optional items[])',
       parameters: type({
         op: 'string > 0',
@@ -1812,7 +1811,6 @@ export default function (pi: ExtensionAPI) {
       label: 'Perch',
       approval: 'exec',
       loadMode: 'essential',
-      strict: true,
       description: 'Delegate work to Perch worker agents (agy, omp, codex, claude). Common ops:\n1) start: pass role (from perch.roles) or provider, short name, and prompt (optional item+boardRole for session board).\n2) send: reuse an existing worker by short name OR session id — if the worker stopped/closed, send automatically resumes its conversation and delivers text!\n3) list: inspect owned workers (including recently stopped resumable workers).\n4) history: read a worker\'s replies by name or id.\n5) close: close a finished worker by name or id.\nAlways rely on automatic [Perch async update] notifications instead of waiting/polling loops.',
       parameters: type({
         op: "'list' | 'start' | 'send' | 'wait' | 'history' | 'resume' | 'close'",
@@ -1937,6 +1935,9 @@ export default function (pi: ExtensionAPI) {
           const provider = params.provider ?? roleCfg?.provider;
           if (!provider || !PROVIDERS.has(provider)) {
             throw new Error('perch start requires provider (agy, omp, codex, or claude) or a configured role');
+          }
+          if (params.executable !== undefined && provider !== 'claude') {
+            throw new Error('--executable is only supported for provider "claude"');
           }
           const model = params.model ?? roleCfg?.model;
           if (params.prompt !== undefined && !params.prompt.trim()) throw new Error('prompt must not be empty');
