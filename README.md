@@ -302,6 +302,22 @@ rm "<安装结果中的 path>"
 
 OMP 状态栏以 `perch(n running/m done)` 显示进行中和待处理的任务数；看板地址不会常驻状态栏。
 
+Perch 模式也可使用独立配置文件 `~/.config/perch/config.yml` 和项目内 `.perch/config.yml`。全局目录可通过 `PERCH_CONFIG_DIR` 指定；未设置时使用绝对路径的 `XDG_CONFIG_HOME/perch`，否则使用 `~/.config/perch`。安装 OMP 扩展后，这些配置会自动读取，例如：
+
+```yaml
+# ~/.config/perch/config.yml
+default: true
+roles:
+  reviewer:
+    provider: omp
+    model: "@slow"
+    write: false
+```
+
+模型别名可来自 OMP 配置中的 `modelRoles`，也可在独立配置顶层的 `models` 或 `modelRoles` 中定义。`write: false` 是提示词约束，不提供系统级隔离。配置按全局 OMP、全局 Perch、项目 OMP、项目 Perch 的顺序覆盖；角色逐个覆盖，设为 `null` 或 `false` 可移除继承的角色。独立文件中的 `defaults`、顶层字段、`perch.defaults`、`perch` 按此顺序覆盖，角色和 `board` 按名称或字段合并。项目 `.perch/config.yml` 的符号链接必须指向项目内文件；已有 OMP 配置路径保持原有行为。
+
+系统提示按相同层级从高到低尝试每层的 `systemPrompt`/`systemPromptFiles`，再尝试该层自动发现文件：Perch 层为 `SYSTEM.md`，OMP 层为 `PERCH_SYSTEM.md`；没有可用内容时回退到内置提示。`appendSystemPrompt`/`appendSystemPromptFiles` 按配置层级从低到高依次追加。全局提示文件相对路径基于各自的配置目录，项目提示文件相对路径基于项目根目录；项目提示文件须位于项目内，文件本身不能是符号链接。
+
 如果只想在单次 OMP 会话中启用，仍可显式加载：
 
 ```sh
