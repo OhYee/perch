@@ -281,7 +281,7 @@ perch history "$id" --all --json | jq -r '.[] | select(.role == "assistant") | .
 | OMP | 持有会话锁且能绑定同一份日志时可读聊天分支；未写盘的终端可能只有进程线索。加载本地扩展后可向原终端发送消息 | `perch start omp`，通过原生 RPC 启动新会话 |
 | Codex CLI | 共享 app-server 上已加载的 CLI 线程可以对话；不能绑定线程的终端仅作进程线索，不从归档恢复 | `perch start codex`，不要求先开一个 TUI |
 | Claude Code | 从 `claude agents --json` 发现活会话，唯一匹配本地记录时可读历史；普通 TUI 无程序化输入口 | `perch start claude --executable /绝对路径/claude`，使用下述可信原生文件。新增托管路径尚未实机验证 |
-| Antigravity CLI（`agy`） | 发现原生终端进程；安装 hook 插件（`perch integration install agy`）后可跨闲置持续识别对话，支持 `history`、`wait`、`input` 和经由 Tern/Herdr/tmux 窗格的 `send`；仅启用状态行时只报告身份 | `perch start agy`，为每个会话启动独立的 `agy acp` |
+| Antigravity CLI（`agy`） | 发现原生终端进程；安装 hook 插件后可识别 TUI 对话并使用 `history`、`wait`、`input`、`send`。外部 ACP hook 仅提供身份观察线索；见下文 | `perch start agy`，为每个会话启动独立的 `agy acp` |
 
 要让以后启动的 OMP 会话自动加载扩展，可由当前用户主动安装：
 
@@ -355,6 +355,7 @@ Perch 创建的托管对话使用 `agy:<UUID>`；请保留 `start` 返回的完�
 
 对于已有原生终端，`perch list --provider agy` 不扫描归档。默认只显示可识别的活动进程（`agy:pid-…`）。
 macOS 的进程信息不保留参数边界：多词初始提示词或带空格的选项值可能使 Perch 无法确认启动方式，导致既不显示 PID，也无法验证回调。若需要发现原生 TUI，请不带初始提示词启动，并避免使用含空格的选项值。
+macOS 使用的进程启动时间精度为秒，同一秒内 PID 被复用时不能完全排除身份混淆。
 
 推荐通过安装 Perch 的 `agy` 生命周期插件接入原生 `agy` TUI：
 
@@ -363,6 +364,24 @@ perch integration install agy
 ```
 
 该命令会在 `~/.gemini/config/plugins/perch/` 下写入 `plugin.json` 和 `hooks.json`（注册 `SessionStart`、`PreInvocation`、`Stop` 三个 hook），不会覆盖已有外部文件或符号链接；运行中的 `agy` TUI 需重启后生效。启用后，Perch 在 `agy` 闲置期间也能持续识别对话身份，从 `transcript.jsonl` 读取持久化历史（`history`）、通过 `wait` 等待本轮结束，并在 Tern、Herdr 或 tmux 窗格前台校验通过后支持 `input` 和 `send`（短单行消息直接输入并回车；多行或超长消息写入私有临时文件后注入单行引用指令）。
+
+外部 ACP 客户端也可使用同一 hook 报告对话，前提是该客户端启动的 `agy acp` 实际加载了 hook，且会话开始或后续调用产生报告。Perch 检查回调的进程祖先、可执行文件和进程代际；hook 报告的对话 ID 仍是自报线索，不能排除 agy 的其他后代冒充回调，也**不能证明对话仍在客户端中打开**。同一 ACP 进程可报告多个对话。ACP 观察项不支持 `history`、`input`、`send`、`wait` 或 `close`，状态始终为 `unknown`；进程退出后观察结果失效。托管的 Perch ACP 对话仍使用自己的桥接能力。
+
+部分 ACP 实现可能不加载插件 hook。若所用实现支持全局 hook，可按其文档将下面的条目合并到 `~/.gemini/config/hooks.json` 顶层，保留文件中其他条目；路径替换为可信 Perch 可执行文件的绝对路径。避免与已生效的插件重复注册。此操作需用户自行完成，Perch 不会修改全局 hook 文件；不同 ACP 版本是否支持这些事件及其字段尚未实机验证。
+
+```json
+{
+  "perch-native": {
+    "SessionStart": [{ "type": "command", "command": "'/absolute/path/to/perch' integration agy-hook", "timeout": 5 }],
+    "PreInvocation": [{ "type": "command", "command": "'/absolute/path/to/perch' integration agy-hook", "timeout": 5 }],
+    "Stop": [{ "type": "command", "command": "'/absolute/path/to/perch' integration agy-hook", "timeout": 5 }]
+  }
+}
+```
+若使用单文件 `perch.mjs`，将每个 `command` 改为 `'/absolute/path/to/node' '/absolute/path/to/perch.mjs' integration agy-hook`，分别填写可信 Node 和脚本的绝对路径。
+
+
+可执行文件身份必须匹配 `PATH` 选中的 `agy` 或 `~/.local/bin/agy` 的实际文件，且文件归当前用户或 root 所有、不可被组或其他人写入；Perch 不执行或解析包装脚本。自定义安装位置可在客户端启动环境和运行 `perch` 的环境中都设置 `PERCH_AGY_EXECUTABLE` 为可信真实二进制的绝对路径。配置变化后重新启动客户端。
 
 作为只读备选，在 macOS 的 agy 1.5.16 中也可选择启用状态行来识别当前对话：
 若要启用，请在目标 agy 窗口手动输入：

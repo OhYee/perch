@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, unlink, writeFile } from 'node:fs/promises';
+import { spawn } from 'node:child_process';
+import { copyFile, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -580,4 +581,195 @@ test('AGY hook-backed native sessions support confirmNativeTui and sendNative fo
     throw err;
   });
   await assert.rejects(() => f.api.sendNative(session, 'Check again'), err => err.deliveryUnknown === true);
+});
+
+test('AGY ACP hook identifies a non-TTY session without granting terminal input', async t => {
+  const f = await fixture(t);
+  const uuid = uuids[0];
+  f.rows.set(firstPid, f.proc(firstPid, { tty: '?', argv: [f.executable, 'acp'] }));
+
+  await assert.rejects(() => f.api.recordNativeHook(hookPayload(f, uuid, 'SessionStart')), /hook callback refused/i);
+  assert.deepEqual(await f.api.listNative(), []);
+  assert.deepEqual(await f.publishHook(firstPid, hookPayload(f, uuid, 'SessionStart')), { conversation: uuid, status: 'idle' });
+  const [session] = await f.api.listNative();
+  assert.equal(session.kind, 'session');
+  assert.equal(session.pid, firstPid);
+  assert.ok(session.id.endsWith(`-${uuid}`));
+  assert.equal(session.history, false);
+  assert.equal(session.wait, false);
+  assert.equal(session.send, false);
+  assert.equal(session.close, false);
+  await assert.rejects(() => f.api.historyNative(session), /unavailable/i);
+  await assert.rejects(() => f.api.historyNative({ ...session, _nativeSource: 'hook' }), /unavailable/i);
+  assert.equal(session.status, 'unknown');
+  await assert.rejects(() => f.api.waitNative(session, 0), /unavailable/i);
+  await assert.rejects(() => f.api.confirmNativeTui(session, { mode: 'text', text: 'hello', enter: true }), /unavailable|cannot/i);
+  await assert.rejects(() => f.api.sendNative(session, 'hello'), /unavailable|report.only|cannot/i);
+  assert.deepEqual(f.sent, []);
+});
+
+test('AGY ACP with a TTY never becomes a terminal session and duplicate claims stay unbound', async t => {
+  const f = await fixture(t);
+  const uuid = uuids[0];
+  f.rows.set(firstPid, f.proc(firstPid, { argv: [f.executable, 'acp', '--dangerously-skip-permissions'] }));
+  f.rows.set(secondPid, f.proc(secondPid));
+  await f.publishHook(firstPid, hookPayload(f, uuid, 'SessionStart'));
+  const acp = (await f.api.listNative()).find(row => row.pid === firstPid);
+  assert.equal(acp.send, false);
+  await assert.rejects(() => f.api.confirmNativeTui(acp, { mode: 'key', text: 'Escape', enter: false }), /unavailable|cannot/i);
+  await f.publishHook(secondPid, hookPayload(f, uuid, 'SessionStart'));
+  assert.equal(await f.api.lookupNative(acp.id), undefined);
+  const rows = await f.api.listNative();
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].pid, secondPid);
+  assert.equal(rows[0].kind, 'session');
+  assert.equal(rows[0].send, true);
+  assert.deepEqual(f.sent, []);
+});
+
+test('AGY retains separate ACP sessions and their statuses within one live server', async t => {
+  const f = await fixture(t);
+  const [first, second] = uuids;
+  f.rows.set(firstPid, f.proc(firstPid, { tty: '?', argv: [f.executable, 'acp'] }));
+  await f.publishHook(firstPid, hookPayload(f, first, 'SessionStart'));
+  await f.publishHook(firstPid, hookPayload(f, second, 'SessionStart', { cwd: f.home }));
+  await f.publishHook(firstPid, hookPayload(f, first, 'PreInvocation'));
+  const sessions = (await f.api.listNative()).filter(row => row.kind === 'session');
+  assert.equal(sessions.length, 2);
+  const a = sessions.find(row => row.id.endsWith(`-${first}`));
+  const b = sessions.find(row => row.id.endsWith(`-${second}`));
+  assert.equal(a.cwd, f.cwd);
+  assert.equal(b.cwd, f.home);
+  assert.equal(a.status, 'unknown');
+  assert.equal(b.status, 'unknown');
+  assert.equal(a.wait, false);
+  assert.equal(b.wait, false);
+  await f.publishHook(firstPid, hookPayload(f, second, 'PreInvocation'));
+  await f.publishHook(firstPid, hookPayload(f, first, 'Stop', { fullyIdle: true }));
+  assert.equal((await f.api.lookupNative(a.id)).status, 'unknown');
+  assert.equal((await f.api.lookupNative(b.id)).status, 'unknown');
+  f.rows.delete(firstPid);
+  assert.equal(await f.api.lookupNative(a.id), undefined);
+  assert.equal(await f.api.lookupNative(b.id), undefined);
+});
+
+test('AGY ACP rejects false identities and invalidates handles on PID reuse', async t => {
+  const f = await fixture(t);
+  const uuid = uuids[0];
+  f.rows.set(firstPid, f.proc(firstPid, { tty: '?', argv: [f.executable, 'acp'], isAgy: false }));
+  await assert.rejects(() => f.publishHook(firstPid, hookPayload(f, uuid, 'SessionStart')), /hook callback refused/i);
+  f.rows.set(firstPid, f.proc(firstPid, { tty: '?', argv: [f.executable, 'acp'] }));
+  await f.publishHook(firstPid, hookPayload(f, uuid, 'SessionStart'));
+  const [session] = await f.api.listNative();
+  f.rows.set(firstPid, f.proc(firstPid, { tty: '?', argv: [f.executable, 'acp'], birth: 'reused-pid' }));
+  assert.equal(await f.api.lookupNative(session.id), undefined);
+  assert.deepEqual(await f.api.listNative(), []);
+});
+
+test('AGY ACP revocation rejects an older delayed callback and permits a newer report', async t => {
+  const f = await fixture(t);
+  const uuid = uuids[0];
+  f.rows.set(firstPid, f.proc(firstPid, { tty: '?', argv: [f.executable, 'acp'] }));
+  let entered, release;
+  const inspecting = new Promise(resolve => { entered = resolve; });
+  const gate = new Promise(resolve => { release = resolve; });
+  f.beforeNextInspection(firstPid, async () => { entered(); await gate; });
+  const old = f.publishHook(firstPid, hookPayload(f, uuid, 'SessionStart'));
+  await inspecting;
+  await sleep(5);
+  await f.publishHook(firstPid, hookPayload(f, uuid, 'PreInvocation', { transcriptPath: join(f.home, 'untrusted') }));
+  release();
+  await old;
+  assert.deepEqual(await f.api.listNative(), []);
+  await sleep(5);
+  await f.publishHook(firstPid, hookPayload(f, uuid, 'SessionStart'));
+  assert.equal((await f.api.listNative())[0].kind, 'session');
+});
+
+test('AGY ACP oversized reports revoke the claim and do not prevent later updates', async t => {
+  const f = await fixture(t);
+  const uuid = uuids[0];
+  f.rows.set(firstPid, f.proc(firstPid, { tty: '?', argv: [f.executable, 'acp'] }));
+  await f.publishHook(firstPid, hookPayload(f, uuid, 'SessionStart'));
+  await sleep(5);
+  const rejected = await f.publishHook(firstPid, hookPayload(f, uuid, 'PreInvocation', { cwd: `/${'x'.repeat(5000)}` }));
+  assert.deepEqual(rejected, { conversation: null, status: 'unknown' });
+  assert.deepEqual(await f.api.listNative(), []);
+  await sleep(5);
+  await f.publishHook(firstPid, hookPayload(f, uuid, 'SessionStart'));
+  assert.equal((await f.api.listNative())[0].kind, 'session');
+});
+
+test('AGY ACP duplicate observations stay unbound until a claimant exits', async t => {
+  const f = await fixture(t);
+  const uuid = uuids[0];
+  for (const pid of [firstPid, secondPid]) {
+    f.rows.set(pid, f.proc(pid, { tty: '?', argv: [f.executable, 'acp'] }));
+    await f.publishHook(pid, hookPayload(f, uuid, 'SessionStart'));
+  }
+  assert.deepEqual(await f.api.listNative(), []);
+  f.rows.delete(secondPid);
+  assert.equal((await f.api.listNative())[0].pid, firstPid);
+});
+
+test('AGY does not expose an ACP claim when a TUI claim arrives during inspection', async t => {
+  const f = await fixture(t);
+  const uuid = uuids[0];
+  f.rows.set(firstPid, f.proc(firstPid, { tty: '?', argv: [f.executable, 'acp'] }));
+  f.rows.set(secondPid, f.proc(secondPid));
+  await f.publishHook(firstPid, hookPayload(f, uuid, 'SessionStart'));
+  f.beforeNextInspection(firstPid, () => f.publishHook(secondPid, hookPayload(f, uuid, 'SessionStart')));
+  const rows = await f.api.listNative();
+  assert.ok(rows.every(row => row._nativeSource !== 'acp'));
+  const next = await f.api.listNative();
+  assert.equal(next.find(row => row.pid === secondPid)?.send, true);
+});
+
+test('AGY verifies a real non-TTY ACP hook ancestor before exposing the session', { skip: process.platform !== 'linux' }, async t => {
+  const f = await fixture(t);
+  const bin = join(f.home, 'bin');
+  const realBin = join(f.home, '.local', 'bin');
+  await mkdir(bin);
+  await mkdir(realBin, { recursive: true });
+  await copyFile(process.execPath, join(realBin, 'agy'));
+  const alias = join(f.home, 'other-identity');
+  await symlink(join(realBin, 'agy'), alias);
+  await writeFile(join(bin, 'agy'), `#!/bin/sh\nexec '${alias}' "$@"\n`, { mode: 0o755 });
+  const oldPath = process.env.PATH;
+  process.env.PATH = `${bin}:/usr/bin:/bin`;
+  t.after(() => { process.env.PATH = oldPath; });
+  const payload = hookPayload(f, uuids[0], 'SessionStart');
+  const cli = new URL('../cli.mjs', import.meta.url).pathname;
+  await writeFile(join(f.cwd, 'acp'), `
+    const { spawn } = require('node:child_process');
+    const hook = spawn(process.execPath, [${JSON.stringify(cli)}, 'integration', 'agy-hook'], { stdio: ['pipe', 'pipe', 'pipe'] });
+    let out = '', err = '';
+    hook.stdout.on('data', chunk => out += chunk);
+    hook.stderr.on('data', chunk => err += chunk);
+    hook.on('close', code => console.log(JSON.stringify({ code, out, err })));
+    hook.stdin.end(${JSON.stringify(JSON.stringify(payload))});
+    setInterval(() => {}, 1000);
+  `);
+  const child = spawn(join(bin, 'agy'), ['acp'], { cwd: f.cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+  t.after(() => child.kill());
+  const callback = await new Promise((resolve, reject) => {
+    let output = '', error = '';
+    const timer = setTimeout(() => reject(new Error(`fixture hook timed out: ${error}`)), 5000);
+    child.stdout.on('data', chunk => {
+      output += chunk;
+      if (output.includes('\n')) { clearTimeout(timer); resolve(JSON.parse(output.split('\n')[0])); }
+    });
+    child.stderr.on('data', chunk => error += chunk);
+    child.on('error', reject);
+    child.on('exit', code => { clearTimeout(timer); reject(new Error(`fixture exited ${code}: ${error}`)); });
+  });
+  assert.equal(callback.code, 0, callback.err);
+  const api = createNativeAdapter();
+  const sessions = await api.listNative();
+  const session = sessions.find(row => row.pid === child.pid);
+  assert.equal(session?.kind, 'session');
+  assert.ok(session.id.endsWith(`-${uuids[0]}`));
+  assert.equal(session.send, false);
+  assert.equal(session.history, false);
+  await assert.rejects(() => api.confirmNativeTui(session, { mode: 'key', text: 'Escape', enter: false }), /unavailable|cannot/i);
 });
