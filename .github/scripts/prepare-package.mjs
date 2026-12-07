@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { appendFileSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -8,8 +8,8 @@ import { assetFilename, validateVersion } from './release-intent.mjs';
 import { sourceVersion } from '../../version.mjs';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
-const topLevel = ['cli.mjs', 'diagnostics.mjs', 'help.mjs', 'mcp.mjs', 'locale.mjs', 'terminal-input.mjs', 'portable-runtime.mjs', 'update.mjs', 'version.mjs', 'view.mjs', 'omp-extension.ts', 'perch-config.ts', 'perch-config.mjs'];
-const allowed = /^(?:package\.json|README\.md|LICENSE|SECURITY\.md|CONTRIBUTING\.md|AGENTS\.md|releases\/[A-Za-z0-9][A-Za-z0-9.+_-]*\.md|cli\.mjs|diagnostics\.mjs|help\.mjs|mcp\.mjs|locale\.mjs|terminal-input\.mjs|portable-runtime\.mjs|update\.mjs|version\.mjs|view\.mjs|omp-extension\.ts|perch-config\.ts|perch-config\.mjs|adapters\/[a-z0-9][a-z0-9-]*\.mjs|board\/[a-z0-9][a-z0-9-]*\.ts|board\/assets\/[a-z0-9][a-z0-9-]*\.(?:html|css|js))$/;
+const topLevel = ['cli.mjs', 'debate.mjs', 'diagnostics.mjs', 'help.mjs', 'mcp.mjs', 'locale.mjs', 'terminal-input.mjs', 'portable-runtime.mjs', 'update.mjs', 'version.mjs', 'view.mjs', 'omp-extension.ts', 'perch-config.ts', 'perch-config.mjs'];
+const allowed = /^(?:package\.json|README\.md|LICENSE|SECURITY\.md|CONTRIBUTING\.md|AGENTS\.md|releases\/[A-Za-z0-9][A-Za-z0-9.+_-]*\.md|cli\.mjs|debate\.mjs|diagnostics\.mjs|help\.mjs|mcp\.mjs|locale\.mjs|terminal-input\.mjs|portable-runtime\.mjs|update\.mjs|version\.mjs|view\.mjs|omp-extension\.ts|perch-config\.ts|perch-config\.mjs|adapters\/[a-z0-9][a-z0-9-]*\.mjs|board\/[a-z0-9][a-z0-9-]*\.ts|board\/assets\/[a-z0-9][a-z0-9-]*\.(?:html|css|js))$/;
 
 export function validatePackageEntries(entries, required) {
   if (!Array.isArray(entries) || entries.some(path => typeof path !== 'string' || path.includes('..') || !allowed.test(path))) throw Error('package contains an unexpected or unsafe file');
@@ -36,7 +36,7 @@ async function main() {
   const receipt = join(output, `${filename}.sha256`);
   mkdirSync(output, { recursive: true });
   if (existsSync(archive) || existsSync(npmArchive) || existsSync(receipt) || existsSync(join(output, 'SHA256SUMS.txt'))) throw Error('output already contains a release asset');
-  const staging = mkdtempSync(join(tmpdir(), 'perch-pack-'));
+  const staging = realpathSync(mkdtempSync(join(tmpdir(), 'perch-pack-')));
   let packed;
   try {
     for (const path of ['README.md', 'LICENSE', 'SECURITY.md', 'CONTRIBUTING.md', 'AGENTS.md', 'releases', 'adapters', 'board', ...topLevel]) {
@@ -71,7 +71,7 @@ async function main() {
   validatePackageEntries(members, expected);
   if (members.length !== expected.length) throw Error('archive and npm pack file list differ');
 
-  const temp = mkdtempSync(join(tmpdir(), 'perch-package-'));
+  const temp = realpathSync(mkdtempSync(join(tmpdir(), 'perch-package-')));
   try {
     run('tar', ['-xzf', archive, '-C', temp]);
     const unpacked = join(temp, 'package');
@@ -79,7 +79,7 @@ async function main() {
     if (manifest.version !== version || JSON.stringify(manifest.repository) !== JSON.stringify(pkg.repository)) throw Error('packaged manifest metadata mismatch');
     copyFileSync(join(root, 'package-lock.json'), join(unpacked, 'package-lock.json'));
     run('npm', ['ci', '--ignore-scripts', '--offline', '--no-audit', '--no-fund'], { cwd: unpacked });
-    const env = { ...process.env, HOME: temp, PI_CODING_AGENT_DIR: join(temp, 'agent'), OMP_PROFILE: '', PI_PROFILE: '', LC_ALL: 'en_US.UTF-8' };
+    const env = { ...process.env, HOME: temp, XDG_STATE_HOME: join(temp, 'state'), PI_CODING_AGENT_DIR: join(temp, 'agent'), OMP_PROFILE: '', PI_PROFILE: '', LC_ALL: 'en_US.UTF-8' };
     const prefix = join(temp, 'installed');
     run('npm', ['install', '--global', '--install-links=false', '--offline', '--ignore-scripts', '--prefix', prefix, unpacked]);
     const cli = join(prefix, 'bin', 'perch');
@@ -97,6 +97,13 @@ async function main() {
         || JSON.stringify(tools?.map(tool => tool.name)) !== JSON.stringify(['perch_roles', 'perch_list', 'perch_history'])) {
       throw Error('packaged MCP initialization smoke failed');
     }
+    const debate = JSON.parse(run(cli, ['debate', 'open', '--topic', 'Package smoke', '--participants', 'alice,bob', '--json'], { env }));
+    run(cli, ['debate', 'submit', debate.id, '--actor', 'alice', '--claim', 'first claim', '--evidence', 'first evidence'], { env });
+    const locked = JSON.parse(run(cli, ['debate', 'brief', debate.id, '--json'], { env }));
+    if (locked.status !== 'round0' || JSON.stringify(locked).includes('first claim')) throw Error('packaged debate blind lock smoke failed');
+    run(cli, ['debate', 'submit', debate.id, '--actor', 'bob', '--claim', 'second claim', '--evidence', 'second evidence'], { env });
+    const status = JSON.parse(run(cli, ['debate', 'status', debate.id, '--json'], { env }));
+    if (status.status !== 'ready' || !JSON.stringify(status).includes('first claim')) throw Error('packaged debate submission smoke failed');
     const installed = JSON.parse(run(cli, ['integration', 'install', 'omp', '--json', '--lang', 'en'], { env }));
     const extension = join(temp, 'agent', 'extensions', 'agent-session.ts');
     if (installed.status !== 'installed' || installed.path !== extension) throw Error('packaged integration install smoke failed');

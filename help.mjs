@@ -27,6 +27,12 @@ const syntax = {
   wait: ['perch wait <id> [--timeout seconds] [--json] [--lang zh|en]'],
   close: ['perch close <id> [--json] [--lang zh|en]'],
   board: ['perch board <snapshot|progress|submit|approve|reject|decide|note_decision|replace> [--socket path] [--token token] [--text text | --stdin] [--item id] [--handoff] [--title title] [--decision id] [--revision N] [--target same|pool] [--items id,id] [--json] [--lang zh|en]'],
+  debate: [
+    'perch debate open --topic text --participants actor,actor [--mode blind|open] [--no-evidence] [--json]',
+    'perch debate submit <id> --actor name (--claim text [--evidence text] | --claims JSON | --stdin) [--json]',
+    'perch debate status <id> [--viewer name] [--json]',
+    'perch debate brief <id> [--json]',
+  ],
   integration: [
     'perch integration install omp [--json] [--lang zh|en]',
     'perch integration install agy [--json] [--lang zh|en]',
@@ -49,6 +55,27 @@ const pages = {
       purpose: '通过标准输入和输出提供只读 MCP 查询。',
       details: '提供角色、会话列表、历史和 perch://roles 资源。客户端可读取当前用户的本机会话内容。',
       examples: 'perch mcp --stdio',
+    },
+  },
+  debate: {
+    en: {
+      purpose: 'Collect independent positions on a local debate topic.',
+      details: `Blind mode hides other claims from status and brief until all participants submit.
+Actor and viewer are self-reported names, not authenticated identities. Anyone with the
+same OS user can read the state and impersonate participants; this is not isolation.
+--stdin accepts a JSON claims array up to 1 MiB; shared claim IDs group positions by topic.
+Command-line arguments may be visible to other local users depending on OS process-list
+permissions. Use stdin for sensitive claims and evidence; protect shell history and input files.`,
+      examples: 'perch debate open --topic "Cache design" --participants alice,bob --json\nprintf \'%s\\n\' \'[{"claim":"Use cache","evidence":"benchmark.txt"}]\' | perch debate submit "$id" --actor alice --stdin\nperch debate status <id> --viewer alice\nperch debate brief <id>',
+    },
+    zh: {
+      purpose: '收集本地辩论主题下的独立立场。',
+      details: `盲写模式下，所有参与方提交前，status 和 brief 不显示其他人的立场。
+actor 和 viewer 是调用方自报的名称，并非经过认证的身份。同一系统用户可读取状态
+并冒充参与方，这不是安全隔离。--stdin 接收不超过 1 MiB 的 JSON 立场数组；相同立场 ID 会归为同一主题。
+命令行参数可能被其他本机用户读取，具体取决于操作系统及其进程列表权限。敏感立场和证据
+请使用 stdin，并保护 shell 历史和输入文件。`,
+      examples: 'perch debate open --topic "Cache design" --participants alice,bob --json\nprintf \'%s\\n\' \'[{"claim":"Use cache","evidence":"benchmark.txt"}]\' | perch debate submit "$id" --actor alice --stdin\nperch debate status <id> --viewer alice\nperch debate brief <id>',
     },
   },
   version: {

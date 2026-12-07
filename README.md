@@ -222,6 +222,25 @@ perch input "$id" --key ctrl+q
 
 For native OMP terminal input, `input ID TEXT [--enter]` types literal text, while `input ID --key KEY` sends one key; `--key` cannot be combined with text or `--enter`. The terminal must be ready and the session must meet the identity and backend requirements above. `accepted: true` only acknowledges terminal delivery, not application execution. When upgrading, replace `send ID --type TEXT [--enter]` with `input ID TEXT [--enter]` and `send ID --press KEY` with `input ID --key KEY`; the old options are no longer supported.
 
+## 收集辩论立场
+
+`perch debate` 可以收集多方对同一主题的独立立场和证据，并生成简报：
+
+```sh
+perch debate open --topic '缓存策略' --participants alice,bob --json
+perch debate submit "$id" --actor alice --stdin <<'JSON'
+[{"claim":"需要缓存","evidence":"benchmark.txt"}]
+JSON
+perch debate status "$id" --viewer bob
+perch debate brief "$id"
+```
+
+将 `open` 返回的 `id` 保存到 `$id`。默认盲写：所有参与方提交后才公开立场；`--mode open` 则立即公开。使用 `--stdin` 提交不超过 1 MiB 的 JSON 立场数组，可用相同 `id` 将立场归入同一主题。详情见 `perch debate --help`。
+
+**盲写不是安全隔离**：`actor` 和 `viewer` 由调用方自报，没有身份认证；同一系统用户可以冒充参与者或直接读取 `${XDG_STATE_HOME:-$HOME/.local/state}/agent-session/debates` 中的状态。命令行参数可能被其他本机用户通过进程列表读取，具体取决于操作系统及其进程可见性设置；敏感立场和证据应使用 stdin，且应注意 shell 历史或输入文件本身的权限。
+
+辩论状态目录的祖先路径必须可证明不能被其他系统用户替换，且不能包含符号链接；macOS 上存在允许访问的 ACL 或无法检查 ACL 时会拒绝该路径。
+
 ## 让总管 agent 管理一轮对话
 
 总管只需要保存会话 `id`。托管模式的 `start` 只创建会话，`send` 只发消息，`wait` 只等工作结束，`history` 随时读取截至查询时已可见的对话。

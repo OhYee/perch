@@ -83,10 +83,11 @@ test('release intent validates stable and commit-stamped beta transitions', () =
 });
 
 test('archive member validation fails closed for omissions and unexpected files', () => {
-  const required = ['package.json', 'cli.mjs', 'portable-runtime.mjs', 'omp-extension.ts', 'adapters/omp.mjs', 'SECURITY.md', 'CONTRIBUTING.md', 'AGENTS.md', 'releases/v0.1.0.md'];
+  const required = ['package.json', 'cli.mjs', 'debate.mjs', 'portable-runtime.mjs', 'omp-extension.ts', 'adapters/omp.mjs', 'SECURITY.md', 'CONTRIBUTING.md', 'AGENTS.md', 'releases/v0.1.0.md'];
   validatePackageEntries(required, required);
   assert.throws(() => validatePackageEntries(required.filter(path => path !== 'omp-extension.ts'), required), /missing omp-extension/);
   assert.throws(() => validatePackageEntries(required.filter(path => path !== 'portable-runtime.mjs'), required), /missing portable-runtime/);
+  assert.throws(() => validatePackageEntries(required.filter(path => path !== 'debate.mjs'), required), /missing debate\.mjs/);
   for (const path of ['../outside', 'adapters/../../secret.mjs', '.env', 'node_modules/ws/index.js', 'adapters/session.json', 'scripts/build-portable.mjs', 'scripts/portable-entry.mjs', '.github/scripts/publish-release.mjs']) {
     assert.throws(() => validatePackageEntries([...required, path], required), /unexpected or unsafe/);
   }
