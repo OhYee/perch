@@ -190,6 +190,7 @@ export function readFrames(stream, limit, receive, invalid) {
 const statuses = new Set(['idle', 'running', 'blocked', 'failed', 'stopped']);
 const waitStatuses = new Set(['completed', 'timeout', 'needs_input', 'failed', 'interrupted']);
 const waitErrors = new Set([problems.stopped, problems.protocol, problems.prompt, problems.refusal, problems.truncated]);
+const waitReasons = new Set(['auth', 'rejected', 'stopped', 'write_unavailable']);
 const historyRoles = new Set(['user', 'assistant']);
 const launchURL = new URL('./agy-acp-bridge.mjs', import.meta.url);
 
@@ -232,8 +233,12 @@ async function request(id, method, params, expectedGeneration) {
       if (!Object.hasOwn(message, 'result')) return finish('identity');
       if (checked) {
         const value = message.result;
-        if (method === 'send' && value?.accepted !== true || method === 'close' && value?.closed !== true ||
-            method === 'wait' && (!waitStatuses.has(value?.status) || value.error !== undefined && !waitErrors.has(value.error))) return finish('identity');
+        if (method === 'send' && (value?.accepted !== true || value.queued !== undefined && typeof value.queued !== 'boolean') ||
+            method === 'close' && value?.closed !== true || method === 'wait' &&
+            (!waitStatuses.has(value?.status) || value.error !== undefined && !waitErrors.has(value.error)
+              || value.reason !== undefined && !waitReasons.has(value.reason)
+              || value.queuedNotDelivered !== undefined && (!Number.isSafeInteger(value.queuedNotDelivered) || value.queuedNotDelivered < 1 || value.queuedNotDelivered > 33)
+              || (value.reason !== undefined || value.queuedNotDelivered !== undefined) && !['failed', 'interrupted'].includes(value.status))) return finish('identity');
         return finish(null, value, false);
       }
       const row = message.result;
@@ -277,10 +282,10 @@ async function managedRequest(session, method, params) {
   return request(session.id, method, params, session._generation);
 }
 
-export async function send(session, text) {
+export async function send(session, text, options = {}) {
   if (typeof text !== 'string' || !text.trim()) throw failure('empty');
   if (Buffer.byteLength(text) > MiB) throw failure('size');
-  return managedRequest(session, 'send', { text });
+  return managedRequest(session, 'send', options?.steer === true ? { text, steer: true } : { text });
 }
 
 export async function historyManaged(session, limit) {

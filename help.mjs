@@ -266,6 +266,9 @@ versions may not identify which message a result answers; when queueing is invol
 an unidentifiable result fails the wait and stops further delivery. When idle,
 --steer starts a normal turn. Older managed Claude bridges require a session restart
 to use --steer; legacy unmanaged bridges and shared Codex sessions do not support it.
+For managed AGY, --steer queues a follow-up while busy. Use wait for completion or
+failure across queued turns; its JSON can report queuedNotDelivered and reason.
+Do not resend automatically. Native AGY does not support --steer.
 A session identity change invalidates the handle; use list to obtain the current ID.
 Submission does not wait for a reply or approve
 permission requests. Plugin-enabled native agy sessions deliver prompts via the
@@ -292,6 +295,8 @@ queued: true 表示消息当时仅已入队，尚未投递给提供方。
 剩余排队消息会被丢弃，wait 会报告结果。旧版 Claude 可能不标识结果对应的消息；涉及排队时，
 无法确认归属的结果会使 wait 报错并停止后续投递。空闲时按正常轮次发送。旧版 Claude 托管桥需重启
 会话后才能使用 --steer，旧式非托管桥和共享 Codex 会话不支持此选项。
+托管 AGY 忙碌时使用 --steer 将消息排队为后续轮次；wait 的 JSON 可返回 queuedNotDelivered（未投递条数）
+和 reason（原因）；请勿自动重发。原生 AGY 不支持 --steer。
 会话身份变化会使句柄失效，请通过 list 获取当前 ID。投递不等待回复，也不会批准权限请求。
 安装 hook 插件的原生 agy 会话通过已校验的终端窗格投递消息（多行或长消息写入私有临时文件后引用）；仅启用状态行的原生 agy 会话不支持 send。`,
       examples: `# 先将 id 设为 list 或 start 返回的已有会话 ID。

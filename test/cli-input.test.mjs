@@ -60,8 +60,9 @@ function fixture(t) {
     export async function list() { record(['agy:list']); return [managed, native, processHint].map(row); }
     export async function lookupBridge(id) { record(['agy:bridge', id]); return id === managed ? row(id) : null; }
     export async function lookupNative(id) { record(['agy:native', id]); return [native, processHint].includes(id) ? row(id) : null; }
-    export async function send(session, text) { record(['agy:send', session.id, text]); }
+    export async function send(session, text, options) { record(options.steer ? ['agy:steer', session.id, text, options] : ['agy:send', session.id, text]); if (options.steer) return { queued: true }; }
     export async function history(session) { record(['agy:history', session.id]); }
+    export async function waitIdle(session) { record(['agy:wait', session.id]); return { status: 'failed', error: 'Antigravity CLI prompt failed', reason: 'auth', queuedNotDelivered: 2 }; }
     export async function confirmNativeTui(session, action) {
       record(['agy:confirm', session.id, action]);
       if (session._nativeSource === 'hook') return session;
@@ -220,11 +221,11 @@ test('send --steer forwards to OMP and rejects unsupported providers before deli
   const uncertain = f.run(['send', id, 'unknown', '--steer', '--json'], { SEND_UNKNOWN: '1' });
   assert.equal(uncertain.status, 1);
   assert.deepEqual(JSON.parse(uncertain.stdout), { accepted: null });
-  for (const other of [agyManaged]) {
+  for (const other of ['unknown:example']) {
     const result = f.run(['send', other, 'no delivery', '--steer', '--json']);
     assert.equal(result.status, 1);
     assert.deepEqual(JSON.parse(result.stdout), { accepted: false });
-    assert.match(result.stderr, /only for OMP, Codex and Claude/);
+    assert.match(result.stderr, /only for OMP, Codex, Claude and managed AGY/);
   }
   assert.deepEqual(f.calls(), [
     ['lookup', id], ['send-steer', 'idle', { lang: 'en', steer: true }],
@@ -262,6 +263,32 @@ test('Claude queue admission does not promise the next turn', t => {
   const result = f.run(['send', id, 'follow-up', '--steer'], { SESSION_STATUS: 'running' });
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /Accepted \(queued\)\./);
+});
+
+test('send --steer is supported only for managed AGY sessions', t => {
+  const f = fixture(t);
+  const managed = f.run(['send', agyManaged, 'next', '--steer', '--json']);
+  assert.equal(managed.status, 0, managed.stderr);
+  assert.deepEqual(JSON.parse(managed.stdout), { accepted: true, queued: true });
+  for (const target of [agyNative, agyProcess]) {
+    const result = f.run(['send', target, 'next', '--steer', '--json'], { AGY_NATIVE_HOOK: '1' });
+    assert.equal(result.status, 1);
+    assert.deepEqual(JSON.parse(result.stdout), { accepted: false });
+    assert.match(result.stderr, /only for OMP, Codex, Claude and managed AGY/);
+  }
+  assert.deepEqual(f.calls(), [
+    ['agy:bridge', agyManaged], ['agy:steer', agyManaged, 'next', { lang: 'en', steer: true }],
+  ]);
+});
+
+test('AGY wait reports compatible error and queue details', t => {
+  const f = fixture(t);
+  const result = f.run(['wait', agyManaged, '--json']);
+  assert.equal(result.status, 1);
+  assert.deepEqual(JSON.parse(result.stdout), { id: agyManaged, status: 'failed', error: 'Antigravity CLI prompt failed', reason: 'auth', queuedNotDelivered: 2 });
+  const human = f.run(['wait', agyManaged]);
+  assert.equal(human.status, 1);
+  assert.match(human.stderr, /2 queued follow-up\(s\) not delivered; do not resend automatically/);
 });
 
 test('AGY CLI publishes managed, native, and process capabilities without internal identity fields', t => {

@@ -27,7 +27,8 @@ export function history(session, limit) {
 }
 
 export function send(session, text, options) {
-  return session._agy === 'managed' ? sendManaged(session, text) : sendNative(session, text, options);
+  if (options?.steer === true && session?._agy !== 'managed') return Promise.reject(new Error('AGY --steer is available only for managed sessions'));
+  return session._agy === 'managed' ? sendManaged(session, text, options) : sendNative(session, text, options);
 }
 
 export function waitIdle(session, timeoutMs) {

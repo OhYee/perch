@@ -22,6 +22,8 @@ const connections = new Set();
 const waiters = new Set();
 const requests = new Map();
 const history = [];
+const followUpQueue = [];
+const maxFollowUpQueue = 32;
 const completed = { status: 'completed' };
 const stops = {
   end_turn: completed,
@@ -129,9 +131,20 @@ function releaseRequests(turn) {
 }
 function finishTurn(turn, result, error) {
   active = null;
-  last = result;
   turn.admission?.(error);
   releaseRequests(turn);
+  const queued = followUpQueue.length;
+  if (queued && result?.status === 'completed') {
+    if (!closing && !fault && usable()) {
+      const nextText = followUpQueue.shift();
+      startPromptTurn(nextText, null, null);
+      return;
+    }
+    result = { status: 'interrupted', error: problems.stopped, reason: 'stopped' };
+  }
+  if (queued && result?.status !== 'completed' && result.queuedNotDelivered === undefined) result = { ...result, queuedNotDelivered: queued };
+  followUpQueue.length = 0;
+  last = result;
   notifyWaiters(result);
 }
 
@@ -265,7 +278,10 @@ function nativeFrame(message) {
   }
   if (hasError) {
     if (!turn.accepted && admissionErrors.has(error.code)) {
-      finishTurn(turn, last, failure(error.code === -32000 ? 'auth' : 'rejected'));
+      const reason = error.code === -32000 ? 'auth' : 'rejected';
+      const queuedNotDelivered = followUpQueue.length + Number(turn.queued);
+      const result = queuedNotDelivered ? { ...failed('prompt'), reason, queuedNotDelivered } : last;
+      finishTurn(turn, result, failure(reason));
     } else {
       finishTurn(turn, error.code === -32800 ? stops.cancelled : failed('prompt'), failure('unknown', true));
     }
@@ -277,26 +293,43 @@ function nativeFrame(message) {
   finishTurn(turn, turn.truncated && result.stopReason !== 'cancelled' ? failed('truncated') : stops[result.stopReason]);
 }
 
+function startPromptTurn(text, connection, reply) {
+  // 先占用唯一轮次，再写 ACP；只有可归属的事件或有效的最终回复才确认。
+  const turn = { id: ++nextId, text, queued: !connection, permissions: new Map(), messageIds: new Map() };
+  active = turn;
+  if (connection && reply) {
+    const timer = setTimeout(() => turn.admission?.(failure('unknown', true)), admissionMs);
+    function abandoned() { clearTimeout(timer); turn.admission = null; }
+    connection.once('close', abandoned);
+    turn.admission = (error, result) => {
+      abandoned();
+      connection.off('close', abandoned);
+      reply(error, result);
+    };
+  }
+  const writable = usable() && child.stdin.writableLength <= maxAcpBytes;
+  if (!writable || !writeAcp({ id: turn.id, method: 'session/prompt', params: { sessionId: providerId, prompt: [{ type: 'text', text }] } })) {
+    const result = connection ? last : !writable
+      ? { ...failed('prompt'), reason: 'write_unavailable', queuedNotDelivered: followUpQueue.length + 1 }
+      : failed('prompt');
+    finishTurn(turn, result, writable ? failure('unknown', true) : failure('absent'));
+  }
+}
+
 function sendPrompt(params, connection, reply) {
   const text = params?.text;
   if (typeof text !== 'string' || !text.trim()) return reply(failure('empty'));
   if (Buffer.byteLength(text) > MiB) return reply(failure('size'));
-  if (active) return reply(failure('busy'));
-  if (!usable()) return reply(failure('absent'));
-  // 先占用唯一轮次，再写 ACP；只有可归属的事件或有效的最终回复才确认。
-  const turn = { id: ++nextId, text, permissions: new Map(), messageIds: new Map() };
-  active = turn;
-  const timer = setTimeout(() => turn.admission?.(failure('unknown', true)), admissionMs);
-  function abandoned() { clearTimeout(timer); turn.admission = null; }
-  connection.once('close', abandoned);
-  turn.admission = (error, result) => {
-    abandoned();
-    connection.off('close', abandoned);
-    reply(error, result);
-  };
-  if (!writeAcp({ id: turn.id, method: 'session/prompt', params: { sessionId: providerId, prompt: [{ type: 'text', text }] } })) {
-    finishTurn(turn, last, failure('absent'));
+  if (params?.steer !== undefined && typeof params.steer !== 'boolean') return reply(failure('identity'));
+  if (active) {
+    if (params?.steer === true && !closing && !fault && usable() && followUpQueue.length < maxFollowUpQueue) {
+      followUpQueue.push(text);
+      return reply(null, { accepted: true, queued: true });
+    }
+    return reply(failure('busy'));
   }
+  if (!usable()) return reply(failure('absent'));
+  startPromptTurn(text, connection, reply);
 }
 
 function wait(params, connection, reply) {
@@ -373,6 +406,7 @@ async function stopChild(graceful) {
 function shutdown(graceful = false, reason, requester) {
   if (shutdownTask) return shutdownTask;
   closing = true;
+  if (!active) followUpQueue.length = 0;
   shutdownTask = (async () => {
     if (server?.listening) server.close();
     if (active) {
