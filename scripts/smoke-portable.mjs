@@ -39,6 +39,8 @@ try {
   assert.doesNotMatch(JSON.stringify(json('debate', 'brief', debate.id)), /first position/);
   assert.equal(json('debate', 'submit', debate.id, '--actor', 'bob', '--claim', 'second position', '--evidence', 'second proof').status, 'ready');
   assert.match(JSON.stringify(json('debate', 'status', debate.id)), /first position/);
+  assert.equal(json('debate', 'respond', debate.id, '--actor', 'alice', '--dispute', 'D1', '--stance', 'REFUTE', '--evidence', 'portable response').dispute.status, 'open');
+  assert.match(JSON.stringify(json('debate', 'status', debate.id)), /portable response/);
   const { path, status } = json('integration', 'install', 'omp');
   assert.equal(status, 'installed');
   assert.equal(json('integration', 'install', 'omp').status, 'already_installed');

@@ -28,8 +28,9 @@ const syntax = {
   close: ['perch close <id> [--json] [--lang zh|en]'],
   board: ['perch board <snapshot|progress|submit|approve|reject|decide|note_decision|replace> [--socket path] [--token token] [--text text | --stdin] [--item id] [--handoff] [--title title] [--decision id] [--revision N] [--target same|pool] [--items id,id] [--json] [--lang zh|en]'],
   debate: [
-    'perch debate open --topic text --participants actor,actor [--mode blind|open] [--no-evidence] [--json]',
+    'perch debate open --topic text --participants actor,actor [--mode blind|open] [--max-rounds N] [--no-evidence] [--json]',
     'perch debate submit <id> --actor name (--claim text [--evidence text] | --claims JSON | --stdin) [--json]',
+    'perch debate respond <id> --actor name --dispute id (--stance ACCEPT|REFUTE|TRADEOFF [--evidence text] [--summary text] | --stdin) [--json]',
     'perch debate status <id> [--viewer name] [--json]',
     'perch debate brief <id> [--json]',
   ],
@@ -63,19 +64,29 @@ const pages = {
       details: `Blind mode hides other claims from status and brief until all participants submit.
 Actor and viewer are self-reported names, not authenticated identities. Anyone with the
 same OS user can read the state and impersonate participants; this is not isolation.
---stdin accepts a JSON claims array up to 1 MiB; shared claim IDs group positions by topic.
+--stdin accepts a JSON claims array or response object up to 1 MiB. Shared claim IDs group
+positions; use the dispute ID from status to respond. D followed by digits is reserved
+for dispute IDs; a topic key of that form must be addressed by its generated dispute ID.
+ACCEPT and REFUTE require evidence unless --no-evidence was set; TRADEOFF requires a
+summary. Each actor has at most --max-rounds responses per dispute (default 2, maximum 10).
+A new position on a resolved topic in open mode reopens it only if someone can still
+respond. Answered positions cannot be changed or withdrawn; other positions may be revised or added.
 Command-line arguments may be visible to other local users depending on OS process-list
 permissions. Use stdin for sensitive claims and evidence; protect shell history and input files.`,
-      examples: 'perch debate open --topic "Cache design" --participants alice,bob --json\nprintf \'%s\\n\' \'[{"claim":"Use cache","evidence":"benchmark.txt"}]\' | perch debate submit "$id" --actor alice --stdin\nperch debate status <id> --viewer alice\nperch debate brief <id>',
+      examples: 'perch debate open --topic "Cache design" --participants alice,bob --json\nprintf \'%s\\n\' \'[{"claim":"Use cache","evidence":"benchmark.txt"}]\' | perch debate submit "$id" --actor alice --stdin\nprintf \'%s\\n\' \'[{"id":"cache","claim":"Measure first","evidence":"profile.txt"}]\' | perch debate submit "$id" --actor bob --stdin\nprintf \'%s\\n\' \'{"stance":"REFUTE","evidence":"test output"}\' | perch debate respond "$id" --actor bob --dispute cache --stdin\nperch debate status <id> --viewer alice\nperch debate brief <id>',
     },
     zh: {
       purpose: '收集本地辩论主题下的独立立场。',
       details: `盲写模式下，所有参与方提交前，status 和 brief 不显示其他人的立场。
 actor 和 viewer 是调用方自报的名称，并非经过认证的身份。同一系统用户可读取状态
-并冒充参与方，这不是安全隔离。--stdin 接收不超过 1 MiB 的 JSON 立场数组；相同立场 ID 会归为同一主题。
+并冒充参与方，这不是安全隔离。--stdin 接收不超过 1 MiB 的 JSON 立场数组或回应对象；相同立场 ID 会归为同一主题。
+用 status 返回的争议 ID 回应；D 后接数字保留给争议 ID，同名主题键须使用生成的争议 ID。
+除非使用 --no-evidence，ACCEPT 和 REFUTE 需要证据，TRADEOFF 需要摘要。每人每争议最多回应
+--max-rounds 次（默认 2，最多 10）；公开模式中已收敛主题出现新立场时，仅在仍有人可回应时重开。
+已有回应的立场不能修改或撤回，其他立场可以更新或新增。
 命令行参数可能被其他本机用户读取，具体取决于操作系统及其进程列表权限。敏感立场和证据
 请使用 stdin，并保护 shell 历史和输入文件。`,
-      examples: 'perch debate open --topic "Cache design" --participants alice,bob --json\nprintf \'%s\\n\' \'[{"claim":"Use cache","evidence":"benchmark.txt"}]\' | perch debate submit "$id" --actor alice --stdin\nperch debate status <id> --viewer alice\nperch debate brief <id>',
+      examples: 'perch debate open --topic "Cache design" --participants alice,bob --json\nprintf \'%s\\n\' \'[{"claim":"Use cache","evidence":"benchmark.txt"}]\' | perch debate submit "$id" --actor alice --stdin\nprintf \'%s\\n\' \'[{"id":"cache","claim":"Measure first","evidence":"profile.txt"}]\' | perch debate submit "$id" --actor bob --stdin\nprintf \'%s\\n\' \'{"stance":"REFUTE","evidence":"test output"}\' | perch debate respond "$id" --actor bob --dispute cache --stdin\nperch debate status <id> --viewer alice\nperch debate brief <id>',
     },
   },
   version: {

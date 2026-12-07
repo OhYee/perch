@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { chmodSync, closeSync, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -168,11 +168,13 @@ export function openDebate(options = {}, env = process.env) {
   if (!Array.isArray(options.participants)) throw new Error('participants must be an array of 2 to 6 actor names');
   const participants = [...new Set(Array.from(options.participants, p => identifier(p, 'participant', true)))];
   if (participants.length < 2 || participants.length > 6) throw new Error('participants must contain 2 to 6 unique actor names');
+  const maxRounds = options.maxRounds === undefined ? 2 : Number(options.maxRounds);
+  if (!Number.isSafeInteger(maxRounds) || maxRounds < 1 || maxRounds > 10) throw new Error('maxRounds must be an integer between 1 and 10');
   const now = Date.now();
   const state = {
     id: `deb-${randomBytes(5).toString('hex')}`, topic, mode, participants,
     requireEvidence: options.requireEvidence === undefined ? true : Boolean(options.requireEvidence),
-    status: 'round0', createdAt: now, updatedAt: now, submissions: {},
+    maxRounds, round: 0, status: 'round0', createdAt: now, updatedAt: now, submissions: {},
   };
   const path = debateFile(state.id, env, true);
   const lockPath = `${path}.lock`;
@@ -217,9 +219,45 @@ export function submitClaims(id, options = {}, env = process.env) {
       const topicKey = identifier(raw.topicKey ?? raw.id, `claims[${index}].id`);
       return { claim, evidence, ...(assumptions ? { assumptions } : {}), ...(topicKey ? { topicKey } : {}) };
     });
+    const previous = state.submissions[actor];
+    if (previous && JSON.stringify(previous.claims) === JSON.stringify(claims)) {
+      return { id: state.id, status: state.status, submitted: Object.keys(state.submissions),
+        pending: state.participants.filter(p => !Object.hasOwn(state.submissions, p)) };
+    }
+    if (state.status === 'ready_for_human') throw new Error(`Debate ${id} is already closed`);
+    const previousGroups = groupedClaims(state);
     const now = Date.now();
     state.submissions[actor] = { actor, submittedAt: now, claims };
-    if (state.participants.every(p => Object.hasOwn(state.submissions, p))) state.status = 'ready';
+    const candidateGroups = groupedClaims(state);
+    const positions = group => (group?.positions ?? []).filter(position => position.actor === actor).map(position => JSON.stringify(position)).sort();
+    let reopened = false;
+    for (const group of previousGroups) {
+      const before = positions(group);
+      const after = positions(candidateGroups.find(candidate => candidate.id === group.id));
+      const changed = JSON.stringify(before) !== JSON.stringify(after);
+      if (group.responses.length && before.length && changed) {
+        let matched = 0;
+        for (const position of after) if (position === before[matched]) matched++;
+        if (matched !== before.length) throw new Error('Cannot replace a position after it has responses');
+      }
+      if (group.status !== 'open' && group.topicKey && after.length && changed) {
+        reopened = true;
+        const reply = state.replies[group.id];
+        const exhausted = state.participants.every(participant => reply.responses.filter(response => response.actor === participant).length >= (state.maxRounds ?? 2));
+        reply.status = exhausted ? 'tradeoff' : 'open';
+        if (exhausted) reply.circuitBroken = true;
+        else delete reply.circuitBroken;
+        delete reply.resolvedBy;
+      }
+    }
+    if (state.participants.every(p => Object.hasOwn(state.submissions, p))) {
+      state.status = 'ready';
+      state.round = Math.max(state.round ?? 0, 1);
+    }
+    const groups = reopened ? groupedClaims(state) : candidateGroups;
+    const activeIds = new Set(groups.map(group => group.id));
+    for (const [key, disputeId] of Object.entries(state.disputeIds)) if (!activeIds.has(disputeId)) delete state.disputeIds[key];
+    if (state.status === 'ready' && groups.length && groups.every(group => group.status !== 'open')) state.status = 'ready_for_human';
     state.updatedAt = now;
     writeAtomicJson(debateFile(id, env), state);
     return {
@@ -231,20 +269,108 @@ export function submitClaims(id, options = {}, env = process.env) {
 }
 
 function groupedClaims(state) {
-  const groups = [];
-  const keyed = new Map();
+  const groups = [], records = [];
+  const keyed = new Map(), counts = new Map();
+  const ids = state.disputeIds ??= {};
+  let next = Math.max(state.nextDisputeId ?? 1, Object.values(ids).reduce((max, id) => /^D\d+$/.test(id) ? Math.max(max, Number(id.slice(1)) + 1) : max, 1));
   for (const actor of state.participants) {
     for (const item of state.submissions[actor]?.claims ?? []) {
-      let group = item.topicKey && keyed.get(item.topicKey);
-      if (!group) {
-        group = { ...(item.topicKey ? { topicKey: item.topicKey } : {}), title: item.claim.slice(0, 120), positions: [] };
-        groups.push(group);
-        if (item.topicKey) keyed.set(item.topicKey, group);
-      }
-      group.positions.push({ actor, claim: item.claim, evidence: item.evidence, ...(item.assumptions ? { assumptions: item.assumptions } : {}) });
+      const key = item.topicKey ? null : `position:${createHash('sha256').update(JSON.stringify([actor, item.claim, item.evidence, item.assumptions])).digest('hex')}`;
+      if (key) counts.set(key, (counts.get(key) ?? 0) + 1);
+      records.push({ actor, item, key });
     }
   }
+  const existing = new Map();
+  for (const [key, id] of Object.entries(ids)) {
+    const match = /^(position:[0-9a-f]{64}):(\d+)$/.exec(key);
+    if (!match || !counts.has(match[1])) continue;
+    if (!existing.has(match[1])) existing.set(match[1], []);
+    existing.get(match[1]).push({ key, id, slot: Number(match[2]) });
+  }
+  for (const [key, entries] of existing) {
+    entries.sort((a, b) => a.slot - b.slot);
+    const count = counts.get(key);
+    const protectedEntries = entries.filter(entry => state.replies?.[entry.id]?.responses?.length);
+    const wanted = new Set([...protectedEntries, ...entries.filter(entry => !state.replies?.[entry.id]?.responses?.length)].slice(0, count).map(entry => entry.id));
+    const selected = entries.filter(entry => wanted.has(entry.id));
+    for (const entry of entries) delete ids[entry.key];
+    selected.forEach((entry, index) => { ids[`${key}:${index}`] = entry.id; });
+  }
+  const occurrences = new Map();
+  for (const { actor, item, key } of records) {
+    let group = item.topicKey && keyed.get(item.topicKey);
+    if (!group) {
+      const slot = key ? occurrences.get(key) ?? 0 : 0;
+      if (key) occurrences.set(key, slot + 1);
+      const identity = key ? `${key}:${slot}` : `topic:${JSON.stringify(item.topicKey)}`;
+      const id = ids[identity] ?? (ids[identity] = `D${next++}`);
+      const reply = state.replies?.[id];
+      group = { id, ...(item.topicKey ? { topicKey: item.topicKey } : {}), title: item.claim.slice(0, 120), positions: [],
+        status: reply?.status ?? 'open', roundsUsed: reply?.roundsUsed ?? 0, responses: reply?.responses ?? [],
+        ...(reply?.resolvedBy ? { resolvedBy: reply.resolvedBy } : {}), ...(reply?.circuitBroken ? { circuitBroken: true } : {}) };
+      groups.push(group);
+      if (item.topicKey) keyed.set(item.topicKey, group);
+    }
+    group.positions.push({ actor, claim: item.claim, evidence: item.evidence, ...(item.assumptions ? { assumptions: item.assumptions } : {}) });
+  }
+  state.nextDisputeId = next;
   return groups;
+}
+
+export function respondDispute(id, options = {}, env = process.env) {
+  return withDebateLock(id, env, () => {
+    const state = readDebate(id, env);
+    const actor = identifier(options.actor, 'actor', true);
+    if (!state.participants.includes(actor)) throw new Error('actor is not a participant');
+    if (state.status === 'ready_for_human') throw new Error(`Debate ${id} is already closed`);
+    if (state.mode === 'blind' && state.status === 'round0') throw new Error('Blind lock active: waiting for all submissions');
+    const disputeId = identifier(options.disputeId, 'disputeId', true);
+    const groups = groupedClaims(state);
+    const group = groups.find(item => item.id === disputeId) ?? (/^D\d+$/.test(disputeId) ? undefined : groups.find(item => item.topicKey === disputeId));
+    if (!group) throw new Error('Unknown dispute');
+    if (group.status !== 'open') throw new Error(`Dispute ${group.id} is already ${group.status}`);
+    const fields = { stance: options.stance, evidence: options.evidence, summary: options.summary };
+    for (const [field, value] of Object.entries(fields)) {
+      if (value !== undefined && value !== null && typeof value !== 'string') throw new Error(`${field} must be a string`);
+      if (typeof value === 'string' && value.length > 1024 * 1024) throw new Error('Debate payload exceeds 1 MiB');
+    }
+    if (Buffer.byteLength(JSON.stringify(fields)) > 1024 * 1024) throw new Error('Debate payload exceeds 1 MiB');
+    const stance = text(fields.stance, 'stance', true, 16).toUpperCase();
+    if (!['ACCEPT', 'REFUTE', 'TRADEOFF'].includes(stance)) throw new Error('stance must be ACCEPT, REFUTE, or TRADEOFF');
+    const evidence = text(fields.evidence, 'evidence', false, 2000);
+    if (state.requireEvidence && stance !== 'TRADEOFF' && !markdownText(evidence).trim()) throw new Error(`${stance} requires evidence`);
+    const summary = text(fields.summary, 'summary', stance === 'TRADEOFF', 2000);
+    if (stance === 'TRADEOFF' && !markdownText(summary).trim()) throw new Error('summary must contain visible text');
+    const maxRounds = state.maxRounds ?? 2;
+    const responseRound = group.responses.filter(response => response.actor === actor).length + 1;
+    const replies = state.replies ??= {};
+    const reply = replies[group.id] ??= { status: 'open', roundsUsed: 0, responses: [] };
+    const finish = () => {
+      if (state.status !== 'round0' && groups.every(item => item.id === group.id ? reply.status !== 'open' : item.status !== 'open')) state.status = 'ready_for_human';
+      state.updatedAt = Date.now();
+      writeAtomicJson(debateFile(id, env), state);
+    };
+    if (responseRound > maxRounds) {
+      reply.status = 'tradeoff';
+      reply.circuitBroken = true;
+      finish();
+      throw new Error(`maxRounds (${maxRounds}) exceeded; dispute ${group.id} moved to TRADEOFF`);
+    }
+    reply.responses.push({ actor, round: responseRound, stance, ...(evidence ? { evidence } : {}), ...(summary ? { summary } : {}), at: Date.now() });
+    reply.roundsUsed = Math.max(reply.roundsUsed, responseRound);
+    state.round = Math.max(state.round ?? 0, responseRound);
+    if (stance === 'ACCEPT' || stance === 'TRADEOFF') {
+      reply.status = stance === 'ACCEPT' ? 'accepted' : 'tradeoff';
+      reply.resolvedBy = actor;
+    } else if (state.participants.every(participant => reply.responses.filter(response => response.actor === participant).length >= maxRounds)) {
+      reply.status = 'tradeoff';
+      reply.circuitBroken = true;
+    }
+    finish();
+    return { id: state.id, status: state.status, round: state.round,
+      dispute: { id: group.id, status: reply.status, roundsUsed: reply.roundsUsed, ...(reply.circuitBroken ? { circuitBroken: true } : {}) },
+      openDisputes: groups.filter(item => item.id === group.id ? reply.status === 'open' : item.status === 'open').length };
+  });
 }
 
 export function getDebateStatus(id, options = {}, env = process.env) {
@@ -253,6 +379,7 @@ export function getDebateStatus(id, options = {}, env = process.env) {
   const viewer = typeof options.viewer === 'string' ? options.viewer.trim() : '';
   return {
     id: state.id, topic: state.topic, mode: state.mode, status: state.status, blindLocked: locked,
+    round: state.round ?? (state.status === 'round0' ? 0 : 1), maxRounds: state.maxRounds ?? 2,
     participants: state.participants, submitted: Object.keys(state.submissions),
     pending: state.participants.filter(p => !Object.hasOwn(state.submissions, p)),
     ...(locked ? (viewer && Object.hasOwn(state.submissions, viewer) ? { ownSubmission: state.submissions[viewer] } : {}) : { disputes: groupedClaims(state) }),
@@ -267,24 +394,37 @@ function markdownText(value) {
 export function renderDebateBrief(id, env = process.env) {
   const state = readDebate(id, env);
   const locked = state.mode === 'blind' && state.status === 'round0';
-  const open = locked ? [] : groupedClaims(state);
+  const groups = locked ? [] : groupedClaims(state);
+  const open = groups.filter(group => group.status === 'open');
+  const accepted = groups.filter(group => group.status === 'accepted');
+  const tradeoffs = groups.filter(group => group.status === 'tradeoff');
+  const round = state.round ?? (state.status === 'round0' ? 0 : 1);
+  const maxRounds = state.maxRounds ?? 2;
   const lines = [
     `# Debate Brief: ${markdownText(state.topic)}`,
-    `ID: \`${state.id}\` | Mode: \`${state.mode}\` | Status: \`${state.status}\``,
+    `ID: \`${state.id}\` | Mode: \`${state.mode}\` | Status: \`${state.status}\` | Rounds: ${round}/${maxRounds}`,
     `Participants: ${state.participants.map(markdownText).join(', ')}`, '',
   ];
   if (locked) {
     const pending = state.participants.filter(p => !Object.hasOwn(state.submissions, p));
     lines.push(`Blind lock active — waiting for Round 0 submissions from: ${pending.map(markdownText).join(', ')}`);
   } else {
-    lines.push(`## Collected positions (${open.length})`);
-    if (!open.length) lines.push('- (none)');
-    for (const group of open) {
-      lines.push(`- **${markdownText(group.title)}**${group.topicKey ? ` (${markdownText(group.topicKey)})` : ''}`);
-      for (const position of group.positions) {
-        lines.push(`  - ${markdownText(position.actor)}: ${markdownText(position.claim)}${position.evidence ? ` [evidence: ${markdownText(position.evidence)}]` : ''}`);
+    for (const [heading, items] of [['Converged', accepted], ['Needs Human Decision / Tradeoffs', tradeoffs], ['Open Disputes', open]]) {
+      lines.push(`## ${heading} (${items.length})`);
+      if (!items.length) lines.push('- (none)');
+      for (const group of items) {
+        lines.push(`- **${markdownText(group.title)}** (${group.id}${group.topicKey ? `, ${markdownText(group.topicKey)}` : ''}; ${group.status})`);
+        for (const position of group.positions) {
+          lines.push(`  - ${markdownText(position.actor)}: ${markdownText(position.claim)}${position.evidence ? ` [evidence: ${markdownText(position.evidence)}]` : ''}`);
+        }
+        for (const response of group.responses) {
+          lines.push(`  - ${markdownText(response.actor)} (R${response.round} ${response.stance}): ${markdownText(response.summary || response.evidence || '')}${response.summary && response.evidence ? ` [evidence: ${markdownText(response.evidence)}]` : ''}`);
+        }
       }
+      lines.push('');
     }
   }
-  return { id: state.id, topic: state.topic, status: state.status, open, markdown: lines.join('\n') };
+  return { id: state.id, topic: state.topic, status: state.status, round, maxRounds,
+    counts: locked ? { accepted: null, tradeoffs: null, open: null } : { accepted: accepted.length, tradeoffs: tradeoffs.length, open: open.length },
+    open, accepted, tradeoffs, markdown: lines.join('\n') };
 }

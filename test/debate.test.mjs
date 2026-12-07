@@ -43,7 +43,7 @@ test('blind collection hides other submissions until all participants submit', a
   const help = spawnSync(process.execPath, [cli, 'debate', '--help'], { env, encoding: 'utf8' });
   assert.equal(help.status, 0, help.stderr);
   assert.match(help.stdout, /actor|viewer/i);
-  assert.doesNotMatch(help.stdout, /respond|max.rounds/i);
+  assert.match(help.stdout, /respond|max.rounds/i);
   assert.notEqual(run(['respond', debate.id]).status, 0);
 });
 
@@ -618,4 +618,359 @@ require('node:module').syncBuiltinESMExports();`);
   delete env.NODE_OPTIONS;
   const next = json(['open', '--topic', 'After crash', '--participants', 'alice,bob']);
   assert.equal(json(['submit', next.id, '--actor', 'alice', '--claim', 'yes', '--evidence', 'proof']).status, 'round0');
+});
+
+test('responses: participants can refute and the status and brief show the response safely', async t => {
+  const { json } = await fixture(t);
+  const debate = json(['open', '--topic', 'Replies', '--participants', 'alice,bob']);
+  for (const actor of ['alice', 'bob']) json(['submit', debate.id, '--actor', actor, '--claims', JSON.stringify([{ id: 'cache', claim: `${actor} claim`, evidence: 'proof' }])]);
+  const receipt = json(['respond', debate.id, '--actor', 'alice', '--dispute', 'cache', '--stdin'], JSON.stringify({ stance: 'REFUTE', evidence: 'test output', summary: 'reply\n# forged\u001b[2J <img src=x>' }));
+  assert.equal(receipt.dispute.status, 'open');
+  const status = json(['status', debate.id]);
+  assert.equal(status.disputes[0].id, 'D1');
+  assert.equal(status.disputes[0].responses[0].actor, 'alice');
+  assert.equal(status.disputes[0].responses[0].stance, 'REFUTE');
+  const brief = json(['brief', debate.id]);
+  assert.match(brief.markdown, /reply/);
+  assert.doesNotMatch(brief.markdown, /\n# forged|\u001b|<img src=x>/);
+});
+
+test('responses: blind lock, participant membership and response evidence are enforced', async t => {
+  const { json, run } = await fixture(t);
+  const debate = json(['open', '--topic', 'Boundaries', '--participants', 'alice,bob']);
+  json(['submit', debate.id, '--actor', 'alice', '--claims', JSON.stringify([{ id: 'shared', claim: 'private claim', evidence: 'proof' }])]);
+  let result = run(['respond', debate.id, '--actor', 'alice', '--dispute', 'shared', '--stance', 'REFUTE', '--evidence', 'proof']);
+  assert.match(result.stderr, /blind lock/i);
+  assert.doesNotMatch(result.stderr, /private claim/);
+  json(['submit', debate.id, '--actor', 'bob', '--claims', JSON.stringify([{ id: 'shared', claim: 'other', evidence: 'proof' }])]);
+  for (const args of [
+    ['--actor', 'mallory', '--dispute', 'shared', '--stance', 'REFUTE', '--evidence', 'proof'],
+    ['--actor', 'alice', '--dispute', 'missing', '--stance', 'REFUTE', '--evidence', 'proof'],
+    ['--actor', 'alice', '--dispute', 'shared', '--stance', 'INVALID'],
+    ['--actor', 'alice', '--dispute', 'shared', '--stance', 'REFUTE'],
+    ['--actor', 'alice', '--dispute', 'shared', '--stance', 'TRADEOFF'],
+  ]) assert.notEqual(run(['respond', debate.id, ...args]).status, 0);
+  assert.deepEqual(json(['status', debate.id]).disputes[0].responses, []);
+});
+
+test('responses: acceptance and bounded rounds expose final outcomes', async t => {
+  const { json, run } = await fixture(t);
+  for (const value of ['0', '11', '1.5', 'bad']) assert.notEqual(run(['open', '--topic', 'Rounds', '--participants', 'alice,bob', '--max-rounds', value]).status, 0);
+  const debate = json(['open', '--topic', 'Rounds', '--participants', 'alice,bob', '--max-rounds', '1']);
+  for (const actor of ['alice', 'bob']) json(['submit', debate.id, '--actor', actor, '--claims', JSON.stringify([{ id: 'shared', claim: actor, evidence: 'proof' }])]);
+  json(['respond', debate.id, '--actor', 'alice', '--dispute', 'shared', '--stance', 'REFUTE', '--evidence', 'first']);
+  const result = json(['respond', debate.id, '--actor', 'bob', '--dispute', 'shared', '--stance', 'REFUTE', '--evidence', 'second']);
+  assert.equal(result.dispute.status, 'tradeoff');
+  assert.equal(result.dispute.circuitBroken, true);
+  assert.equal(result.status, 'ready_for_human');
+  assert.match(json(['brief', debate.id]).markdown, /first|second/);
+  assert.notEqual(run(['respond', debate.id, '--actor', 'alice', '--dispute', 'shared', '--stance', 'ACCEPT', '--evidence', 'proof']).status, 0);
+  const accepted = json(['open', '--topic', 'Accept', '--participants', 'alice,bob', '--no-evidence']);
+  for (const actor of ['alice', 'bob']) json(['submit', accepted.id, '--actor', actor, '--claims', JSON.stringify([{ id: 'a', claim: actor }])]);
+  assert.equal(json(['respond', accepted.id, '--actor', 'bob', '--dispute', 'a', '--stance', 'accept']).dispute.status, 'accepted');
+  assert.equal(json(['brief', accepted.id]).accepted.length, 1);
+});
+
+test('responses: old collection records remain readable and can be answered', async t => {
+  const { root, json } = await fixture(t);
+  const debate = json(['open', '--topic', 'Legacy', '--participants', 'alice,bob']);
+  for (const actor of ['alice', 'bob']) json(['submit', debate.id, '--actor', actor, '--claims', JSON.stringify([{ id: 'old', claim: actor, evidence: 'proof' }])]);
+  const path = join(root, 'agent-session', 'debates', `${debate.id}.json`);
+  const state = JSON.parse(await readFile(path, 'utf8'));
+  for (const key of ['maxRounds', 'round', 'disputeIds', 'nextDisputeId', 'replies']) delete state[key];
+  await writeFile(path, JSON.stringify(state));
+  const before = json(['status', debate.id]);
+  assert.equal(before.disputes[0].id, 'D1');
+  assert.equal(json(['respond', debate.id, '--actor', 'alice', '--dispute', 'D1', '--stance', 'TRADEOFF', '--summary', 'requires a decision']).status, 'ready_for_human');
+  assert.match(json(['brief', debate.id]).markdown, /requires a decision/);
+});
+
+test('responses: dispute IDs stay stable when an earlier participant submits later', async t => {
+  const { json } = await fixture(t);
+  const debate = json(['open', '--topic', 'Stable IDs', '--mode', 'open', '--participants', 'alice,bob']);
+  json(['submit', debate.id, '--actor', 'bob', '--claims', JSON.stringify([{ id: 'bob-topic', claim: 'bob', evidence: 'proof' }])]);
+  const before = json(['status', debate.id]).disputes[0];
+  json(['respond', debate.id, '--actor', 'bob', '--dispute', before.id, '--stance', 'REFUTE', '--evidence', 'counter']);
+  json(['submit', debate.id, '--actor', 'alice', '--claims', JSON.stringify([{ id: 'alice-topic', claim: 'alice', evidence: 'proof' }])]);
+  const after = json(['status', debate.id]).disputes.find(item => item.topicKey === 'bob-topic');
+  assert.equal(after.id, before.id);
+  assert.equal(after.responses[0].evidence, 'counter');
+});
+
+test('responses: stdin is bounded, malformed JSON is redacted and sources conflict', async t => {
+  const { json, run } = await fixture(t);
+  const debate = json(['open', '--topic', 'Input', '--participants', 'alice,bob']);
+  for (const actor of ['alice', 'bob']) json(['submit', debate.id, '--actor', actor, '--claims', JSON.stringify([{ id: 'shared', claim: actor, evidence: 'proof' }])]);
+  const args = ['respond', debate.id, '--actor', 'alice', '--dispute', 'shared', '--stdin'];
+  const malformed = run(args, 'PRIVATE-SYNTHETIC-RESPONSE');
+  assert.notEqual(malformed.status, 0);
+  assert.doesNotMatch(malformed.stderr, /PRIVATE-SY/);
+  assert.match(malformed.stderr, /Invalid.*JSON/i);
+  assert.match(run(args, ' '.repeat(1024 * 1024 + 1)).stderr, /exceeds/i);
+  assert.notEqual(run([...args, '--stance', 'REFUTE'], JSON.stringify({ stance: 'REFUTE', evidence: 'proof' })).status, 0);
+});
+
+test('responses: concurrent processes preserve both successful replies', async t => {
+  const { root, env, json } = await fixture(t);
+  assert.equal(typeof (await import(debateModule)).respondDispute, 'function');
+  const debate = json(['open', '--topic', 'Concurrency', '--participants', 'alice,bob']);
+  for (const actor of ['alice', 'bob']) json(['submit', debate.id, '--actor', actor, '--claims', JSON.stringify([{ id: 'shared', claim: actor, evidence: 'proof' }])]);
+  const release = join(root, 'release-replies'), readyA = join(root, 'ready-reply-a'), readyB = join(root, 'ready-reply-b');
+  const source = worker.replace('debate.submitClaims', 'debate.respondDispute');
+  const start = (actor, hold, ready) => {
+    const args = { actor, disputeId: 'shared', stance: 'REFUTE', evidence: `${actor} reply` };
+    const child = spawn(process.execPath, ['--input-type=module', '-e', source], { env: { ...env, DEBATE_MODULE: debateModule, DEBATE_ID: debate.id, ARGS: JSON.stringify(args), HOLD: hold ? '1' : '0', READY: ready, RELEASE: release }, stdio: ['ignore', 'pipe', 'pipe'] });
+    t.after(() => child.kill('SIGKILL'));
+    return new Promise((resolve, reject) => { let stderr = ''; child.stderr.on('data', chunk => { stderr += chunk; }); child.on('error', reject); child.on('close', code => code === 0 ? resolve() : reject(new Error(stderr))); });
+  };
+  const first = start('alice', true, readyA);
+  await waitForFile(readyA);
+  const second = start('bob', false, readyB);
+  await waitForFile(readyB);
+  await writeFile(release, 'release');
+  await Promise.all([first, second]);
+  assert.deepEqual(json(['status', debate.id]).disputes[0].responses.map(item => item.actor).sort(), ['alice', 'bob']);
+});
+
+test('responses: generated dispute IDs take precedence over matching topic keys', async t => {
+  const { json } = await fixture(t);
+  const debate = json(['open', '--topic', 'IDs', '--participants', 'alice,bob']);
+  const claims = [{ id: 'first', claim: 'first', evidence: 'proof' }, { id: 'D1', claim: 'second', evidence: 'proof' }];
+  for (const actor of ['alice', 'bob']) json(['submit', debate.id, '--actor', actor, '--claims', JSON.stringify(claims)]);
+  json(['respond', debate.id, '--actor', 'alice', '--dispute', 'D1', '--stance', 'ACCEPT', '--evidence', 'proof']);
+  const disputes = json(['status', debate.id]).disputes;
+  assert.equal(disputes.find(item => item.topicKey === 'first').status, 'accepted');
+  assert.equal(disputes.find(item => item.topicKey === 'D1').status, 'open');
+});
+
+test('responses: replacing a position cannot discard its recorded responses', async t => {
+  const { json, run } = await fixture(t);
+  const debate = json(['open', '--topic', 'Replacement', '--mode', 'open', '--participants', 'alice,bob']);
+  json(['submit', debate.id, '--actor', 'alice', '--claims', JSON.stringify([{ id: 'x', claim: 'original', evidence: 'proof' }])]);
+  json(['respond', debate.id, '--actor', 'bob', '--dispute', 'x', '--stance', 'REFUTE', '--evidence', 'counter']);
+  assert.notEqual(run(['submit', debate.id, '--actor', 'alice', '--claims', JSON.stringify([{ id: 'y', claim: 'replacement', evidence: 'proof' }])]).status, 0);
+  const dispute = json(['status', debate.id]).disputes[0];
+  assert.equal(dispute.positions[0].claim, 'original');
+  assert.equal(dispute.responses[0].evidence, 'counter');
+});
+
+test('responses: a new position reopens an earlier open-mode acceptance', async t => {
+  const { json } = await fixture(t);
+  const debate = json(['open', '--topic', 'Late position', '--mode', 'open', '--participants', 'alice,bob']);
+  json(['submit', debate.id, '--actor', 'alice', '--claims', JSON.stringify([{ id: 'shared', claim: 'first', evidence: 'proof' }])]);
+  json(['respond', debate.id, '--actor', 'alice', '--dispute', 'shared', '--stance', 'ACCEPT', '--evidence', 'proof']);
+  json(['submit', debate.id, '--actor', 'bob', '--claims', JSON.stringify([{ id: 'shared', claim: 'different', evidence: 'proof' }])]);
+  const status = json(['status', debate.id]);
+  assert.equal(status.status, 'ready');
+  assert.equal(status.disputes[0].status, 'open');
+  assert.equal(status.disputes[0].responses[0].stance, 'ACCEPT');
+  assert.deepEqual(status.disputes[0].positions.map(position => position.actor), ['alice', 'bob']);
+});
+
+test('responses: exceeding an individual round cap records a human tradeoff', async t => {
+  const { json, run } = await fixture(t);
+  const debate = json(['open', '--topic', 'Cap', '--participants', 'alice,bob', '--max-rounds', '1']);
+  for (const actor of ['alice', 'bob']) json(['submit', debate.id, '--actor', actor, '--claims', JSON.stringify([{ id: 'x', claim: actor, evidence: 'proof' }])]);
+  const args = ['respond', debate.id, '--actor', 'alice', '--dispute', 'x', '--stance', 'REFUTE', '--evidence', 'counter'];
+  json(args);
+  const over = run(args);
+  assert.notEqual(over.status, 0);
+  assert.match(over.stderr, /maxRounds/);
+  const status = json(['status', debate.id]);
+  assert.equal(status.status, 'ready_for_human');
+  assert.equal(status.disputes[0].status, 'tradeoff');
+  assert.equal(status.disputes[0].circuitBroken, true);
+  assert.equal(status.disputes[0].responses.length, 1);
+});
+
+test('responses: invalid API fields are rejected without serializing caller objects', async t => {
+  const { env, json } = await fixture(t);
+  const debate = json(['open', '--topic', 'Types', '--participants', 'alice,bob']);
+  for (const actor of ['alice', 'bob']) json(['submit', debate.id, '--actor', actor, '--claims', JSON.stringify([{ id: 'x', claim: actor, evidence: 'proof' }])]);
+  const { respondDispute } = await import(debateModule);
+  const args = { actor: 'alice', disputeId: 'x', stance: 'REFUTE', evidence: { toJSON() { throw new Error('caller object serialized'); } } };
+  assert.throws(() => respondDispute(debate.id, args, env), /evidence must be a string/);
+  assert.throws(() => respondDispute(debate.id, { ...args, evidence: 'x'.repeat(1024 * 1024 + 1) }, env), /exceeds/i);
+  assert.deepEqual(json(['status', debate.id]).disputes[0].responses, []);
+});
+
+test('responses: brief reports round limits and categorized outcomes without leaking blind counts', async t => {
+  const { json } = await fixture(t);
+  const debate = json(['open', '--topic', 'Brief outcomes', '--participants', 'alice,bob', '--max-rounds', '1']);
+  json(['submit', debate.id, '--actor', 'alice', '--claims', JSON.stringify([{ id: 'x', claim: 'first', evidence: 'proof' }])]);
+  const locked = json(['brief', debate.id]);
+  assert.deepEqual(locked.counts, { accepted: null, tradeoffs: null, open: null });
+  assert.doesNotMatch(JSON.stringify(locked), /first/);
+  json(['submit', debate.id, '--actor', 'bob', '--claims', JSON.stringify([{ id: 'x', claim: 'second', evidence: 'proof' }])]);
+  json(['respond', debate.id, '--actor', 'bob', '--dispute', 'x', '--stance', 'TRADEOFF', '--summary', 'human choice']);
+  const brief = json(['brief', debate.id]);
+  assert.equal(brief.round, 1);
+  assert.equal(brief.maxRounds, 1);
+  assert.deepEqual(brief.counts, { accepted: 0, tradeoffs: 1, open: 0 });
+  assert.match(brief.markdown, /Needs Human Decision[\s\S]*human choice/);
+});
+
+test('responses: replacing unanswered positions does not grow or reuse obsolete dispute IDs', async t => {
+  const { root, json, run } = await fixture(t);
+  const debate = json(['open', '--topic', 'Replacement IDs', '--mode', 'open', '--participants', 'alice,bob']);
+  const ids = [];
+  for (let index = 0; index < 4; index++) {
+    json(['submit', debate.id, '--actor', 'alice', '--claims', JSON.stringify([{ id: `topic-${index}`, claim: `claim-${index}`, evidence: 'proof' }])]);
+    ids.push(json(['status', debate.id]).disputes[0].id);
+  }
+  assert.equal(new Set(ids).size, 4);
+  const path = join(root, 'agent-session', 'debates', `${debate.id}.json`);
+  const state = JSON.parse(await readFile(path, 'utf8'));
+  assert.equal(Object.keys(state.disputeIds).length, 1);
+  assert.notEqual(run(['respond', debate.id, '--actor', 'bob', '--dispute', ids[0], '--stance', 'REFUTE', '--evidence', 'proof']).status, 0);
+  assert.equal(json(['respond', debate.id, '--actor', 'bob', '--dispute', ids[3], '--stance', 'REFUTE', '--evidence', 'proof']).dispute.id, ids[3]);
+});
+
+test('responses: replacing an unkeyed position invalidates its old dispute ID', async t => {
+  const { json, run } = await fixture(t);
+  const debate = json(['open', '--topic', 'Unkeyed IDs', '--mode', 'open', '--participants', 'alice,bob']);
+  json(['submit', debate.id, '--actor', 'alice', '--claim', 'original', '--evidence', 'proof']);
+  const oldId = json(['status', debate.id]).disputes[0].id;
+  json(['submit', debate.id, '--actor', 'alice', '--claim', 'replacement', '--evidence', 'proof']);
+  const current = json(['status', debate.id]).disputes[0];
+  assert.notEqual(current.id, oldId);
+  assert.notEqual(run(['respond', debate.id, '--actor', 'bob', '--dispute', oldId, '--stance', 'REFUTE', '--evidence', 'proof']).status, 0);
+  assert.equal(json(['respond', debate.id, '--actor', 'bob', '--dispute', current.id, '--stance', 'REFUTE', '--evidence', 'proof']).dispute.id, current.id);
+});
+
+test('review: withdrawn dispute IDs do not fall back to another topic key', async t => {
+  const { json, run } = await fixture(t);
+  const debate = json(['open', '--topic', 'Reserved IDs', '--mode', 'open', '--participants', 'alice,bob']);
+  json(['submit', debate.id, '--actor', 'alice', '--claims', JSON.stringify([{ id: 'old', claim: 'old', evidence: 'proof' }])]);
+  const oldId = json(['status', debate.id]).disputes[0].id;
+  json(['submit', debate.id, '--actor', 'alice', '--claims', JSON.stringify([{ id: oldId, claim: 'new topic', evidence: 'proof' }])]);
+  const current = json(['status', debate.id]).disputes[0];
+  assert.notEqual(current.id, oldId);
+  const result = run(['respond', debate.id, '--actor', 'bob', '--dispute', oldId, '--stance', 'REFUTE', '--evidence', 'proof']);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /Unknown dispute/);
+  assert.deepEqual(json(['status', debate.id]).disputes[0].responses, []);
+  assert.equal(json(['respond', debate.id, '--actor', 'bob', '--dispute', current.id, '--stance', 'REFUTE', '--evidence', 'proof']).dispute.id, current.id);
+});
+
+test('review: exhausted tradeoff stays closed when a late position arrives', async t => {
+  const { json, run } = await fixture(t);
+  const debate = json(['open', '--topic', 'Late exhaustion', '--mode', 'open', '--participants', 'alice,bob', '--max-rounds', '1']);
+  json(['submit', debate.id, '--actor', 'alice', '--claims', JSON.stringify([{ id: 'shared', claim: 'first', evidence: 'proof' }])]);
+  for (const actor of ['alice', 'bob']) json(['respond', debate.id, '--actor', actor, '--dispute', 'shared', '--stance', 'REFUTE', '--evidence', 'proof']);
+  json(['submit', debate.id, '--actor', 'bob', '--claims', JSON.stringify([{ id: 'shared', claim: 'late', evidence: 'proof' }])]);
+  const status = json(['status', debate.id]);
+  assert.equal(status.status, 'ready_for_human');
+  assert.equal(status.disputes[0].status, 'tradeoff');
+  assert.equal(status.disputes[0].circuitBroken, true);
+  assert.equal(status.disputes[0].responses.length, 2);
+  assert.notEqual(run(['respond', debate.id, '--actor', 'alice', '--dispute', 'shared', '--stance', 'ACCEPT', '--evidence', 'proof']).status, 0);
+});
+
+test('review: an answered position stays unchanged while other positions can be retried or revised', async t => {
+  const { json, run } = await fixture(t);
+  const debate = json(['open', '--topic', 'Selective changes', '--mode', 'open', '--participants', 'alice,bob']);
+  const original = [{ id: 'answered', claim: 'keep', evidence: 'proof' }, { id: 'other', claim: 'change me', evidence: 'proof' }];
+  const submit = claims => ['submit', debate.id, '--actor', 'alice', '--claims', JSON.stringify(claims)];
+  json(submit(original));
+  json(['respond', debate.id, '--actor', 'bob', '--dispute', 'answered', '--stance', 'REFUTE', '--evidence', 'counter']);
+  assert.equal(json(submit(original)).status, 'round0');
+  const revised = [original[0], { ...original[1], claim: 'changed' }];
+  assert.equal(json(submit(revised)).status, 'round0');
+  assert.notEqual(run(submit([revised[1]])).status, 0);
+  assert.notEqual(run(submit([{ ...revised[0], evidence: 'different' }, revised[1]])).status, 0);
+  const disputes = json(['status', debate.id]).disputes;
+  assert.equal(disputes.find(item => item.topicKey === 'answered').responses[0].evidence, 'counter');
+  assert.equal(disputes.find(item => item.topicKey === 'other').positions[0].claim, 'changed');
+});
+
+test('review: inserting unkeyed positions preserves duplicate IDs and answered duplicates', async t => {
+  const { json, run } = await fixture(t);
+  const debate = json(['open', '--topic', 'Stable duplicates', '--mode', 'open', '--participants', 'alice,bob']);
+  const dup = { claim: 'same', evidence: 'proof' }, tail = { claim: 'tail', evidence: 'proof' }, inserted = { claim: 'inserted', evidence: 'proof' };
+  const submit = claims => ['submit', debate.id, '--actor', 'alice', '--claims', JSON.stringify(claims)];
+  json(submit([dup, dup, tail]));
+  const before = json(['status', debate.id]).disputes;
+  const duplicateIds = before.filter(item => item.title === 'same').map(item => item.id);
+  assert.equal(new Set(duplicateIds).size, 2);
+  const tailId = before.find(item => item.title === 'tail').id;
+  json(['respond', debate.id, '--actor', 'bob', '--dispute', duplicateIds[1], '--stance', 'REFUTE', '--evidence', 'counter']);
+  json(submit([inserted, dup, dup, tail]));
+  let disputes = json(['status', debate.id]).disputes;
+  assert.deepEqual(disputes.filter(item => item.title === 'same').map(item => item.id), duplicateIds);
+  assert.equal(disputes.find(item => item.title === 'tail').id, tailId);
+  json(submit([inserted, dup, tail]));
+  disputes = json(['status', debate.id]).disputes;
+  assert.equal(disputes.find(item => item.title === 'same').id, duplicateIds[1]);
+  assert.equal(disputes.find(item => item.title === 'same').responses[0].evidence, 'counter');
+  assert.notEqual(run(submit([inserted, tail])).status, 0);
+});
+
+test('review: response API reads validated fields only once', async t => {
+  const { env, json } = await fixture(t);
+  const debate = json(['open', '--topic', 'Getter', '--participants', 'alice,bob']);
+  for (const actor of ['alice', 'bob']) json(['submit', debate.id, '--actor', actor, '--claims', JSON.stringify([{ id: 'x', claim: actor, evidence: 'proof' }])]);
+  const { respondDispute } = await import(debateModule);
+  let reads = 0;
+  const options = { actor: 'alice', disputeId: 'x', stance: 'REFUTE', get evidence() { return ++reads === 1 ? 'validated proof' : '\u001b\u009b'; } };
+  respondDispute(debate.id, options, env);
+  assert.equal(reads, 1);
+  assert.equal(json(['status', debate.id]).disputes[0].responses[0].evidence, 'validated proof');
+});
+
+test('review: required response evidence and summary contain visible text', async t => {
+  const { env, json } = await fixture(t);
+  const debate = json(['open', '--topic', 'Visible evidence', '--participants', 'alice,bob']);
+  for (const actor of ['alice', 'bob']) json(['submit', debate.id, '--actor', actor, '--claims', JSON.stringify([{ id: 'x', claim: actor, evidence: 'proof' }])]);
+  const { respondDispute } = await import(debateModule);
+  assert.throws(() => respondDispute(debate.id, { actor: 'alice', disputeId: 'x', stance: 'REFUTE', evidence: '\u001b\u009b' }, env), /requires evidence/);
+  assert.throws(() => respondDispute(debate.id, { actor: 'alice', disputeId: 'x', stance: 'TRADEOFF', summary: '\u001b\u009b' }, env), /summary/);
+  assert.deepEqual(json(['status', debate.id]).disputes[0].responses, []);
+});
+
+test('review: identical open-mode retries remain harmless after closure while blind locking remains strict', async t => {
+  const { json, run } = await fixture(t);
+  const claims = JSON.stringify([{ id: 'x', claim: 'same', evidence: 'proof' }]);
+  const open = json(['open', '--topic', 'Retry closed', '--mode', 'open', '--participants', 'alice,bob']);
+  for (const actor of ['alice', 'bob']) json(['submit', open.id, '--actor', actor, '--claims', claims]);
+  json(['respond', open.id, '--actor', 'bob', '--dispute', 'x', '--stance', 'ACCEPT', '--evidence', 'proof']);
+  assert.equal(json(['submit', open.id, '--actor', 'alice', '--claims', claims]).status, 'ready_for_human');
+  assert.notEqual(run(['submit', open.id, '--actor', 'alice', '--claims', JSON.stringify([{ id: 'x', claim: 'changed', evidence: 'proof' }])]).status, 0);
+  const blind = json(['open', '--topic', 'Blind retry', '--participants', 'alice,bob']);
+  for (const actor of ['alice', 'bob']) json(['submit', blind.id, '--actor', actor, '--claims', claims]);
+  assert.notEqual(run(['submit', blind.id, '--actor', 'alice', '--claims', claims]).status, 0);
+});
+
+test('review: adding a position to an answered topic preserves and reopens it', async t => {
+  const { json, run } = await fixture(t);
+  const debate = json(['open', '--topic', 'Same topic additions', '--mode', 'open', '--participants', 'alice,bob']);
+  const original = { id: 'x', claim: 'original', evidence: 'proof' };
+  const added = { id: 'x', claim: 'additional', evidence: 'other proof' };
+  const submit = claims => ['submit', debate.id, '--actor', 'alice', '--claims', JSON.stringify(claims)];
+  json(submit([original]));
+  json(['respond', debate.id, '--actor', 'bob', '--dispute', 'x', '--stance', 'ACCEPT', '--evidence', 'agreement']);
+  assert.equal(json(['status', debate.id]).disputes[0].status, 'accepted');
+  assert.equal(json(submit([original, added])).status, 'round0');
+  const dispute = json(['status', debate.id]).disputes[0];
+  assert.equal(dispute.status, 'open');
+  assert.deepEqual(dispute.positions.map(position => position.claim), ['original', 'additional']);
+  assert.equal(dispute.responses[0].evidence, 'agreement');
+  assert.notEqual(run(submit([added])).status, 0);
+  assert.deepEqual(json(['status', debate.id]).disputes[0].positions.map(position => position.claim), ['original', 'additional']);
+});
+
+test('review: duplicate answered positions require their full occurrence count', async t => {
+  const { json, run } = await fixture(t);
+  const debate = json(['open', '--topic', 'Same topic duplicates', '--mode', 'open', '--participants', 'alice,bob']);
+  const original = { id: 'x', claim: 'duplicate', evidence: 'proof' };
+  const other = { id: 'x', claim: 'other', evidence: 'proof' };
+  const submit = claims => ['submit', debate.id, '--actor', 'alice', '--claims', JSON.stringify(claims)];
+  json(submit([original, original]));
+  json(['respond', debate.id, '--actor', 'bob', '--dispute', 'x', '--stance', 'REFUTE', '--evidence', 'counter']);
+  assert.notEqual(run(submit([original, other])).status, 0);
+  assert.deepEqual(json(['status', debate.id]).disputes[0].positions.map(position => position.claim), ['duplicate', 'duplicate']);
+  json(submit([original, other, original]));
+  const dispute = json(['status', debate.id]).disputes[0];
+  assert.deepEqual(dispute.positions.map(position => position.claim), ['duplicate', 'other', 'duplicate']);
+  assert.equal(dispute.responses[0].evidence, 'counter');
 });
