@@ -329,13 +329,14 @@ test('older and unrecognized OMP endpoints report unknown without probing again'
 const fakeOmp = String.raw`#!/usr/bin/env node
 const { createInterface } = require('node:readline');
 const { join } = require('node:path');
-const { existsSync, writeFileSync } = require('node:fs');
+const { appendFileSync, existsSync, writeFileSync } = require('node:fs');
 const args = process.argv.slice(2);
 if (args[0] === 'collab') { console.log(JSON.stringify({ version: 1, hosts: [] })); process.exit(0); }
 if (args[0] === 'session') { console.log(JSON.stringify({ held: [], unknown: [] })); process.exit(0); }
 if (args[0] !== '--mode' || args[1] !== 'rpc' || args[2] !== '--session-dir' || !args[3] || args[4] !== '--approval-mode' || args[5] !== 'yolo' || args.includes('--no-ui') || args.includes('--auto-approve') || process.env.PERCH_MANAGED_WORKER !== '1') process.exit(4);
 const file = join(args[3], 'fixture.jsonl');
 let sessionId = 'fixture-original', busy = false, asyncPending = false, uiTurn, uiDelay = 150, uiLocal = false;
+let stateRequests = 0, staleRequests = 0, terminalTurn, heldSteer;
 const messages = [];
 const emit = frame => process.stdout.write(JSON.stringify(frame) + '\n');
 const reply = (req, data) => emit({ type: 'response', id: req.id, command: req.type, success: true, data });
@@ -355,8 +356,68 @@ emit({ type: 'ready', protocolVersion: 1, supportedProtocolVersions: [1, 2] });
 createInterface({ input: process.stdin }).on('line', line => {
   const req = JSON.parse(line);
   if (req.type === 'negotiate_protocol') return reply(req, { protocolVersion: 2 });
-  if (req.type === 'get_state') return reply(req, { sessionId, sessionFile: file, sessionName: 'Fixture', messageCount: messages.length, isStreaming: busy, hasPendingAsyncWork: asyncPending, isSettled: !busy && !asyncPending });
+  if (req.type === 'get_state') {
+    const state = () => reply(req, { sessionId, sessionFile: file, sessionName: 'Fixture', messageCount: messages.length, isStreaming: busy, hasPendingAsyncWork: asyncPending, isSettled: !busy && !asyncPending });
+    if (heldSteer && existsSync(join(process.cwd(), 'stale-snapshot-trigger')) && ++staleRequests === 2) {
+      const stateFrame = { type: 'response', id: req.id, command: req.type, success: true, data: { sessionId, sessionFile: file, sessionName: 'Fixture', messageCount: messages.length, isStreaming: false, hasPendingAsyncWork: false, isSettled: true } };
+      const steerFrame = { type: 'response', id: heldSteer.id, command: 'steer', success: true };
+      heldSteer = null;
+      process.stdout.write(JSON.stringify(stateFrame) + '\n' + JSON.stringify(steerFrame) + '\n');
+      busy = true;
+      writeFileSync(join(process.cwd(), 'stale-snapshot-sent'), 'yes');
+      const timer = setInterval(() => {
+        if (!existsSync(join(process.cwd(), 'stale-work-release'))) return;
+        clearInterval(timer);
+        busy = false;
+      }, 5);
+      return;
+    }
+    if (++stateRequests === 2 && process.env.OMP_ADMISSION_GATE === 'state') {
+      writeFileSync(join(process.cwd(), 'admission-held'), 'state');
+      const timer = setInterval(() => {
+        if (!existsSync(join(process.cwd(), 'admission-release'))) return;
+        clearInterval(timer);
+        state();
+      }, 5);
+      return;
+    }
+    return state();
+  }
   if (req.type === 'get_messages') return reply(req, { messages });
+  if (req.type === 'steer') {
+    if (req.message === 'do-not-overtake') appendFileSync(join(process.cwd(), 'overtook'), req.message);
+    if (req.message === 'stale-snapshot-steer') {
+      heldSteer = req;
+      appendFileSync(join(process.cwd(), 'stale-steer-received'), req.message);
+      return;
+    }
+    if (req.message === 'terminal-race-steer') {
+      busy = false;
+      emit({ type: 'prompt_result', id: terminalTurn, status: process.env.OMP_STEER_TERMINAL, error: { message: 'terminal failure' }, sessionSettled: true });
+      return reply(req);
+    }
+    if (req.message === 'late-steer') {
+      appendFileSync(join(process.cwd(), 'late-steer-received'), req.message);
+      const timer = setInterval(() => {
+        if (!existsSync(join(process.cwd(), 'late-steer-release'))) return;
+        clearInterval(timer);
+        if (process.env.OMP_LATE_STEER === 'reject') return emit({ type: 'response', id: req.id, command: req.type, success: false, error: 'late rejection' });
+        reply(req);
+      }, 5);
+      return;
+    }
+    if (req.message === 'reject-steer') return emit({ type: 'response', id: req.id, command: req.type, success: false, error: 'steer rejected' });
+    if (req.message === 'exit-before-steer-receipt') {
+      appendFileSync(join(process.cwd(), 'steer-received'), req.message);
+      return process.exit(0);
+    }
+    if (req.message === 'steer-timeout' || req.message === 'steer-write-failure') {
+      appendFileSync(join(process.cwd(), req.message + '-received'), req.message);
+      return;
+    }
+    messages.push({ role: 'user', content: 'steer:' + req.message });
+    return reply(req);
+  }
   if (req.type === 'extension_ui_response') {
     writeFileSync(process.env.OMP_FIXTURE_UI, JSON.stringify(req));
     return setTimeout(() => {
@@ -386,8 +447,19 @@ createInterface({ input: process.stdin }).on('line', line => {
   }
   busy = true;
   messages.push({ role: 'user', content: req.message });
+  if (req.message === 'admission-held' && process.env.OMP_ADMISSION_GATE === 'ack') {
+    writeFileSync(join(process.cwd(), 'admission-held'), 'ack');
+    const timer = setInterval(() => {
+      if (!existsSync(join(process.cwd(), 'admission-release'))) return;
+      clearInterval(timer);
+      reply(req);
+      setTimeout(() => answer(req.id, 'after admission'), 50);
+    }, 5);
+    return;
+  }
   reply(req);
   if (req.message !== '/local-approval') emit({ type: 'agent_start' });
+  if (req.message === 'terminal-race') { terminalTurn = req.id; return; }
   if (req.message === 'approval' || req.message === 'approval-held' || req.message === '/local-approval') {
     uiDelay = req.message === 'approval-held' ? 10000 : 150;
     uiTurn = req.id;
@@ -406,6 +478,7 @@ createInterface({ input: process.stdin }).on('line', line => {
       if (!existsSync(process.env.OMP_FIXTURE_RELEASE)) return;
       clearInterval(timer);
       asyncPending = false;
+      if (process.env.OMP_LATE_STEER) writeFileSync(join(process.cwd(), 'background-settled'), 'yes');
       emit({ type: 'session_settled' });
     }, 10);
     return;
@@ -560,6 +633,284 @@ test('managed OMP remains running after yield while native async work is pending
   }
 });
 
+
+test('managed OMP RPC supports explicit steer while busy and normal prompt when idle', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'agent-session-omp-steer-'));
+  const before = { PATH: process.env.PATH, XDG_STATE_HOME: process.env.XDG_STATE_HOME };
+  let session;
+  try {
+    await writeFile(join(dir, 'omp'), fakeOmp, { mode: 0o700 });
+    process.env.PATH = `${dir}:${before.PATH}`;
+    process.env.XDG_STATE_HOME = dir;
+    session = await start({ cwd: dir });
+    assert.deepEqual(await send(session, 'idle-steer', { steer: true }), {});
+    assert.deepEqual(await waitIdle(session, 1000), { status: 'completed' });
+    await send(session, 'delayed');
+    await assert.rejects(() => send(session, 'blocked-without-steer'), /busy/);
+    assert.deepEqual(await send(session, 'skip slow suite', { steer: true }), { steered: true });
+    assert.deepEqual(await waitIdle(session, 1000), { status: 'completed' });
+    const rows = await history(session, Infinity);
+    assert.ok(rows.some(r => r.role === 'user' && r.text === 'idle-steer'));
+    assert.ok(rows.some(r => r.role === 'user' && r.text === 'steer:skip slow suite'));
+  } finally {
+    if (session) { try { await close(session); } catch { try { process.kill(session.pid, 'SIGKILL'); } catch {} } }
+    for (const [key, value] of Object.entries(before)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('managed OMP rejects steer until the initial prompt is admitted', async () => {
+  for (const gate of ['state', 'ack']) {
+    const dir = await mkdtemp(join(tmpdir(), 'agent-session-omp-admission-'));
+    const before = { PATH: process.env.PATH, XDG_STATE_HOME: process.env.XDG_STATE_HOME, OMP_ADMISSION_GATE: process.env.OMP_ADMISSION_GATE };
+    let session, first;
+    try {
+      await writeFile(join(dir, 'omp'), fakeOmp, { mode: 0o700 });
+      process.env.PATH = `${dir}:${before.PATH}`;
+      process.env.XDG_STATE_HOME = dir;
+      process.env.OMP_ADMISSION_GATE = gate;
+      session = await start({ cwd: dir });
+      first = send(session, 'admission-held');
+      const deadline = Date.now() + 2000;
+      while (!(await readFile(join(dir, 'admission-held'), 'utf8').catch(() => null))) {
+        if (Date.now() >= deadline) throw Error(`fixture failed to hold ${gate}`);
+        await sleep(5);
+      }
+      await assert.rejects(() => send(session, 'do-not-overtake', { steer: true }), error => /admi/i.test(error.message) && error.deliveryUnknown !== true);
+      await assert.rejects(() => readFile(join(dir, 'overtook')), { code: 'ENOENT' });
+      await writeFile(join(dir, 'admission-release'), '');
+      await first;
+      assert.deepEqual(await waitIdle(session, 1000), { status: 'completed' });
+      const rows = await history(session, Infinity);
+      assert.ok(rows.some(row => row.role === 'user' && row.text === 'admission-held'));
+      assert.ok(!rows.some(row => row.text === 'steer:do-not-overtake'));
+    } finally {
+      await writeFile(join(dir, 'admission-release'), '').catch(() => {});
+      if (first) await first.catch(() => {});
+      if (session) { try { await close(session); } catch { try { process.kill(session.pid, 'SIGKILL'); } catch {} } }
+      for (const [key, value] of Object.entries(before)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('managed OMP wait retains a terminal failure that precedes a steer acknowledgment', async () => {
+  for (const [status, expected] of [['error', 'failed'], ['aborted', 'interrupted']]) {
+    const dir = await mkdtemp(join(tmpdir(), 'agent-session-omp-terminal-'));
+    const before = { PATH: process.env.PATH, XDG_STATE_HOME: process.env.XDG_STATE_HOME, OMP_STEER_TERMINAL: process.env.OMP_STEER_TERMINAL };
+    let session;
+    try {
+      await writeFile(join(dir, 'omp'), fakeOmp, { mode: 0o700 });
+      process.env.PATH = `${dir}:${before.PATH}`;
+      process.env.XDG_STATE_HOME = dir;
+      process.env.OMP_STEER_TERMINAL = status;
+      session = await start({ cwd: dir });
+      await send(session, 'terminal-race');
+      assert.deepEqual(await send(session, 'terminal-race-steer', { steer: true }), { steered: true });
+      const result = await waitIdle(session, 1000);
+      assert.equal(result.status, expected);
+      if (status === 'error') assert.equal(result.error, 'terminal failure');
+    } finally {
+      if (session) { try { await close(session); } catch { try { process.kill(session.pid, 'SIGKILL'); } catch {} } }
+      for (const [key, value] of Object.entries(before)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('managed OMP wait ignores a settled snapshot preceding steer admission', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'agent-session-omp-stale-snapshot-'));
+  const before = { PATH: process.env.PATH, XDG_STATE_HOME: process.env.XDG_STATE_HOME, OMP_FIXTURE_RELEASE: process.env.OMP_FIXTURE_RELEASE, OMP_LATE_STEER: process.env.OMP_LATE_STEER };
+  let session, steering;
+  try {
+    await writeFile(join(dir, 'omp'), fakeOmp, { mode: 0o700 });
+    process.env.PATH = `${dir}:${before.PATH}`;
+    process.env.XDG_STATE_HOME = dir;
+    process.env.OMP_FIXTURE_RELEASE = join(dir, 'release');
+    process.env.OMP_LATE_STEER = 'snapshot';
+    session = await start({ cwd: dir });
+    await send(session, 'yielded-background');
+    steering = send(session, 'stale-snapshot-steer', { steer: true });
+    const waitForFile = async name => {
+      const deadline = Date.now() + 2000;
+      while (!(await readFile(join(dir, name), 'utf8').catch(() => null))) {
+        if (Date.now() >= deadline) throw Error(`fixture did not create ${name}`);
+        await sleep(5);
+      }
+    };
+    await waitForFile('stale-steer-received');
+    await writeFile(process.env.OMP_FIXTURE_RELEASE, '');
+    await waitForFile('background-settled');
+    assert.deepEqual(await waitIdle(session, 0), { status: 'timeout' });
+    await writeFile(join(dir, 'stale-snapshot-trigger'), '');
+    assert.deepEqual(await waitIdle(session, 100), { status: 'timeout' });
+    await waitForFile('stale-snapshot-sent');
+    assert.deepEqual(await steering, { steered: true });
+    assert.equal(await readFile(join(dir, 'stale-steer-received'), 'utf8'), 'stale-snapshot-steer');
+    await writeFile(join(dir, 'stale-work-release'), '');
+    assert.deepEqual(await waitIdle(session, 1000), { status: 'completed' });
+  } finally {
+    await writeFile(join(dir, 'stale-work-release'), '').catch(() => {});
+    if (session) { try { await close(session); } catch { try { process.kill(session.pid, 'SIGKILL'); } catch {} } }
+    if (steering) await steering.catch(() => {});
+    for (const [key, value] of Object.entries(before)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('managed OMP wait remains pending after unknown steer until its late receipt', async () => {
+  for (const outcome of ['accept', 'reject', 'write-failure']) {
+    const dir = await mkdtemp(join(tmpdir(), 'agent-session-omp-late-steer-'));
+    const before = { PATH: process.env.PATH, XDG_STATE_HOME: process.env.XDG_STATE_HOME, OMP_FIXTURE_RELEASE: process.env.OMP_FIXTURE_RELEASE, OMP_LATE_STEER: process.env.OMP_LATE_STEER, NODE_OPTIONS: process.env.NODE_OPTIONS };
+    let session;
+    try {
+      await writeFile(join(dir, 'omp'), fakeOmp, { mode: 0o700 });
+      const preload = join(dir, 'timeout.cjs');
+      await writeFile(preload, String.raw`
+        if (process.argv[1]?.endsWith('/omp-rpc-bridge.mjs')) {
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const originalTimeout = global.setTimeout;
+          global.setTimeout = (fn, ms, ...args) => {
+            if (ms !== 110000 || process.env.OMP_LATE_STEER === 'write-failure') return originalTimeout(fn, ms, ...args);
+            const timer = setInterval(() => {
+              if (!fs.existsSync(path.join(process.cwd(), 'late-steer-received'))) return;
+              clearInterval(timer);
+              fn(...args);
+            }, 5);
+            return timer;
+          };
+          if (process.env.OMP_LATE_STEER === 'write-failure') {
+            const cp = require('node:child_process');
+            const originalSpawn = cp.spawn;
+            cp.spawn = (...args) => {
+              const child = originalSpawn(...args);
+              const write = child.stdin.write.bind(child.stdin);
+              child.stdin.write = (data, callback) => {
+                const frame = JSON.parse(data);
+                if (frame.type !== 'steer') return write(data, callback);
+                return write(data, error => {
+                  if (error) return callback(error);
+                  const timer = setInterval(() => {
+                    if (!fs.existsSync(path.join(process.cwd(), 'late-steer-received'))) return;
+                    clearInterval(timer);
+                    callback(new Error('synthetic write failure'));
+                  }, 5);
+                });
+              };
+              return child;
+            };
+            require('node:module').syncBuiltinESMExports();
+          }
+        }
+      `);
+      process.env.PATH = `${dir}:${before.PATH}`;
+      process.env.XDG_STATE_HOME = dir;
+      process.env.OMP_FIXTURE_RELEASE = join(dir, 'release');
+      process.env.OMP_LATE_STEER = outcome;
+      process.env.NODE_OPTIONS = `--require=${preload}`;
+      session = await start({ cwd: dir });
+      await send(session, 'yielded-background');
+      await assert.rejects(() => send(session, 'late-steer', { steer: true }), error => error.deliveryUnknown === true && (outcome !== 'write-failure' || /transport failed/.test(error.message)));
+      await writeFile(process.env.OMP_FIXTURE_RELEASE, '');
+      const deadline = Date.now() + 2000;
+      while (!(await readFile(join(dir, 'background-settled'), 'utf8').catch(() => null))) {
+        if (Date.now() >= deadline) throw Error('fixture failed to settle the original turn');
+        await sleep(5);
+      }
+      assert.deepEqual(await waitIdle(session, 100), { status: 'timeout' });
+      assert.equal(await readFile(join(dir, 'late-steer-received'), 'utf8'), 'late-steer');
+      await writeFile(join(dir, 'late-steer-release'), '');
+      assert.deepEqual(await waitIdle(session, 1000), { status: 'completed' });
+    } finally {
+      if (session) { try { await close(session); } catch { try { process.kill(session.pid, 'SIGKILL'); } catch {} } }
+      for (const [key, value] of Object.entries(before)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('managed OMP reports unknown when a received steer loses its acknowledgment on exit', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'agent-session-omp-steer-exit-'));
+  const before = { PATH: process.env.PATH, XDG_STATE_HOME: process.env.XDG_STATE_HOME, OMP_FIXTURE_RELEASE: process.env.OMP_FIXTURE_RELEASE };
+  let session;
+  try {
+    await writeFile(join(dir, 'omp'), fakeOmp, { mode: 0o700 });
+    process.env.PATH = `${dir}:${before.PATH}`;
+    process.env.XDG_STATE_HOME = dir;
+    process.env.OMP_FIXTURE_RELEASE = join(dir, 'release');
+    session = await start({ cwd: dir });
+    await send(session, 'yielded-background');
+    await assert.rejects(() => send(session, 'reject-steer', { steer: true }), error => error.message === 'steer rejected' && error.deliveryUnknown !== true);
+    await assert.rejects(() => send(session, 'exit-before-steer-receipt', { steer: true }), error => error.deliveryUnknown === true);
+    assert.equal(await readFile(join(dir, 'steer-received'), 'utf8'), 'exit-before-steer-receipt');
+  } finally {
+    if (session) { try { await close(session); } catch { try { process.kill(session.pid, 'SIGKILL'); } catch {} } }
+    for (const [key, value] of Object.entries(before)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('managed OMP reports unknown after received steer times out or transport write fails', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'agent-session-omp-steer-transport-'));
+  const before = { PATH: process.env.PATH, XDG_STATE_HOME: process.env.XDG_STATE_HOME, OMP_FIXTURE_RELEASE: process.env.OMP_FIXTURE_RELEASE, NODE_OPTIONS: process.env.NODE_OPTIONS };
+  let session;
+  try {
+    await writeFile(join(dir, 'omp'), fakeOmp, { mode: 0o700 });
+    const preload = join(dir, 'faults.cjs');
+    await writeFile(preload, String.raw`
+      if (process.argv[1]?.endsWith('/omp-rpc-bridge.mjs')) {
+        const fs = require('node:fs');
+        const path = require('node:path');
+        const cp = require('node:child_process');
+        const originalTimeout = global.setTimeout;
+        global.setTimeout = (fn, ms, ...args) => {
+          if (ms !== 110000) return originalTimeout(fn, ms, ...args);
+          const timer = setInterval(() => {
+            if (!fs.existsSync(path.join(process.cwd(), 'steer-timeout-received'))) return;
+            clearInterval(timer);
+            fn(...args);
+          }, 5);
+          return timer;
+        };
+        const originalSpawn = cp.spawn;
+        cp.spawn = (...args) => {
+          const child = originalSpawn(...args);
+          const write = child.stdin.write.bind(child.stdin);
+          child.stdin.write = (data, callback) => {
+            const frame = JSON.parse(data);
+            if (frame.type !== 'steer' || frame.message !== 'steer-write-failure') return write(data, callback);
+            return write(data, error => {
+              if (error) return callback(error);
+              const timer = setInterval(() => {
+                if (!fs.existsSync(path.join(process.cwd(), 'steer-write-failure-received'))) return;
+                clearInterval(timer);
+                callback(new Error('synthetic write failure'));
+              }, 5);
+            });
+          };
+          return child;
+        };
+        require('node:module').syncBuiltinESMExports();
+      }
+    `);
+    process.env.PATH = `${dir}:${before.PATH}`;
+    process.env.XDG_STATE_HOME = dir;
+    process.env.OMP_FIXTURE_RELEASE = join(dir, 'release');
+    process.env.NODE_OPTIONS = `--require=${preload}`;
+    session = await start({ cwd: dir });
+    await send(session, 'yielded-background');
+    await assert.rejects(() => send(session, 'steer-timeout', { steer: true }), error => error.deliveryUnknown === true && /timed out/.test(error.message));
+    assert.equal(await readFile(join(dir, 'steer-timeout-received'), 'utf8'), 'steer-timeout');
+    await rm(join(dir, 'steer-timeout-received'));
+    await assert.rejects(() => send(session, 'steer-write-failure', { steer: true }), error => error.deliveryUnknown === true && /transport failed/.test(error.message));
+    assert.equal(await readFile(join(dir, 'steer-write-failure-received'), 'utf8'), 'steer-write-failure');
+  } finally {
+    if (session) { try { await close(session); } catch { try { process.kill(session.pid, 'SIGKILL'); } catch {} } }
+    for (const [key, value] of Object.entries(before)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 test('managed OMP refuses a native session switch instead of rebinding', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'agent-session-omp-switch-'));

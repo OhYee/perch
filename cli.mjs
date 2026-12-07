@@ -452,7 +452,7 @@ async function run([command, ...args]) {
   if (command === 'update') Object.assign(options, { check: opt(), beta: opt(), repo: opt('string') });
   if (command === 'list') options.provider = opt('string');
   else if (command === 'history') Object.assign(options, { limit: opt('string'), all: opt() });
-  else if (command === 'send') options.stdin = opt();
+  else if (command === 'send') Object.assign(options, { stdin: opt(), steer: opt() });
   else if (command === 'input') Object.assign(options, { key: opt('string'), enter: opt() });
   else if (command === 'start') Object.assign(options, { cwd: opt('string'), model: opt('string'), resume: opt('string'), executable: opt('string'), native: opt(), pane: opt('string'), split: opt('string'), target: opt('string'), workspace: opt('string'), tab: opt('string') });
   else if (command === 'wait') options.timeout = opt('string');
@@ -685,6 +685,9 @@ async function run([command, ...args]) {
     }
   }
   const provider = id.split(':', 1)[0];
+  if (command === 'send' && values.steer && provider !== 'omp') {
+    throw Error(tr('--steer is currently supported only for OMP', '--steer 目前仅支持 OMP'));
+  }
   const api = await adapter(provider);
   if (command === 'resume') {
     if (!api.resume) throw Error(tr('resume supports managed OMP and AGY sessions only', 'resume 只支持 OMP 和 agy 托管会话'));
@@ -738,8 +741,9 @@ async function run([command, ...args]) {
   }
   if (command === 'send') {
     deliveryAttempted = true;
-    await api.send(session, text, { lang });
-    return values.json ? json({ accepted: true }) : console.log(style(tr('Accepted.', '已接收。'), 32));
+    const result = await api.send(session, text, { lang, ...(values.steer ? { steer: true } : {}) });
+    if (values.json) return json({ accepted: true, ...(result?.steered ? { steered: true } : {}) });
+    return console.log(style(result?.steered ? tr('Accepted (steered).', '已接收（中途纠偏）。') : tr('Accepted.', '已接收。'), 32));
   }
   if (command === 'close') {
     await api.close(session);

@@ -30,9 +30,10 @@ function fixture(t) {
       record(['confirm']);
       return { status: process.env.SESSION_STATUS || 'idle' };
     }
-    export async function send(session, text) {
-      record(['send', text]);
+    export async function send(session, text, options) {
+      record(options.steer ? ['send-steer', text, options] : ['send', text]);
       if (process.env.SEND_UNKNOWN) { const e = Error('unknown'); e.deliveryUnknown = true; throw e; }
+      if (options.steer && process.env.SESSION_STATUS === 'running') return { steered: true };
     }
   `;
   const agy = `
@@ -190,6 +191,30 @@ test('delivery uncertainty and invalid language preserve JSON outcomes for both 
     assert.notEqual(result.status, 0);
     assert.deepEqual(JSON.parse(result.stdout), { accepted: false });
   }
+});
+
+test('send --steer forwards to OMP and rejects unsupported providers before delivery', t => {
+  const f = fixture(t);
+  const idle = f.run(['send', id, 'idle', '--steer', '--json']);
+  assert.equal(idle.status, 0, idle.stderr);
+  assert.deepEqual(JSON.parse(idle.stdout), { accepted: true });
+  const busy = f.run(['send', id, '--stdin', '--steer', '--json'], { SESSION_STATUS: 'running' }, 'busy');
+  assert.equal(busy.status, 0, busy.stderr);
+  assert.deepEqual(JSON.parse(busy.stdout), { accepted: true, steered: true });
+  const uncertain = f.run(['send', id, 'unknown', '--steer', '--json'], { SEND_UNKNOWN: '1' });
+  assert.equal(uncertain.status, 1);
+  assert.deepEqual(JSON.parse(uncertain.stdout), { accepted: null });
+  for (const other of [agyManaged, 'codex:example', 'claude:example']) {
+    const result = f.run(['send', other, 'no delivery', '--steer', '--json']);
+    assert.equal(result.status, 1);
+    assert.deepEqual(JSON.parse(result.stdout), { accepted: false });
+    assert.match(result.stderr, /only for OMP/);
+  }
+  assert.deepEqual(f.calls(), [
+    ['lookup', id], ['send-steer', 'idle', { lang: 'en', steer: true }],
+    ['lookup', id], ['send-steer', 'busy', { lang: 'en', steer: true }],
+    ['lookup', id], ['send-steer', 'unknown', { lang: 'en', steer: true }],
+  ]);
 });
 
 test('AGY CLI publishes managed, native, and process capabilities without internal identity fields', t => {

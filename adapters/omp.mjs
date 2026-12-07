@@ -449,10 +449,13 @@ function runtimeId(session) {
   return session._runtimeId;
 }
 
-export async function send(session, text) {
+export async function send(session, text, options = {}) {
   if (!session?.send || typeof session._path !== 'string') throw new Error(unavailable);
   if (typeof text !== 'string' || !text || Buffer.byteLength(text) > 512 * 1024) throw new Error('Invalid message');
-  await request(session._path, { op: 'send', id: runtimeId(session), text });
+  const body = { op: 'send', id: runtimeId(session), text };
+  if (options?.steer === true) body.steer = true;
+  const result = await request(session._path, body);
+  return result?.steered === true ? { steered: true } : {};
 }
 
 export async function waitIdle(session, timeoutMs) {

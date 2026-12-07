@@ -20,6 +20,8 @@ let child, server, socketPath, identity, sessionId, sessionFile;
 let ready = false, stopped = false, invalid = false, active = null, latest = null;
 let chunked = null;
 const pending = new Map();
+const pendingSteers = new Set();
+let steerGeneration = 0;
 const decoder = new TextDecoder('utf-8', { fatal: true });
 
 function failStartup(message) {
@@ -45,13 +47,15 @@ function needsInput(turn) {
 
 function rpc(type, fields = {}, id = randomUUID()) {
   if (stopped || !child?.stdin.writable) return Promise.reject(new Error('OMP RPC process unavailable'));
+  const isDelivery = type === 'prompt' || type === 'steer';
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       pending.delete(id);
-      const error = new Error(type === 'prompt' ? 'OMP prompt admission timed out; delivery status is unknown' : 'OMP RPC request timed out');
-      if (type === 'prompt') error.deliveryUnknown = true;
+      const error = new Error(isDelivery ? 'OMP prompt admission timed out; delivery status is unknown' : 'OMP RPC request timed out');
+      if (isDelivery) error.deliveryUnknown = true;
       reject(error);
-    }, type === 'prompt' ? 110000 : 15000);
+    }, isDelivery ? 110000 : 15000);
+    if (type === 'steer') { pendingSteers.add(id); steerGeneration++; }
     pending.set(id, { type, resolve, reject, timer });
     child.stdin.write(JSON.stringify({ id, type, ...fields }) + '\n', error => {
       if (!error) return;
@@ -59,7 +63,7 @@ function rpc(type, fields = {}, id = randomUUID()) {
       if (entry) {
         clearTimeout(entry.timer); pending.delete(id);
         const failure = new Error('OMP RPC transport failed; delivery status may be unknown');
-        if (type === 'prompt') failure.deliveryUnknown = true;
+        if (isDelivery) failure.deliveryUnknown = true;
         entry.reject(failure);
       }
     });
@@ -116,6 +120,8 @@ function acceptFrame(frame) {
     return;
   }
   if (frame.type === 'response') {
+    // 超时或写失败后仍须等待迟到回执，不能据此认定消息未投递。
+    if (frame.command === 'steer' && typeof frame.success === 'boolean') pendingSteers.delete(frame.id);
     const entry = pending.get(frame.id);
     const turn = active?.id === frame.id ? active : null;
     if (entry && entry.type === frame.command) {
@@ -192,7 +198,7 @@ async function initialize() {
 }
 
 function liveStatus(state) {
-  if (active || state.isSettled === false) return 'running';
+  if (active || pendingSteers.size || state.isSettled === false) return 'running';
   return state.isSettled === true ? 'idle' : 'unknown';
 }
 
@@ -203,10 +209,13 @@ function row(state) {
 async function waitForIdle(timeoutMs, socket) {
   const deadline = timeoutMs === null ? Infinity : Date.now() + timeoutMs;
   while (true) {
+    const generation = steerGeneration;
+    const hadPendingSteer = pendingSteers.size !== 0;
     const state = await checkedState();
     if (socket.destroyed) return null;
     if (active?.result?.status === 'needs_input') return { status: 'needs_input' };
-    if (!active && state.isSettled === true) {
+    // 查询期间发生纠偏或回执，旧快照不能证明纠偏后的状态已稳定。
+    if (!hadPendingSteer && generation === steerGeneration && !active && pendingSteers.size === 0 && state.isSettled === true) {
       if (latest?.result && ['failed', 'interrupted'].includes(latest.result.status)) {
         return { status: latest.result.status, ...(latest.result.error ? { error: latest.result.error } : {}) };
       }
@@ -222,12 +231,29 @@ async function handleRequest(req, socket) {
   if (req.op !== 'info' && req.id !== identity) throw new Error('OMP session identity changed');
   if (req.op === 'send') {
     if (typeof req.text !== 'string' || !req.text || Buffer.byteLength(req.text) > 512 * 1024) throw new Error('Invalid message');
+    if (req.steer !== undefined && typeof req.steer !== 'boolean') throw new Error('Invalid steer option');
+    if (req.steer === true) {
+      const state = await checkedState();
+      // 首轮尚未获准入回执时不可纠偏，避免消息先于首轮送达或重复投递。
+      if (active && !active.admitted) throw new Error('OMP prompt admission is pending; steer was not delivered');
+      if (active || state.isSettled !== true) {
+        await rpc('steer', { message: req.text });
+        return { steered: true, ...(active ? { turnId: active.id } : {}) };
+      }
+    }
     if (active) throw new Error('OMP session is busy');
     const turn = { id: randomUUID(), admitted: false, yielded: false, finalizing: false, done: false, result: null };
     active = turn;
     try {
       const state = await checkedState();
-      if (state.isSettled !== true) throw new Error('OMP session is busy');
+      if (state.isSettled !== true) {
+        if (req.steer === true) {
+          if (active === turn) active = null;
+          await rpc('steer', { message: req.text });
+          return { steered: true };
+        }
+        throw new Error('OMP session is busy');
+      }
       await rpc('prompt', { message: req.text }, turn.id);
       return { turnId: turn.id };
     } catch (error) {
@@ -316,11 +342,13 @@ try {
     stopped = true;
     for (const entry of pending.values()) {
       clearTimeout(entry.timer);
-      const error = new Error(entry.type === 'prompt' ? 'OMP RPC process exited; delivery status is unknown' : 'OMP RPC process exited');
-      if (entry.type === 'prompt') error.deliveryUnknown = true;
+      const isDelivery = entry.type === 'prompt' || entry.type === 'steer';
+      const error = new Error(isDelivery ? 'OMP RPC process exited; delivery status is unknown' : 'OMP RPC process exited');
+      if (isDelivery) error.deliveryUnknown = true;
       entry.reject(error);
     }
     pending.clear();
+    pendingSteers.clear();
     if (active) endTurn(active, { turnId: active.id, status: 'interrupted' });
     if (server?.listening) server.close();
     if (!ready) failStartup('OMP RPC process exited during startup');
