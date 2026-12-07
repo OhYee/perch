@@ -250,6 +250,7 @@ terminal text or key input, use input instead.
 --json reports accepted: true, false, or null (delivery unknown). False and unknown
 exit nonzero. If delivery is unknown, check the session before acting; do not retry
 automatically.
+queued: true means the message was only queued and had not yet been delivered at admission.
 For managed OMP, slash-leading prompts are forwarded unchanged, including
 /skill: prompts after the first turn. Execution depends on OMP RPC support and
 may differ from its TUI. For managed OMP, --steer sends a steering message while
@@ -258,7 +259,13 @@ While an OMP prompt is awaiting admission, --steer is rejected without delivery.
 For managed Codex, --steer queues a follow-up while busy and starts a normal turn
 when idle. A queued message starts only after the current turn completes successfully;
 wait reports failure if a queued turn is rejected or its delivery is unknown.
-Shared Codex sessions and other providers do not support --steer.
+For managed Claude, --steer queues a message while busy for the next turn; queued
+messages run in order after successful turns. If a turn fails or the session closes,
+remaining queued messages are discarded and wait reports the outcome. Older Claude
+versions may not identify which message a result answers; when queueing is involved,
+an unidentifiable result fails the wait and stops further delivery. When idle,
+--steer starts a normal turn. Older managed Claude bridges require a session restart
+to use --steer; legacy unmanaged bridges and shared Codex sessions do not support it.
 A session identity change invalidates the handle; use list to obtain the current ID.
 Submission does not wait for a reply or approve
 permission requests. Plugin-enabled native agy sessions deliver prompts via the
@@ -275,11 +282,16 @@ send 使用提供方的消息投递通道，不根据文本推断意图，也不
 要向原生终端输入文本或按键，请使用 input。
 --json 返回 accepted：true、false 或 null（投递结果未知）。false 和 null 均以非零状态退出。
 结果未知时先检查会话，不要自动重试。
+queued: true 表示消息当时仅已入队，尚未投递给提供方。
 托管 OMP 的斜杠开头提示词原样转发，包括第一轮之后的 /skill: 提示词。
 能否执行取决于 OMP RPC 支持，可能与 TUI 不同。托管 OMP 使用 --steer 时，忙碌期间发送中途纠偏消息，
 空闲时启动正常轮次；原生 OMP TUI 本身就会纠偏。OMP 首条消息等待准入回执时，--steer 会被拒绝且不会投递。
 托管 Codex 忙碌时，--steer 将消息排队，在当前轮次成功结束后启动；空闲时启动正常轮次。
-排队消息被拒绝或投递结果未知时，wait 会报告失败。共享 Codex 会话及其他提供方不支持 --steer。
+排队消息被拒绝或投递结果未知时，wait 会报告失败。
+托管 Claude 忙碌时使用 --steer 会将消息排队，前一轮成功后按顺序执行；轮次失败或会话关闭时，
+剩余排队消息会被丢弃，wait 会报告结果。旧版 Claude 可能不标识结果对应的消息；涉及排队时，
+无法确认归属的结果会使 wait 报错并停止后续投递。空闲时按正常轮次发送。旧版 Claude 托管桥需重启
+会话后才能使用 --steer，旧式非托管桥和共享 Codex 会话不支持此选项。
 会话身份变化会使句柄失效，请通过 list 获取当前 ID。投递不等待回复，也不会批准权限请求。
 安装 hook 插件的原生 agy 会话通过已校验的终端窗格投递消息（多行或长消息写入私有临时文件后引用）；仅启用状态行的原生 agy 会话不支持 send。`,
       examples: `# 先将 id 设为 list 或 start 返回的已有会话 ID。

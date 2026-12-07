@@ -732,8 +732,8 @@ async function run([command, ...args]) {
     }
   }
   const provider = id.split(':', 1)[0];
-  if (command === 'send' && values.steer && provider !== 'omp' && provider !== 'codex') {
-    throw Error(tr('--steer is currently supported only for OMP and Codex', '--steer 目前仅支持 OMP 和 Codex'));
+  if (command === 'send' && values.steer && provider !== 'omp' && provider !== 'codex' && provider !== 'claude') {
+    throw Error(tr('--steer is currently supported only for OMP, Codex and Claude', '--steer 目前仅支持 OMP、Codex 和 Claude'));
   }
   const api = await adapter(provider);
   if (command === 'resume') {
@@ -789,8 +789,8 @@ async function run([command, ...args]) {
   if (command === 'send') {
     deliveryAttempted = true;
     const result = await api.send(session, text, { lang, ...(values.steer ? { steer: true } : {}) });
-    if (values.json) return json({ accepted: true, ...(result?.steered ? { steered: true } : {}) });
-    return console.log(style(result?.steered ? tr('Accepted (steered).', '已接收（中途纠偏）。') : tr('Accepted.', '已接收。'), 32));
+    if (values.json) return json({ accepted: true, ...(result?.steered ? { steered: true } : {}), ...(result?.queued ? { queued: true } : {}) });
+    return console.log(style(result?.steered ? tr('Accepted (steered).', '已接收（中途纠偏）。') : result?.queued ? tr('Accepted (queued).', '已接收（已排队）。') : tr('Accepted.', '已接收。'), 32));
   }
   if (command === 'close') {
     await api.close(session);
@@ -801,7 +801,7 @@ async function run([command, ...args]) {
     const codes = { completed: 0, timeout: 2, needs_input: 3, failed: 1, interrupted: 1 };
     if (!Object.hasOwn(codes, result.status)) throw Error(tr('Invalid session status', '无效的会话状态'));
     process.exitCode = codes[result.status];
-    const output = { id, status: result.status, ...(typeof result.error === 'string' ? { error: result.error } : {}) };
+    const output = { id, status: result.status, ...(typeof result.error === 'string' ? { error: result.error } : {}), ...(result.deliveryUnknown === true ? { deliveryUnknown: true } : {}) };
     if (values.json) return json(output);
     const message = `${label(result.status)}${result.error ? `: ${multiline(diagnostic(result.error))}` : ''}`;
     if (result.status === 'completed') console.log(style(message, 32));
