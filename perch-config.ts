@@ -1,7 +1,13 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { parseYaml, resolveOmpAgentDir } from './perch-config.mjs';
-export { parseYaml, resolveOmpAgentDir, renderRolesTable, renderPerchSystemPromptWithWarnings, renderPerchSystemPrompt } from './perch-config.mjs';
+import {
+  parseYaml,
+  resolveOmpAgentDir,
+  renderRolesTable as renderRolesTableImpl,
+  renderPerchSystemPromptWithWarnings as renderPerchSystemPromptWithWarningsImpl,
+  renderPerchSystemPrompt as renderPerchSystemPromptImpl,
+} from './perch-config.mjs';
+export { parseYaml, resolveOmpAgentDir } from './perch-config.mjs';
 
 export type PerchProvider = 'omp' | 'codex' | 'claude' | 'agy';
 export type PerchLayout = 'stack' | 'right' | 'tab';
@@ -278,5 +284,20 @@ export function loadPerchConfig(options: { cwd?: string; env?: NodeJS.ProcessEnv
     roles,
     sources,
   };
+}
+
+export function renderRolesTable(roles: Record<string, PerchRoleConfig>): string {
+  return renderRolesTableImpl(roles);
+}
+
+export function renderPerchSystemPromptWithWarnings(
+  config: PerchModeConfig,
+  options: { cwd?: string; env?: NodeJS.ProcessEnv } = {},
+): { prompt: string; warnings: string[] } {
+  return renderPerchSystemPromptWithWarningsImpl(config, options);
+}
+
+export function renderPerchSystemPrompt(config: PerchModeConfig, options: { cwd?: string; env?: NodeJS.ProcessEnv } = {}): string {
+  return renderPerchSystemPromptImpl(config, options);
 }
 
