@@ -143,6 +143,14 @@ perch history "$id" --limit 10
 
 终端提示支持简体中文和英文。默认按 `LC_ALL`、`LC_MESSAGES`、`LANG` 的优先级选择语言；其他语言及 `C` 环境使用英文。用 `perch list --lang zh` 或 `perch --lang en --help` 可临时覆盖。会话标题、聊天正文、路径和 ID 保留原文；切换语言不改变 `--json` 的输出。
 
+### MCP 查询服务
+
+在 MCP 客户端中配置命令 `perch`、参数 `mcp --stdio`。服务提供 `perch_roles`、`perch_list`、`perch_history` 和 `perch://roles`，支持换行分隔 JSON 和 Content-Length 帧。客户端可以读取当前系统用户可访问的本机会话内容；仅向可信客户端开放。`write: false` 是角色提示词约束，不提供权限隔离。
+
+`perch_roles` 和 `perch://roles` 通过独立的只读 CLI 查询加载配置。`perch roles --json` 在原有 `sources`、`roles` 之外增加 `idleCloseSeconds` 字段，现有字段保持兼容。发现部分提供方失败时，`perch_list` 返回已发现的会话、`incomplete: true` 和错误标记；调用方可据此区分完整列表。查询并发上限为 8，超过时返回错误；取消或关闭输入会终止尚未完成的查询。
+
+单个 JSON-RPC 批次最多 128 项；输出连续 5 秒无法完成一个最多 1 KiB 的分块时，服务关闭连接并结束在途查询。Linux 和 macOS 上查询在独立进程组中运行；取消或关闭时会结束该组，主动脱离进程组的外部程序不在此保证范围内。
+
 ### 使用角色启动会话
 
 角色可配置在全局 `~/.config/perch/config.yml`（可通过 `PERCH_CONFIG_DIR` 更改目录）或项目的 `.perch/config.yml` 中，项目配置优先；已有 OMP 配置中的角色也会参与合并。例如：

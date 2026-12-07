@@ -9,6 +9,7 @@
     "cli.mjs",
     "diagnostics.mjs",
     "help.mjs",
+    "mcp.mjs",
     "locale.mjs",
     "terminal-input.mjs",
     "portable-runtime.mjs",

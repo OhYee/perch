@@ -8,8 +8,8 @@ import { assetFilename, validateVersion } from './release-intent.mjs';
 import { sourceVersion } from '../../version.mjs';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
-const topLevel = ['cli.mjs', 'diagnostics.mjs', 'help.mjs', 'locale.mjs', 'terminal-input.mjs', 'portable-runtime.mjs', 'update.mjs', 'version.mjs', 'view.mjs', 'omp-extension.ts', 'perch-config.ts', 'perch-config.mjs'];
-const allowed = /^(?:package\.json|README\.md|LICENSE|SECURITY\.md|CONTRIBUTING\.md|AGENTS\.md|releases\/[A-Za-z0-9][A-Za-z0-9.+_-]*\.md|cli\.mjs|diagnostics\.mjs|help\.mjs|locale\.mjs|terminal-input\.mjs|portable-runtime\.mjs|update\.mjs|version\.mjs|view\.mjs|omp-extension\.ts|perch-config\.ts|perch-config\.mjs|adapters\/[a-z0-9][a-z0-9-]*\.mjs|board\/[a-z0-9][a-z0-9-]*\.ts|board\/assets\/[a-z0-9][a-z0-9-]*\.(?:html|css|js))$/;
+const topLevel = ['cli.mjs', 'diagnostics.mjs', 'help.mjs', 'mcp.mjs', 'locale.mjs', 'terminal-input.mjs', 'portable-runtime.mjs', 'update.mjs', 'version.mjs', 'view.mjs', 'omp-extension.ts', 'perch-config.ts', 'perch-config.mjs'];
+const allowed = /^(?:package\.json|README\.md|LICENSE|SECURITY\.md|CONTRIBUTING\.md|AGENTS\.md|releases\/[A-Za-z0-9][A-Za-z0-9.+_-]*\.md|cli\.mjs|diagnostics\.mjs|help\.mjs|mcp\.mjs|locale\.mjs|terminal-input\.mjs|portable-runtime\.mjs|update\.mjs|version\.mjs|view\.mjs|omp-extension\.ts|perch-config\.ts|perch-config\.mjs|adapters\/[a-z0-9][a-z0-9-]*\.mjs|board\/[a-z0-9][a-z0-9-]*\.ts|board\/assets\/[a-z0-9][a-z0-9-]*\.(?:html|css|js))$/;
 
 export function validatePackageEntries(entries, required) {
   if (!Array.isArray(entries) || entries.some(path => typeof path !== 'string' || path.includes('..') || !allowed.test(path))) throw Error('package contains an unexpected or unsafe file');
@@ -85,6 +85,18 @@ async function main() {
     const cli = join(prefix, 'bin', 'perch');
     if (run(cli, ['--version'], { env }).trim() !== version) throw Error('packaged CLI version does not match package.json');
     if (!run(cli, ['--help', '--lang', 'en'], { env }).includes('perch')) throw Error('packaged CLI help smoke failed');
+    const requests = [
+      { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'package-smoke', version: '1' } } },
+      { jsonrpc: '2.0', id: 2, method: 'tools/list' },
+    ];
+    const responses = run(cli, ['mcp', '--stdio'], { env, cwd: temp, input: `${requests.map(request => JSON.stringify(request)).join('\n')}\n`, timeout: 5000 })
+      .trim().split('\n').map(line => JSON.parse(line));
+    const initialized = responses.find(response => response.id === 1);
+    const tools = responses.find(response => response.id === 2)?.result?.tools;
+    if (initialized?.result?.serverInfo?.name !== 'perch' || initialized.result.protocolVersion !== '2024-11-05'
+        || JSON.stringify(tools?.map(tool => tool.name)) !== JSON.stringify(['perch_roles', 'perch_list', 'perch_history'])) {
+      throw Error('packaged MCP initialization smoke failed');
+    }
     const installed = JSON.parse(run(cli, ['integration', 'install', 'omp', '--json', '--lang', 'en'], { env }));
     const extension = join(temp, 'agent', 'extensions', 'agent-session.ts');
     if (installed.status !== 'installed' || installed.path !== extension) throw Error('packaged integration install smoke failed');

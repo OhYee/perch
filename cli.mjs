@@ -31,7 +31,7 @@ const style = (text, code, stream = process.stdout) =>
   stream.isTTY && !Object.hasOwn(process.env, 'NO_COLOR') && process.env.TERM !== 'dumb' && !process.argv.slice(2).includes('--json')
     ? `\x1b[${code}m${text}\x1b[0m` : text;
 function highlightHelp(help) {
-  const token = /(\bperch\s+)(integration(?:\s+(?:install(?:\s+(?:omp|agy))?|agy-hook|agy-statusline))?|list|roles|start|resume|send|input|wait|history|view|close|version|update|help)\b|(?<![\w-])--[\w-]+|(?<![\w-])-[a-zA-Z](?![\w-])|<[^<>\n]+>|\b(?:idle|running|blocked|failed|stopped|unknown)\b/g;
+  const token = /(\bperch\s+)(integration(?:\s+(?:install(?:\s+(?:omp|agy))?|agy-hook|agy-statusline))?|list|roles|mcp|start|resume|send|input|wait|history|view|close|version|update|help)\b|(?<![\w-])--[\w-]+|(?<![\w-])-[a-zA-Z](?![\w-])|<[^<>\n]+>|\b(?:idle|running|blocked|failed|stopped|unknown)\b/g;
   return help.split('\n').map(line => {
     if (/^\s*(?:Usage:|用法：|Examples:|示例：)\s*$/.test(line)) return style(line, 1);
     return line.replace(token, (match, prefix, command) => {
@@ -452,6 +452,7 @@ async function run([command, ...args]) {
   const options = { json: opt() };
   if (command === 'update') Object.assign(options, { check: opt(), beta: opt(), repo: opt('string') });
   if (command === 'list') options.provider = opt('string');
+  else if (command === 'mcp') options.stdio = opt();
   else if (command === 'roles') options.cwd = opt('string');
   else if (command === 'history') Object.assign(options, { limit: opt('string'), all: opt() });
   else if (command === 'send') Object.assign(options, { stdin: opt(), steer: opt() });
@@ -463,13 +464,21 @@ async function run([command, ...args]) {
   let values, positionals;
   try { ({ values, positionals } = parseArgs({ args: command === 'start' ? beforeBoundary : args, options, allowPositionals: true })); }
   catch (error) { throw argumentError(error); }
+  if (command === 'mcp') {
+    if (!values.stdio || values.json || positionals.length) throw Error(help);
+    mcpActive = true;
+    const { runMcpStdio } = await import('./mcp.mjs');
+    const result = await runMcpStdio();
+    if (result.closed) process.exit(process.exitCode ?? 0);
+    return;
+  }
   if (command === 'roles') {
     if (positionals.length) throw Error(help);
     const cwd = await realpath(values.cwd ?? process.cwd());
     if (!(await stat(cwd)).isDirectory()) throw Error(tr('--cwd must be a directory', '--cwd 必须是目录'));
     const cfg = loadPerchConfig({ cwd });
     const roles = Object.values(cfg.roles);
-    if (values.json) return json({ sources: cfg.sources, roles });
+    if (values.json) return json({ sources: cfg.sources, idleCloseSeconds: cfg.idleCloseSeconds, roles });
     if (!roles.length) return console.log(tr('No roles configured.', '尚未配置角色。'));
     const rows = [
       tr(['ROLE', 'LABEL', 'PROVIDER', 'MODEL', 'WRITE', 'CAPABILITIES'], ['角色', '名称', '提供方', '模型', '写入', '能力']),
@@ -820,7 +829,8 @@ async function run([command, ...args]) {
   if (!messages.length) return console.log(tr('No chat messages yet.', '暂无聊天消息。'));
   for (const { role, text } of messages) console.log(`${style(`[${quote(label(role))}]`, 36)} ${multiline(text)}`);
 }
-process.stdout.on('error', e => { if (e.code === 'EPIPE') process.exit(0); throw e; });
+let mcpActive = false;
+process.stdout.on('error', e => { if (mcpActive) { if (e.code !== 'EPIPE') process.exitCode = 1; return; } if (e.code === 'EPIPE') process.exit(0); throw e; });
 let deliveryAttempted = false;
 async function main() {
   const rawArgs = process.argv.slice(2);

@@ -93,6 +93,11 @@ test('archive member validation fails closed for omissions and unexpected files'
   assert.throws(() => validatePackageEntries([...required, 'cli.mjs'], required), /duplicate/);
 });
 
+test('release package permits and requires the MCP query module', () => {
+  assert.doesNotThrow(() => validatePackageEntries(['mcp.mjs'], ['mcp.mjs']));
+  assert.throws(() => validatePackageEntries([], ['mcp.mjs']), /missing mcp\.mjs/);
+});
+
 test('downloaded release assets must have an exact SHA256 manifest and no extra files', t => {
   const { output, receipts } = assetsFixture(t);
   finalizeReleaseAssets(output, receipts, version);
