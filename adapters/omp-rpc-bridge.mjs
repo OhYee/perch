@@ -7,6 +7,7 @@ import { dirname, isAbsolute, join, relative } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { bridgeHandoff } from './launch.mjs';
+import { startupChildAvailable } from './processes.mjs';
 
 const uid = process.getuid();
 const socketDir = `/tmp/agent-session-${uid}`;
@@ -25,12 +26,16 @@ const pendingSteers = new Set();
 const unclaimedConnections = new Set();
 let steerGeneration = 0;
 const decoder = new TextDecoder('utf-8', { fatal: true });
-const handoff = bridgeHandoff(() => failStartup('OMP startup disconnected'));
+const handoff = bridgeHandoff(() => failStartup('OMP startup disconnected'), {
+  canAccept: () => !stopped && startupChildAvailable(child) && server?.listening === true,
+});
 
 function failStartup(message) {
   if (!ready && process.connected) process.send({ ready: false, error: message });
   stopped = true;
   child?.kill('SIGKILL');
+  child?.stdin.destroy();
+  child?.stdout.destroy();
   for (const socket of unclaimedConnections) socket.destroy();
   if (server?.listening) server.close();
   process.exitCode = 1;

@@ -9,6 +9,7 @@ import { bridgeDir, privateBridgeDir, terminalSafeText, trackPending, validateNa
 import { systemLanguage } from '../locale.mjs';
 import { translateDiagnostic } from '../diagnostics.mjs';
 import { bridgeHandoff } from './launch.mjs';
+import { startupChildAvailable } from './processes.mjs';
 
 const lang = systemLanguage();
 
@@ -21,7 +22,7 @@ async function main() {
   const handoff = managed ? bridgeHandoff(() => {
     for (const socket of unclaimedConnections) socket.destroy();
     if (beginClose) beginClose(); else process.exit(1);
-  }) : null;
+  }, { canAccept: () => running && !closing && server.listening && startupChildAvailable(child) }) : null;
   if (!executable || !isAbsolute(executable) ||
       (options.length && !(managed && (options.length === 1 || model)))) {
     throw new Error(translateDiagnostic('Pass the absolute path to the trusted native Claude executable, not a wrapper.', lang));
@@ -149,7 +150,7 @@ async function main() {
       finish({ status: 'failed', error, ...(unknown ? { deliveryUnknown: true } : {}) });
     }
     if (!child.stdout.destroyed) child.stdout.destroy();
-    if (managed && !ready) process.send?.({ ready: false, error: 'Claude exited before startup' });
+    if (managed && !ready && process.connected) process.send({ ready: false, error: 'Claude exited before startup' }, () => {});
     if ((!managed || !ready || closing) && server.listening) server.close();
     else if (managed && ready && server.listening) expiryTimer = setTimeout(() => server.close(), 60000);
   };

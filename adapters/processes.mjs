@@ -1,5 +1,20 @@
 import { execFile } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { promisify } from 'node:util';
+
+// Linux 上未回收的僵尸仍能通过 signal 0；确认父进程及内核状态后再接管。
+export function startupChildAvailable(child) {
+  if (!Number.isSafeInteger(child?.pid) || child.pid <= 0 || child.exitCode !== null || child.signalCode !== null) return false;
+  // 非 Linux 沿用 ChildProcess 已观测的状态，未验证退出通知之前的竞态。
+  if (process.platform !== 'linux') return true;
+  try {
+    const raw = readFileSync(`/proc/${child.pid}/stat`, 'utf8');
+    const end = raw.lastIndexOf(')');
+    if (end < 0 || raw[end + 1] !== ' ') return false;
+    const [state, parent] = raw.slice(end + 2).split(' ', 2);
+    return /^[RSDTtKWPI]$/.test(state) && parent === String(process.pid);
+  } catch { return false; }
+}
 
 const exec = promisify(execFile);
 async function ps(columns) {

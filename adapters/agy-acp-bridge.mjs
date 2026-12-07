@@ -5,6 +5,7 @@ import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { clientVersion } from '../portable-runtime.mjs';
 import { bridgeHandoff } from './launch.mjs';
+import { startupChildAvailable } from './processes.mjs';
 import {
   MiB, admissionMs, descriptor, entry, failure, mode, object, opaqueId, ownerRecord, privateSocketDir,
   problems, protocolVersion, publishRecord, readFrames, requestBytes, sessionDirectory, socketPath,
@@ -37,7 +38,9 @@ const admissionErrors = new Set([-32700, -32600, -32601, -32602, -32000, -32002]
 let child, exited, server, bound, directory, lock, ownMarker, ownDescriptor, madeDirectory;
 let providerId, title = null, supportsClose = false, row, replay, active, last = completed;
 let nextId = 0, historyBytes = 0, omitted = false, closing = false, fault, shutdownTask;
-const handoff = bridgeHandoff(() => stopTransport('stopped'));
+const handoff = bridgeHandoff(() => stopTransport('stopped'), {
+  canAccept: () => !closing && usable() && startupChildAvailable(child) && server?.listening === true,
+});
 
 function failed(reason) { return { status: 'failed', error: problems[reason] }; }
 function usable() {

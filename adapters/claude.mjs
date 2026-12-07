@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import net from 'node:net';
 import { processes } from './processes.mjs';
 import { launchBridge } from './launch.mjs';
+import { entry as portableEntry, kind as runtimeKind } from '../portable-runtime.mjs';
 
 const exec = promisify(execFile);
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -115,9 +116,13 @@ async function bridgeSession(id, procs) {
         stat(`/proc/${parent.pid}/exe`), stat('/proc/self/exe'), stat(process.execPath), readFile(`/proc/${parent.pid}/cmdline`, 'utf8'),
       ]);
       const args = command.split('\0');
-      const standalone = args[1] === '--perch-internal-bridge' && args[2] === 'claude-bridge.mjs' && isAbsolute(args[3] ?? '') && args[4] === '--managed';
-      const source = !standalone && args[1] === fileURLToPath(new URL('./claude-bridge.mjs', import.meta.url)) && isAbsolute(args[2] ?? '') && args[3] === '--managed';
-      bridge = actual.dev === own.dev && actual.ino === own.ino && own.dev === installed.dev && own.ino === installed.ino && (standalone || source);
+      const managedArgs = index => isAbsolute(args[index] ?? '') && args[index + 1] === '--managed' &&
+        ((args.length === index + 3 && args[index + 2] === '') ||
+         (args.length === index + 5 && args[index + 2] === '--model' && !!args[index + 3] && args[index + 4] === ''));
+      const standalone = args[1] === '--perch-internal-bridge' && args[2] === 'claude-bridge.mjs' && managedArgs(3);
+      const portable = runtimeKind === 'mjs' && args[1] === portableEntry && args[2] === '--perch-internal-bridge' && args[3] === 'claude-bridge.mjs' && managedArgs(4);
+      const source = args[1] === fileURLToPath(new URL('./claude-bridge.mjs', import.meta.url)) && managedArgs(2);
+      bridge = actual.dev === own.dev && actual.ino === own.ino && own.dev === installed.dev && own.ino === installed.ino && (standalone || portable || source);
     }
     const managed = meta.managed === true && bridge && parent.args.includes('--managed');
     if (!bridge || meta.id !== id || typeof meta.cwd !== 'string' ||

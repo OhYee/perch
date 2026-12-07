@@ -202,7 +202,7 @@ async function managedRequest(session, method, params = {}, timeoutMs = 10000) {
       sent = true;
       socket.write(JSON.stringify(method !== 'info' && session._generation !== undefined
         ? { method: 'guarded', generation: session._generation, request: { method, params } }
-        : { method, params }) + '\n');
+        : { method, params, ...(method !== 'info' && session._legacyBridge === true ? { legacyBridge: true } : {}) }) + '\n');
     });
     socket.on('error', error => {
       const absent = ['ENOENT', 'ECONNREFUSED'].includes(error.code);
@@ -235,7 +235,7 @@ export async function lookupBridge(id) {
     if (row?.id !== id || row._threadId !== threadId || row._socket !== session._socket || row._managed !== true) {
       throw new Error('Invalid Codex managed session identity');
     }
-    return { ...row, wait: row._protocolVersion === 2,
+    return { ...row, ...(row._generation === undefined ? { _legacyBridge: true } : {}), wait: row._protocolVersion === 2,
       status: ['idle', 'running', 'blocked', 'failed', 'stopped', 'unknown'].includes(row.status) ? row.status : 'unknown' };
   } catch (error) {
     if (error.code === 'CODEX_SERVER_ABSENT' || error.code === 'CODEX_STARTING') return null;

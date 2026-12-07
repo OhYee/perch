@@ -8,6 +8,7 @@ import net from 'node:net';
 import { managedDir, privateManagedDir } from './codex.mjs';
 import { clientVersion } from '../portable-runtime.mjs';
 import { bridgeHandoff } from './launch.mjs';
+import { startupChildAvailable } from './processes.mjs';
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const generation = randomUUID();
@@ -16,7 +17,7 @@ const handoff = bridgeHandoff(() => {
   child.stdin.destroy();
   child.stdout.destroy();
   void shutdown().catch(() => { process.exitCode = 1; });
-});
+}, { canAccept: () => !closing && !childClosed && startupChildAvailable(child) && server?.listening === true });
 child = spawn('codex', ['app-server', '--stdio'], { stdio: ['pipe', 'pipe', 'ignore'] });
 const requests = new Map();
 const turns = new Map();
@@ -422,6 +423,10 @@ function accept(socket) {
     try { message = JSON.parse(input.slice(0, end)); } catch { socket.end(JSON.stringify({ error: 'Invalid Codex managed request' }) + '\n'); return; }
     if (!handoff.claimed) {
       socket.end(JSON.stringify({ error: 'Codex managed session is starting', code: 'CODEX_STARTING' }) + '\n');
+      return;
+    }
+    if (message && Object.hasOwn(message, 'legacyBridge')) {
+      socket.end(JSON.stringify({ error: 'Codex session generation changed' }) + '\n');
       return;
     }
     if (message?.method === 'guarded') {

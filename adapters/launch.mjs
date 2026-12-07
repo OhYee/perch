@@ -3,21 +3,43 @@ import { randomUUID } from 'node:crypto';
 import { bridgeInvocation } from '../portable-runtime.mjs';
 
 // 父进程确认前，桥只拥有本次启动的资源；旧 launcher 仍使用单次 ready。
-export function bridgeHandoff(cancel) {
+export function bridgeHandoff(cancel, { canAccept = () => true } = {}) {
   const requiresAck = process.env.PERCH_LAUNCH_ACK === '1';
   delete process.env.PERCH_LAUNCH_ACK;
   const token = randomUUID();
-  let proposed = false, claimed = false, cancelled = false;
+  let proposed = false, claimed = false, cancelled = false, accepting = false;
   const rollback = () => {
     if (claimed || cancelled) return;
     cancelled = true;
     cancel();
   };
-  process.once('disconnect', rollback);
+  const reject = () => {
+    accepting = false;
+    claimed = false;
+    rollback();
+    if (process.connected) process.disconnect();
+  };
+  // 回执写入期间的断连不能抢在写入结果之前撤销交接。
+  process.once('disconnect', () => { if (!accepting) rollback(); });
   process.on('message', message => {
-    if (!requiresAck || !proposed || claimed || cancelled || message?.accept !== token) return;
-    claimed = true;
-    process.send({ accepted: token }, () => {});
+    if (!requiresAck || !proposed || accepting || claimed || cancelled || message?.accept !== token) return;
+    let acceptable;
+    try {
+      acceptable = canAccept();
+    } catch {
+      return reject();
+    }
+    if (!acceptable) return reject();
+    accepting = true;
+    try {
+      process.send({ accepted: token }, error => {
+        if (error) return reject();
+        accepting = false;
+        claimed = true;
+      });
+    } catch {
+      reject();
+    }
   });
   if (!process.connected) queueMicrotask(rollback);
   return {
@@ -64,7 +86,9 @@ export function launchBridge(moduleURL, { cwd, env = process.env, args = [] }) {
       }
       reject(error);
     }
-    function disconnected() { fail(new Error('Agent disconnected before startup completed')); }
+    function disconnected() {
+      fail(new Error(proposal ? 'Agent startup could not be confirmed' : 'Agent disconnected before startup completed'));
+    }
     function exited() { fail(new Error('Agent exited before startup completed')); }
     function ready(msg) {
       if (proposal) {
