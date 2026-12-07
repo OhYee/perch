@@ -17,6 +17,7 @@
     "version.mjs",
     "omp-extension.ts",
     "perch-config.ts",
+    "perch-config.mjs",
     "board/",
     "adapters/",
     "SECURITY.md",
