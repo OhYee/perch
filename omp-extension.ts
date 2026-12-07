@@ -53,6 +53,7 @@ type PerchToolParams = {
   tab?: string;
   prompt?: string;
   text?: string;
+  steer?: boolean;
   item?: string;
   boardRole?: 'execute' | 'review';
   notify?: boolean;
@@ -842,16 +843,32 @@ export default function (pi: ExtensionAPI) {
   async function deliverPrompt(
     id: string,
     message: string,
-    options: { signal?: AbortSignal; notify: boolean; heartbeatMs: number; name?: string },
+    options: { signal?: AbortSignal; notify: boolean; heartbeatMs: number; name?: string; steer?: boolean },
   ): Promise<{ accepted: boolean | null; running?: boolean; notify: boolean; warning?: string }> {
     inFlightSends.add(id);
     try {
-      const result = await runPerchCli(['send', id, '--stdin', '--json'], {
+      const result = await runPerchCli(['send', id, '--stdin', '--json', ...(options.steer ? ['--steer'] : [])], {
         input: message,
         signal: options.signal,
         timeoutMs: 120000,
       });
-      if (result.code === 0) {
+      let receipt: Record<string, unknown> | undefined;
+      try {
+        const parsed = parseJson(result.stdout);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) receipt = parsed as Record<string, unknown>;
+      } catch {}
+      const validReceipt = receipt && (receipt.accepted === true || receipt.accepted === false || receipt.accepted === null)
+        && (receipt.steered === undefined || typeof receipt.steered === 'boolean')
+        && (receipt.queued === undefined || typeof receipt.queued === 'boolean')
+        && (receipt.accepted === true || (receipt.steered === undefined && receipt.queued === undefined));
+      if (result.code === 0 && validReceipt && receipt?.accepted === true) {
+        const currentTask = tasks.get(id);
+        if (receipt.steered === true && currentTask?.state === 'running') {
+          if (options.name) currentTask.name = options.name;
+          if (options.notify && !watchers.has(id)) startWatcher(id, options.heartbeatMs);
+          updatePerchUi();
+          return { ...receipt, accepted: true, notify: watchers.has(id) };
+        }
         const prevTurn = tasks.get(id)?.turnSeq ?? 0;
         ensureTask(id, {
           ...(options.name ? { name: options.name } : {}),
@@ -867,11 +884,9 @@ export default function (pi: ExtensionAPI) {
         if (options.notify) startWatcher(id, options.heartbeatMs);
         else cancelWatcher(id);
         updatePerchUi();
-        return { accepted: true, notify: options.notify };
+        return { ...receipt, accepted: true, notify: options.notify };
       }
-      let parsed: { accepted?: boolean | null } | undefined;
-      try { parsed = parseJson(result.stdout) as { accepted?: boolean | null } | undefined; } catch {}
-      if (parsed?.accepted === null) {
+      if (result.code !== 0 && validReceipt && receipt?.accepted === null) {
         const probe = await runPerchCli(['wait', id, '--timeout', '0', '--json'], {
           signal: options.signal,
           timeoutMs: 5000,
@@ -879,6 +894,18 @@ export default function (pi: ExtensionAPI) {
         let probeJson: { status?: string } | undefined;
         try { probeJson = probe ? parseJson(probe.stdout) as { status?: string } | undefined : undefined; } catch {}
         if (probeJson?.status === 'timeout') {
+          const currentTask = tasks.get(id);
+          if (options.steer === true && currentTask?.state === 'running') {
+            if (options.name) currentTask.name = options.name;
+            if (options.notify && !watchers.has(id)) startWatcher(id, options.heartbeatMs);
+            updatePerchUi();
+            return {
+              accepted: null,
+              running: true,
+              notify: watchers.has(id),
+              warning: 'Steer delivery is unknown; the worker is running. Do not resend.',
+            };
+          }
           const prevTurn = tasks.get(id)?.turnSeq ?? 0;
           ensureTask(id, {
             ...(options.name ? { name: options.name } : {}),
@@ -901,8 +928,17 @@ export default function (pi: ExtensionAPI) {
             warning: 'Delivery confirmation timed out, but the worker is running; async watcher attached. Do not resend.',
           };
         }
+        return {
+          accepted: null,
+          notify: false,
+          warning: `Delivery outcome is unknown; do not resend. ${cliErrorMessage(result, 'perch send failed')}`,
+        };
       }
-      throw new Error(cliErrorMessage(result, 'perch send failed'));
+      const error = new Error(cliErrorMessage(result, 'perch send failed'));
+      if (result.code !== 0 && validReceipt && receipt?.accepted === false) {
+        Object.assign(error, { deliveryRejected: true });
+      }
+      throw error;
     } finally {
       inFlightSends.delete(id);
     }
@@ -1036,6 +1072,7 @@ export default function (pi: ExtensionAPI) {
     errorText: string | undefined,
     replyText: string | undefined,
     receiptRecorded = false,
+    queueFailure?: { queuedNotDelivered: number; reason?: string },
   ) {
     const content = formatNotification(id, status, task, errorText, replyText, receiptRecorded);
     pushAgentEvent('perch-worker-event', content, {
@@ -1047,6 +1084,7 @@ export default function (pi: ExtensionAPI) {
       ...(task?.model ? { model: task.model } : {}),
       ...(task?.boardItem ? { boardItem: task.boardItem } : {}),
       ...(errorText ? { error: errorText } : {}),
+      ...queueFailure,
     });
   }
 
@@ -1095,15 +1133,22 @@ export default function (pi: ExtensionAPI) {
       try {
         const result = await runPerchCli(['wait', id, '--json'], { signal: controller.signal });
         if (stopping || controller.signal.aborted || epoch !== sessionEpoch) return;
-        let parsed: { status?: string; error?: string } | undefined;
-        try { parsed = parseJson(result.stdout) as { status?: string; error?: string } | undefined; } catch {}
+        let parsed: { status?: string; error?: string; queuedNotDelivered?: number; reason?: string } | undefined;
+        try { parsed = parseJson(result.stdout) as typeof parsed; } catch {}
         const status: TaskState = parsed?.status && ['completed', 'failed', 'needs_input', 'interrupted'].includes(parsed.status)
           ? parsed.status as TaskState
           : result.code === 0 ? 'completed' : result.code === 3 ? 'needs_input' : 'failed';
-        const errorText = typeof parsed?.error === 'string'
+        const queueFailure = ['failed', 'interrupted'].includes(status) && Number.isSafeInteger(parsed?.queuedNotDelivered)
+          && parsed!.queuedNotDelivered! > 0
+          ? { queuedNotDelivered: parsed!.queuedNotDelivered!, ...(typeof parsed?.reason === 'string' ? { reason: parsed.reason } : {}) }
+          : undefined;
+        const baseError = typeof parsed?.error === 'string'
           ? parsed.error
           : status === 'failed' ? cliErrorMessage(result, 'Perch wait failed') : undefined;
-        const replyText = ['completed', 'failed', 'needs_input'].includes(status)
+        const errorText = queueFailure
+          ? `${baseError ? `${baseError}; ` : ''}${queueFailure.queuedNotDelivered} queued follow-up(s) not delivered; do not resend automatically${queueFailure.reason ? ` (${queueFailure.reason})` : ''}`
+          : baseError;
+        const replyText = !queueFailure && ['completed', 'failed', 'needs_input'].includes(status)
           ? await readLatestAssistantReply(id, controller.signal, 5000)
           : undefined;
         if (watchers.get(id)?.generation === generation) {
@@ -1128,7 +1173,7 @@ export default function (pi: ExtensionAPI) {
           } catch {}
         }
         updatePerchUi();
-        deliverAsyncNotification(id, status, task, errorText, replyText, receiptRecorded);
+        deliverAsyncNotification(id, status, task, errorText, replyText, receiptRecorded, queueFailure);
       } catch (error) {
         if (watchers.get(id)?.generation === generation) {
           if (entry.timer) clearInterval(entry.timer);
@@ -1237,10 +1282,13 @@ export default function (pi: ExtensionAPI) {
     message: string,
     ctx: ExtensionContext,
     config: PerchModeConfig,
-    options: { signal?: AbortSignal; notify: boolean; heartbeatMs: number; name?: string },
+    options: { signal?: AbortSignal; notify: boolean; heartbeatMs: number; name?: string; steer?: boolean },
   ): Promise<Record<string, unknown>> {
     const provider = ref.provider ?? (ref.id.includes(':') ? ref.id.split(':', 1)[0] : undefined);
     const effectiveName = options.name ?? ref.name;
+    if (ref.mode === 'native' && provider === 'agy' && options.steer === true) {
+      throw new Error('--steer is supported only for OMP, Codex, Claude and managed AGY');
+    }
 
     if (ref.mode === 'native') {
       const resumeId = extractNativeResumeId(provider, ref.id);
@@ -1369,6 +1417,7 @@ export default function (pi: ExtensionAPI) {
         notify: options.notify,
         heartbeatMs: options.heartbeatMs,
         name: effectiveName,
+        steer: options.steer,
       });
       return {
         id: revived.id,
@@ -1419,6 +1468,7 @@ export default function (pi: ExtensionAPI) {
       notify: options.notify,
       heartbeatMs: options.heartbeatMs,
       name: effectiveName,
+      steer: options.steer,
     });
     return {
       id: targetId,
@@ -1838,6 +1888,7 @@ export default function (pi: ExtensionAPI) {
         'tab?': 'string | null',
         'prompt?': 'string | null',
         'text?': 'string | null',
+        'steer?': 'boolean | null',
         'item?': 'string | null',
         'boardRole?': "'execute' | 'review' | null",
         'notify?': 'boolean | null',
@@ -1848,6 +1899,10 @@ export default function (pi: ExtensionAPI) {
       }),
       async execute(_toolCallId: string, rawParams: PerchToolParams, signal: AbortSignal | undefined, _update: unknown, ctx: ExtensionContext) {
         const params = stripNullParams(rawParams as Record<string, unknown>) as PerchToolParams;
+        if (params.op !== 'send' && params.steer !== undefined) {
+          throw new Error('steer is only supported for perch send');
+        }
+        if (params.steer !== undefined && typeof params.steer !== 'boolean') throw new Error('steer must be a boolean');
         if (isSubAgent(ctx)) {
           throw new Error('perch tool is only available in the main orchestrator session, not inside subagents.');
         }
@@ -2252,6 +2307,7 @@ export default function (pi: ExtensionAPI) {
             notify: params.notify !== false,
             heartbeatMs,
             name: taskName ?? resolved.task?.name ?? resolved.retired?.name,
+            steer: params.steer,
           };
           if (resolved.retired && !resolved.task) {
             return emit(await reviveWorkerAndDeliver(resolved.retired, message, ctx, config, sendOpts));
@@ -2270,7 +2326,7 @@ export default function (pi: ExtensionAPI) {
               provider: targetId.includes(':') ? targetId.split(':', 1)[0] : undefined,
               mode: (targetId.startsWith('agy:native-') ? 'native' : 'managed') as 'native' | 'managed',
             };
-            if (CLOSED_SESSION_RE.test(errMsg) && isResumableWorker(fallbackRef)) {
+            if (error instanceof Error && 'deliveryRejected' in error && error.deliveryRejected === true && CLOSED_SESSION_RE.test(errMsg) && isResumableWorker(fallbackRef)) {
               return emit(await reviveWorkerAndDeliver(fallbackRef, message, ctx, config, sendOpts));
             }
             throw error;

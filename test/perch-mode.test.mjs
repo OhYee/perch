@@ -441,6 +441,7 @@ process.stdin.on('end', () => {
   if (cmd === 'send') {
     const id = args[1];
     if (!state.sessions.some(s => s.id === id)) {
+      console.log(JSON.stringify({ accepted: false }));
       console.error(JSON.stringify({ error: 'Session is closed: ' + id }));
       process.exit(1);
     }

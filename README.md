@@ -354,6 +354,8 @@ ls -l "<安装结果中的 path>"
 rm "<安装结果中的 path>"
 ```
 
+`perch` 工具的 `send` 可传入 `steer: true`：托管 OMP 会尝试中途纠偏，托管 Codex、Claude 和 AGY 会在忙碌时排队。原生 AGY 不支持此选项；投递结果未知时请先检查会话，不要自动重发。
+
 OMP 状态栏以 `perch(n running/m done)` 显示进行中和待处理的任务数；看板地址不会常驻状态栏。
 
 Perch 模式也可使用独立配置文件 `~/.config/perch/config.yml` 和项目内 `.perch/config.yml`。全局目录可通过 `PERCH_CONFIG_DIR` 指定；未设置时使用绝对路径的 `XDG_CONFIG_HOME/perch`，否则使用 `~/.config/perch`。安装 OMP 扩展后，这些配置会自动读取，例如：
