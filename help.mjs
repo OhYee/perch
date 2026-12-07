@@ -7,9 +7,9 @@ const syntax = {
   roles: ['perch roles [--cwd dir] [--json] [--lang zh|en]'],
   start: [
     'perch start <omp|codex|claude> [--cwd dir] [--model model] [--executable path] [--pane right|tern|herdr|tmux] [--workspace name] [--tab name] [--json] [--lang zh|en] [-- provider-args...]',
-    'perch start <omp|codex|claude> [prompt] --native --pane right|tern|herdr|tmux [--cwd dir] [--model model] [--resume id] [--executable path] [--workspace name] [--tab name] [--json] [--lang zh|en] [-- provider-args...]',
+    'perch start <omp|codex|claude> [prompt] --native --pane right|tern|herdr|tmux [--prompt text] [--cwd dir] [--model model] [--resume id] [--executable path] [--workspace name] [--tab name] [--json] [--lang zh|en] [-- provider-args...]',
     'perch start agy [--cwd dir] [--model model] [--pane right|tern|herdr|tmux] [--workspace name] [--tab name] [--json] [--lang zh|en]',
-    'perch start agy [prompt] --native --pane right|tern|herdr|tmux [--cwd dir] [--model model] [--resume id] [--workspace name] [--tab name] [--json] [--lang zh|en]',
+    'perch start agy [prompt] --native --pane right|tern|herdr|tmux [--prompt text] [--cwd dir] [--model model] [--resume id] [--workspace name] [--tab name] [--json] [--lang zh|en]',
     'perch start [<omp|codex|claude|agy>] --role name [prompt] [--native --pane right|tern|herdr|tmux] [--prompt text] [--cwd dir] [--model model] [--json] [--lang zh|en] [-- provider-args...]',
   ],
   resume: ['perch resume <id> [--json] [--lang zh|en]'],
@@ -144,13 +144,13 @@ when requested.
 --native requires an explicit --pane right, tern, herdr, or tmux and launches the actual
 provider TUI instead of a managed session or viewer. Named backends use the same
 workspace and tab requirements and placement rules in both modes. An optional nonempty prompt
-must be a single positional argument; it is passed to the provider at startup.
+may be a single positional argument or supplied with --prompt; it is passed at startup.
 Omitting it starts the TUI without an initial prompt. Native agy uses
 --prompt-interactive and does not accept a positional prompt starting with -.
 On macOS, omit the initial prompt and avoid option values with spaces if you
 need to discover the TUI with list; these can make startup arguments ambiguous.
---json returns only
-{provider, mode: "native", pane: {backend, id}}; pane.id is not a chat ID.
+--json returns {provider, mode: "native", pane: {backend, id}};
+it also includes role when --role was used. pane.id is not a chat ID.
 There is no independent Perch bridge or daemon for native mode: the
 terminal backend owns the PTY and program lifetime. Detaching is not the same as
 closing the actual pane, which ends the program. Native session discovery and
@@ -196,12 +196,12 @@ OMP 托管和原生启动均支持 --model 模型名[:思考等级]。省略后�
 请求窗格时还返回 pane: {backend, id}。
 --native 必须显式指定 --pane right、tern、herdr 或 tmux，启动提供方的真实 TUI，
 而不是托管会话或查看器。两种模式的具名后端使用相同的工作区、标签页要求和放置规则。
-可选的初始提示词须为单个非空位置参数，省略时不带初始提示词。
+可选的初始提示词可通过单个非空位置参数或 --prompt 指定，省略时不带初始提示词。
 原生 agy 使用 --prompt-interactive 传入提示词，不接受以 - 开头的位置参数。
 如果需要让 macOS 上的 list 发现原生 agy，请省略初始提示词，并避免使用含空格的选项值；
 这些参数可能导致 Perch 无法识别启动方式。
---json 仅返回
-{provider, mode: "native", pane: {backend, id}}；pane.id 不是聊天会话 ID。
+--json 返回 {provider, mode: "native", pane: {backend, id}}；
+使用 --role 时还包含 role 字段。pane.id 不是聊天会话 ID。
 原生模式没有独立的 Perch 桥接进程或守护进程：终端后端持有 PTY
 并管理程序生命周期。断开终端与关闭实际窗格不同，关闭窗格会结束程序。
 原生会话的发现与能力因提供方和集成而异；不能假定支持 send 或 close。

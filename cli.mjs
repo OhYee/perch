@@ -639,7 +639,8 @@ async function run([command, ...args]) {
         argument = id;
         id = roleCfg.provider;
       }
-      const providerHasModel = values.native && providerArgs.some(arg => arg === '--model' || arg.startsWith('--model=') || /^-m(?:$|[^-])/.test(arg));
+      const providerBoundary = providerArgs.indexOf('--');
+      const providerHasModel = values.native && providerArgs.some((arg, index) => (providerBoundary < 0 || index < providerBoundary) && (arg === '--model' || arg.startsWith('--model=') || /^-m(?:$|[^-])/.test(arg)));
       if (values.model === undefined && roleCfg.model && !providerHasModel) values.model = roleCfg.model;
     }
     if (!id) throw Error(help);

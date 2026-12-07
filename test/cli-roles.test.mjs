@@ -139,6 +139,33 @@ test('native provider model arguments override the role default without duplicat
   }
 });
 
+test('provider option terminator preserves the role model for literal arguments', async t => {
+  const f = await fixture(t);
+  await writeFile(join(f.bin, 'codex'), '#!/bin/sh\nexit 90\n', { mode: 0o755 });
+  for (const args of [['--model', 'chosen', '--', '--model'], ['--', '--model', 'literal']]) {
+    const result = f.run('start', '--role', 'other', '--cwd', f.project, '--native', '--pane', 'right', '--', ...args);
+    assert.equal(result.status, 0, result.stderr);
+  }
+  const [before, after] = await f.panes();
+  assert.ok(!before.includes('codex-model'));
+  assert.deepEqual(before.slice(-4), ['--model', 'chosen', '--', '--model']);
+  assert.deepEqual(after.slice(-5), ['--model', 'codex-model', '--', '--model', 'literal']);
+});
+
+test('start help describes both native prompt forms and role in native JSON', async t => {
+  const f = await fixture(t);
+  const en = f.run('start', '--help', '--lang', 'en');
+  const zh = f.run('start', '--help', '--lang', 'zh');
+  assert.equal(en.status, 0, en.stderr);
+  assert.equal(zh.status, 0, zh.stderr);
+  assert.match(en.stdout, /(?:positional argument|--prompt)[^\n]*?(?:positional argument|--prompt)/);
+  assert.match(zh.stdout, /(?:位置参数|--prompt)[^\n]*?(?:位置参数|--prompt)/);
+  assert.doesNotMatch(en.stdout, /must be a single positional argument|--json returns only/);
+  assert.doesNotMatch(zh.stdout, /须为单个非空位置参数|--json 仅返回/);
+  assert.match(en.stdout, /role[^\n]*--role|--role[^\n]*role/);
+  assert.match(zh.stdout, /--role[^\n]*role/);
+});
+
 test('explicit native prompt disambiguates provider names and rejects conflicting input', async t => {
   const f = await fixture(t);
   for (const text of ['omp', 'codex', 'hello']) {
