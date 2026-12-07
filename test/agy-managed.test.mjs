@@ -7,13 +7,18 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { close, historyManaged, listManaged, lookupBridge, managedDir, send, start, waitIdle } from '../adapters/agy-managed.mjs';
 import { createNativeAdapter, listNative, nativeReceiptDirectory } from '../adapters/agy-native.mjs';
-import { list } from '../adapters/agy.mjs';
+import { list, send as sendAgy } from '../adapters/agy.mjs';
 
 const cli = fileURLToPath(new URL('../cli.mjs', import.meta.url));
 const provider = await readFile(new URL('../fixtures/agy.mjs', import.meta.url), 'utf8');
+const baselineSource = (await readFile(new URL('../fixtures/agy-managed-v1.fixture', import.meta.url), 'utf8'))
+  .replace("'./launch.mjs'", JSON.stringify(new URL('../adapters/launch.mjs', import.meta.url).href))
+  .replace("new URL('./agy-acp-bridge.mjs', import.meta.url)", `new URL(${JSON.stringify(new URL('../adapters/agy-acp-bridge.mjs', import.meta.url).href)})`);
+const legacy = await import(`data:text/javascript;base64,${Buffer.from(baselineSource).toString('base64')}`);
+const baselineBridge = await readFile(new URL('../fixtures/agy-acp-bridge-v1.fixture', import.meta.url), 'utf8');
 const marker = /fixture-private-provider-value/;
 
 async function until(check) {
@@ -31,7 +36,7 @@ function alive(pid) {
   catch (error) { if (error.code === 'ESRCH') return false; throw error; }
 }
 
-async function fixture(t, startup = '') {
+async function fixture(t, startup = '', providerSource = provider) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'perch-agy-managed-')));
   const home = join(root, 'home');
   const cwd = join(root, 'work space');
@@ -62,7 +67,7 @@ async function fixture(t, startup = '') {
     }
   });
   await Promise.all([mkdir(home), mkdir(cwd), mkdir(bin)]);
-  await writeFile(join(bin, 'agy'), provider.replace('#!/usr/bin/env node', `#!${process.execPath}`), { mode: 0o755 });
+  await writeFile(join(bin, 'agy'), providerSource.replace('#!/usr/bin/env node', `#!${process.execPath}`), { mode: 0o755 });
   Object.assign(process.env, env);
   socketDir = managedDir();
   const trace = async () => {
@@ -88,6 +93,7 @@ async function fixture(t, startup = '') {
     cwd, home, state, trace, run,
     release: phase => writeFile(`${release}-${phase}`, ''),
     own(row) { assert.ok(row?._socket, 'managed row must identify its socket'); sessions.add(row.id); return row; },
+    forget(row) { sessions.delete(row.id); },
     async start(model) { return this.own(await start({ cwd, model })); },
   };
 }
@@ -404,6 +410,49 @@ test('AGY private rendezvous rejects other homes, symlinks and an unready endpoi
   } finally { await rename(authentic, row._socket); }
 });
 
+test('AGY protocol v1 rejects malformed optional queue fields without rejecting old responses', async t => {
+  const f = await fixture(t);
+  const row = await f.start();
+  let response;
+  const server = createServer(client => {
+    let buffer = '';
+    client.on('data', chunk => {
+      buffer += chunk;
+      let end;
+      while ((end = buffer.indexOf('\n')) >= 0) {
+        const request = JSON.parse(buffer.slice(0, end));
+        buffer = buffer.slice(end + 1);
+        client.write(JSON.stringify({ result: request.method === 'info' ? row : response }) + '\n');
+      }
+    });
+  });
+  const original = join(dirname(row._socket), 'fixture-authentic.sock');
+  await rename(row._socket, original);
+  try {
+    await new Promise((resolve, reject) => { server.once('error', reject); server.listen(row._socket, resolve); });
+    await chmod(row._socket, 0o600);
+    response = { accepted: true, queued: 'false' };
+    await assert.rejects(send(row, 'synthetic'), error => error.deliveryUnknown === true);
+    for (const status of ['completed', 'timeout', 'needs_input']) {
+      for (const extra of [{ queuedNotDelivered: 1 }, { reason: 'auth' }]) {
+        response = { status, ...extra };
+        await assert.rejects(waitIdle(row, 0), /identity/i);
+      }
+    }
+    response = { accepted: true };
+    assert.deepEqual(await send(row, 'legacy-compatible'), { accepted: true });
+    response = { status: 'completed' };
+    assert.deepEqual(await waitIdle(row, 0), { status: 'completed' });
+    response = { accepted: true, queued: false };
+    assert.deepEqual(await send(row, 'not queued'), { accepted: true, queued: false });
+    response = { status: 'failed', error: legacy.problems.prompt, reason: 'auth', queuedNotDelivered: 1 };
+    assert.deepEqual(await waitIdle(row, 0), response);
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+    await rename(original, row._socket);
+  }
+});
+
 const descriptorPath = (f, row) => join(f.state, 'agent-session', 'agy', row.id.slice('agy:'.length), 'session.json');
 const resumeArgs = id => ['resume', id, '--json'];
 
@@ -677,6 +726,223 @@ test('AGY resume does not start a second ACP while a crashed owner still has a l
     await f.release('orphan-exit');
     await until(async () => (await f.trace()).some(m => m.orphan === 'released'));
     await unlink(row._socket).catch(error => { if (error.code !== 'ENOENT') throw error; });
+  }
+});
+
+test('managed AGY falls back to queuing follow-up turns on steer while busy and waits across both turns', async t => {
+  const f = await fixture(t);
+  const row = await f.start();
+  const sending = send(row, 'fixture:gate');
+  await f.release('progress');
+  await sending;
+  await assert.rejects(() => send(row, 'blocked without steer'), /busy/);
+  const queued = await send(row, 'follow-up after gate', { steer: true });
+  assert.deepEqual(queued, { accepted: true, queued: true });
+  const waiting = waitIdle(row, 5000);
+  await f.release('finish');
+  assert.deepEqual(await waiting, { status: 'completed' });
+  const rows = await historyManaged(row, 20);
+  assert.ok(rows.some(m => m.role === 'user' && m.text === 'fixture:gate'));
+  assert.ok(rows.some(m => m.role === 'user' && m.text === 'follow-up after gate'));
+  assert.equal(rows.filter(m => m.role === 'assistant').length >= 2, true);
+});
+
+test('managed AGY delivers queued follow-ups in FIFO order', async t => {
+  const f = await fixture(t);
+  const row = await f.start();
+  const sending = send(row, 'fixture:gate');
+  await f.release('progress');
+  await sending;
+  for (const text of ['first follow-up', 'second follow-up', 'third follow-up']) {
+    assert.deepEqual(await send(row, text, { steer: true }), { accepted: true, queued: true });
+  }
+  const waiting = waitIdle(row, 5000);
+  await f.release('finish');
+  assert.deepEqual(await waiting, { status: 'completed' });
+  assert.deepEqual(prompts(await f.trace()).map(params => params.prompt[0].text), [
+    'fixture:gate', 'first follow-up', 'second follow-up', 'third follow-up',
+  ]);
+});
+
+test('AGY steer rejects native and ACP observations without terminal delivery', async () => {
+  for (const source of ['hook', 'acp', 'statusline']) {
+    await assert.rejects(sendAgy({ _agy: 'native', _nativeSource: source }, 'text', { steer: true }), /steer.*managed/i);
+  }
+});
+
+test('baseline AGY adapter can send, wait and close a new protocol v1 bridge', async t => {
+  const f = await fixture(t);
+  const row = await f.start();
+  await legacy.send(row, 'legacy ordinary prompt');
+  assert.deepEqual(await legacy.waitIdle(row, 1000), { status: 'completed' });
+  assert.equal(prompts(await f.trace()).length, 1);
+  await legacy.close(row);
+  assert.equal(await lookupBridge(row.id), null);
+});
+
+test('new AGY adapter can send, wait and close a baseline protocol v1 bridge', async t => {
+  const f = await fixture(t);
+  const oldBridge = join(f.cwd, 'baseline-bridge.mjs');
+  const baselineModule = `data:text/javascript;base64,${Buffer.from(baselineSource).toString('base64')}`;
+  const source = baselineBridge
+    .replace("'../portable-runtime.mjs'", JSON.stringify(new URL('../portable-runtime.mjs', import.meta.url).href))
+    .replace("'./agy-managed.mjs'", JSON.stringify(baselineModule));
+  await writeFile(oldBridge, source);
+  const oldAdapterSource = baselineSource.replace(new URL('../adapters/agy-acp-bridge.mjs', import.meta.url).href, pathToFileURL(oldBridge).href);
+  const oldAdapter = await import(`data:text/javascript;base64,${Buffer.from(oldAdapterSource).toString('base64')}`);
+  const row = f.own(await oldAdapter.start({ cwd: f.cwd }));
+  const sending = send(row, 'fixture:gate');
+  await f.release('progress');
+  await sending;
+  await assert.rejects(send(row, 'unsupported steer', { steer: true }), /busy/i);
+  const waiting = waitIdle(row, 5000);
+  await f.release('finish');
+  assert.deepEqual(await waiting, { status: 'completed' });
+  await send(row, 'ordinary follow-up');
+  assert.deepEqual(await waitIdle(row, 1000), { status: 'completed' });
+  assert.equal(prompts(await f.trace()).length, 2);
+  await close(row);
+  assert.equal(await lookupBridge(row.id), null);
+});
+
+test('baseline AGY adapter receives queued admission failures from a new bridge', async t => {
+  for (const [text, code] of [['fixture:gated-invalid', -32602], ['fixture:gated-auth', -32000]]) {
+    await t.test(text, async t => {
+      const custom = provider.replace("  if (text === 'fixture:invalid')", `  if (text === ${JSON.stringify(text)}) return gate('finish', () => error(id, ${code}));\n  if (text === 'fixture:invalid')`);
+      const f = await fixture(t, '', custom);
+      const row = await f.start();
+      const first = observe(legacy.send(row, text));
+      await until(async () => prompts(await f.trace()).length === 1);
+      await send(row, 'queued', { steer: true });
+      const waiting = observe(legacy.waitIdle(row, 5000));
+      await expectPending(waiting);
+      await f.release('finish');
+      await assert.rejects(first);
+      const result = await waiting;
+      assert.equal(result.status, 'failed');
+      assert.equal(result.error, legacy.problems.prompt);
+      assert.equal(result.reason, code === -32000 ? 'auth' : 'rejected');
+      assert.equal(result.queuedNotDelivered, 1);
+      assert.equal(prompts(await f.trace()).length, 1);
+    });
+  }
+});
+
+test('managed AGY wait reports a queued prompt rejected by the provider', async t => {
+  const f = await fixture(t);
+  const row = await f.start();
+  const sending = send(row, 'fixture:gate');
+  await f.release('progress');
+  await sending;
+  assert.deepEqual(await send(row, 'fixture:invalid', { steer: true }), { accepted: true, queued: true });
+  const waiting = waitIdle(row, 5000);
+  await f.release('finish');
+  assert.equal((await waiting).status, 'failed');
+  assert.equal((await waitIdle(row, 0)).status, 'failed');
+  assert.equal(prompts(await f.trace()).length, 2);
+});
+
+test('AGY counts a queued prompt rejected before any ACP write under backpressure', { timeout: 15000 }, async t => {
+  const custom = provider.replace("  if (text === 'fixture:invalid')", `  if (text === 'fixture:backpressure') {
+    chunk('accepted');
+    return gate('finish', () => {
+      process.stdin.pause();
+      setInterval(() => {}, 1000);
+      for (let offset = 0; offset < 3; offset++) result(id + offset, { stopReason: 'end_turn' });
+    });
+  }
+  if (text === 'fixture:invalid')`);
+  const f = await fixture(t, '', custom);
+  const row = await f.start();
+  await send(row, 'fixture:backpressure');
+  const large = '\x00'.repeat(1024 * 1024);
+  for (let i = 0; i < 3; i++) assert.deepEqual(await send(row, large, { steer: true }), { accepted: true, queued: true });
+  const waiting = observe(waitIdle(row, 5000));
+  const oldWaiting = observe(legacy.waitIdle(row, 5000));
+  await expectPending(waiting);
+  await f.release('finish');
+  const [result, oldResult] = await Promise.all([waiting, oldWaiting]);
+  assert.equal(result.status, 'failed', JSON.stringify(result));
+  assert.equal(result.error, legacy.problems.prompt);
+  assert.equal(result.queuedNotDelivered, 1);
+  assert.equal(result.reason, 'write_unavailable');
+  assert.equal(oldResult.queuedNotDelivered, 1);
+  assert.equal(oldResult.error, legacy.problems.prompt);
+});
+
+test('AGY does not count an already written queued prompt with unknown outcome as undelivered', async t => {
+  const f = await fixture(t);
+  const row = await f.start();
+  const first = send(row, 'fixture:gate');
+  await f.release('progress');
+  await first;
+  assert.deepEqual(await send(row, 'fixture:error-before-ack', { steer: true }), { accepted: true, queued: true });
+  const waiting = waitIdle(row, 5000);
+  await f.release('finish');
+  const result = await waiting;
+  assert.equal(result.status, 'failed');
+  assert.equal(Object.hasOwn(result, 'queuedNotDelivered'), false);
+});
+
+test('AGY queued follow-up is not delivered after the preceding admission is rejected', async t => {
+  for (const [text, code, expected] of [['fixture:gated-invalid', -32602, /rejected/i], ['fixture:gated-auth', -32000, /auth/i]]) {
+    await t.test(text, async t => {
+      const custom = provider.replace("  if (text === 'fixture:invalid')", `  if (text === ${JSON.stringify(text)}) return gate('finish', () => error(id, ${code}));\n  if (text === 'fixture:invalid')`);
+      const f = await fixture(t, '', custom);
+      const row = await f.start();
+      const first = observe(send(row, text));
+      await until(async () => prompts(await f.trace()).length === 1);
+      assert.deepEqual(await send(row, 'must stay queued', { steer: true }), { accepted: true, queued: true });
+      const waiting = waitIdle(row, 5000);
+      await expectPending(waiting);
+      await f.release('finish');
+      await assert.rejects(first, expected);
+      const result = await waiting;
+      assert.equal(result.status, 'failed');
+      assert.equal(result.error, legacy.problems.prompt);
+      assert.equal(result.reason, code === -32000 ? 'auth' : 'rejected');
+      assert.equal(result.queuedNotDelivered, 1);
+      assert.equal((await waitIdle(row, 0)).status, 'failed');
+      assert.equal(prompts(await f.trace()).length, 1);
+    });
+  }
+});
+
+test('AGY drains successful final frames after provider exit', async t => {
+  const custom = provider.replace("import { randomUUID }", "import { spawn } from 'node:child_process';\nimport { randomUUID }")
+    .replace("  if (text === 'fixture:invalid')", `  if (text === 'fixture:exit-drain') {
+    chunk('accepted');
+    return gate('finish', () => {
+      const payload = JSON.stringify({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } }) + '\\n';
+      const worker = "const [pid, frame] = process.argv.slice(1); const timer = setInterval(() => { try { process.kill(Number(pid), 0); } catch (error) { if (error.code !== 'ESRCH') throw error; clearInterval(timer); process.stdout.write(frame); } }, 1);";
+      spawn(process.execPath, ['-e', worker, String(process.pid), payload], { stdio: ['ignore', 1, 'ignore'] }).unref();
+      process.exit(0);
+    });
+  }
+  if (text === 'fixture:invalid')`);
+  for (const queued of [true, false]) {
+    await t.test(queued ? 'queued follow-up is interrupted' : 'completed turn remains completed', async t => {
+      const f = await fixture(t, '', custom);
+      const row = await f.start();
+      await send(row, 'fixture:exit-drain');
+      if (queued) assert.deepEqual(await send(row, 'must not be delivered', { steer: true }), { accepted: true, queued: true });
+      const waiting = waitIdle(row, 5000);
+      const legacyWaiting = observe(legacy.waitIdle(row, 5000));
+      await expectPending(waiting);
+      await f.release('finish');
+      const result = await waiting;
+      const legacyResult = await legacyWaiting;
+      assert.equal(legacyResult.status, queued ? 'interrupted' : 'completed');
+      if (queued) assert.equal(legacyResult.error, legacy.problems.stopped);
+      f.forget(row);
+      assert.equal(result.status, queued ? 'interrupted' : 'completed');
+      if (queued) {
+        assert.equal(result.error, legacy.problems.stopped);
+        assert.equal(result.reason, 'stopped');
+        assert.equal(result.queuedNotDelivered, 1);
+      }
+      assert.equal(prompts(await f.trace()).length, 1);
+    });
   }
 });
 

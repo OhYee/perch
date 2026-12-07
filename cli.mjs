@@ -732,8 +732,9 @@ async function run([command, ...args]) {
     }
   }
   const provider = id.split(':', 1)[0];
-  if (command === 'send' && values.steer && provider !== 'omp' && provider !== 'codex' && provider !== 'claude') {
-    throw Error(tr('--steer is currently supported only for OMP, Codex and Claude', '--steer 目前仅支持 OMP、Codex 和 Claude'));
+  const nativeAgy = provider === 'agy' && /^agy:(?:native|pid)-/.test(id);
+  if (command === 'send' && values.steer && (nativeAgy || !['omp', 'codex', 'claude', 'agy'].includes(provider))) {
+    throw Error(tr('--steer is supported only for OMP, Codex, Claude and managed AGY', '--steer 仅支持 OMP、Codex、Claude 和托管 AGY'));
   }
   const api = await adapter(provider);
   if (command === 'resume') {
@@ -741,7 +742,6 @@ async function run([command, ...args]) {
     const session = await api.resume(id);
     return values.json ? json({ id: session.id, provider: session.provider }) : console.log(`${style(tr('Available', '会话可用'), 32)}: ${style(quote(session.id), 36)}`);
   }
-  const nativeAgy = provider === 'agy' && /^agy:(?:native|pid)-/.test(id);
   const direct = nativeAgy ? await api.lookupNative(id) : await api.lookupBridge?.(id);
   // agy 的已知句柄只查对应桥接或原生进程；旧句柄失效时不扫描其他对话。
   const matches = direct ? [direct] : provider === 'agy' ? [] : (await api.list()).filter(s => s.id === id);
@@ -753,6 +753,9 @@ async function run([command, ...args]) {
   }
   if (matches.length !== 1) throw Error(matches.length ? tr(`Ambiguous session: ${quote(id)}`, `会话不唯一：${quote(id)}`) : tr(`Session no longer listed: ${quote(id)}`, `会话已不在列表中：${quote(id)}`));
   const [session] = matches;
+  if (command === 'send' && values.steer && provider === 'agy' && session._agy !== 'managed') {
+    throw Error(tr('--steer is currently supported only for OMP and managed AGY', '--steer 目前仅支持 OMP 和托管 AGY'));
+  }
   const capability = command === 'view' ? 'history' : command;
   if (command !== 'input' && !session[capability]) {
     const reason = session[`${capability}Reason`] ? diagnostic(session[`${capability}Reason`]) : tr('no supported interface', '没有受支持的接口');
@@ -801,9 +804,13 @@ async function run([command, ...args]) {
     const codes = { completed: 0, timeout: 2, needs_input: 3, failed: 1, interrupted: 1 };
     if (!Object.hasOwn(codes, result.status)) throw Error(tr('Invalid session status', '无效的会话状态'));
     process.exitCode = codes[result.status];
-    const output = { id, status: result.status, ...(typeof result.error === 'string' ? { error: result.error } : {}), ...(result.deliveryUnknown === true ? { deliveryUnknown: true } : {}) };
+    const queued = provider === 'agy' && Number.isSafeInteger(result.queuedNotDelivered) ? result.queuedNotDelivered : null;
+    const reason = provider === 'agy' && typeof result.reason === 'string' ? result.reason : null;
+    const output = { id, status: result.status, ...(typeof result.error === 'string' ? { error: result.error } : {}),
+      ...(result.deliveryUnknown === true ? { deliveryUnknown: true } : {}),
+      ...(queued !== null ? { queuedNotDelivered: queued } : {}), ...(reason ? { reason } : {}) };
     if (values.json) return json(output);
-    const message = `${label(result.status)}${result.error ? `: ${multiline(diagnostic(result.error))}` : ''}`;
+    const message = `${label(result.status)}${result.error ? `: ${multiline(diagnostic(result.error))}` : ''}${queued !== null ? tr(`; ${queued} queued follow-up(s) not delivered; do not resend automatically`, `；${queued} 条排队消息未投递，请勿自动重发`) : ''}${reason ? ` (${reason})` : ''}`;
     if (result.status === 'completed') console.log(style(message, 32));
     else console.error(style(message, 31, process.stderr));
     return;
