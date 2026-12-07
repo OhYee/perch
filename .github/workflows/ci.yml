@@ -37,6 +37,15 @@ jobs:
         run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Test offline fixtures
         run: npm test
+      - name: Test Neovim plugin
+        run: |
+          set -euo pipefail
+          curl --fail --location --silent --show-error \
+            https://github.com/neovim/neovim/releases/download/v0.11.0/nvim-linux-x86_64.tar.gz \
+            -o "$RUNNER_TEMP/nvim.tar.gz"
+          echo "fe0a5bc79e64c5e4d9f844cd96157ebd3919ef1343b329e9ebc3f455924cc7d6  $RUNNER_TEMP/nvim.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/nvim.tar.gz" -C "$RUNNER_TEMP"
+          PATH="$RUNNER_TEMP/nvim-linux-x86_64/bin:$PATH" bash test/nvim_perch_test.bash
       - name: Test release helpers
         run: node --test .github/scripts/release.test.mjs
       - name: Prepare and smoke-test the package
