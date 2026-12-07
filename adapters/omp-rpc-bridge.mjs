@@ -21,6 +21,7 @@ let ready = false, stopped = false, invalid = false, active = null, latest = nul
 let chunked = null;
 const pending = new Map();
 const pendingSteers = new Set();
+let steerGeneration = 0;
 const decoder = new TextDecoder('utf-8', { fatal: true });
 
 function failStartup(message) {
@@ -54,7 +55,7 @@ function rpc(type, fields = {}, id = randomUUID()) {
       if (isDelivery) error.deliveryUnknown = true;
       reject(error);
     }, isDelivery ? 110000 : 15000);
-    if (type === 'steer') pendingSteers.add(id);
+    if (type === 'steer') { pendingSteers.add(id); steerGeneration++; }
     pending.set(id, { type, resolve, reject, timer });
     child.stdin.write(JSON.stringify({ id, type, ...fields }) + '\n', error => {
       if (!error) return;
@@ -208,10 +209,13 @@ function row(state) {
 async function waitForIdle(timeoutMs, socket) {
   const deadline = timeoutMs === null ? Infinity : Date.now() + timeoutMs;
   while (true) {
+    const generation = steerGeneration;
+    const hadPendingSteer = pendingSteers.size !== 0;
     const state = await checkedState();
     if (socket.destroyed) return null;
     if (active?.result?.status === 'needs_input') return { status: 'needs_input' };
-    if (!active && pendingSteers.size === 0 && state.isSettled === true) {
+    // 查询期间发生纠偏或回执，旧快照不能证明纠偏后的状态已稳定。
+    if (!hadPendingSteer && generation === steerGeneration && !active && pendingSteers.size === 0 && state.isSettled === true) {
       if (latest?.result && ['failed', 'interrupted'].includes(latest.result.status)) {
         return { status: latest.result.status, ...(latest.result.error ? { error: latest.result.error } : {}) };
       }
