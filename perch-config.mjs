@@ -1,4 +1,4 @@
-import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -486,4 +486,225 @@ export function renderPerchSystemPromptWithWarnings(config, options = {}) {
 /** @param {import('./perch-config.ts').PerchModeConfig} config @param {{ cwd?: string; env?: NodeJS.ProcessEnv }} options @returns {string} */
 export function renderPerchSystemPrompt(config, options = {}) {
   return renderPerchSystemPromptWithWarnings(config, options).prompt;
+}
+
+export const DEFAULT_ALLOW_TOOLS = Object.freeze(['perch', 'board', 'read', 'ask']);
+
+const PROVIDERS = new Set(['omp', 'codex', 'claude', 'agy']);
+const LAYOUTS = new Set(['stack', 'right', 'tab']);
+
+function asRecord(value) {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value : undefined;
+}
+
+function asStringList(value) {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    return trimmed ? [trimmed] : [];
+  }
+  if (Array.isArray(value)) {
+    return value
+      .filter(item => typeof item === 'string' && item.trim().length > 0)
+      .map(item => item.trim());
+  }
+  return [];
+}
+
+function readYamlFile(path) {
+  if (!existsSync(path)) return undefined;
+  try {
+    const text = readFileSync(path, 'utf8');
+    return asRecord(parseYaml(text));
+  } catch {
+    return undefined;
+  }
+}
+
+/** @param {string | undefined} model @param {Record<string, string>} modelRoles @returns {string | undefined} */
+export function resolveModelAlias(model, modelRoles) {
+  if (!model || typeof model !== 'string') return undefined;
+  let current = model.trim();
+  if (!current) return undefined;
+  const visited = new Set();
+  while (current.startsWith('@')) {
+    const alias = current.slice(1).trim();
+    if (!alias || visited.has(alias) || visited.size >= 8) break;
+    visited.add(alias);
+    const resolved = modelRoles[alias];
+    if (typeof resolved !== 'string' || !resolved.trim()) break;
+    current = resolved.trim();
+  }
+  return current;
+}
+
+function parseRoleEntry(name, raw, modelRoles) {
+  if (typeof raw === 'string') {
+    const idx = raw.indexOf(':');
+    if (idx <= 0) return undefined;
+    const provider = raw.slice(0, idx).trim();
+    const model = resolveModelAlias(raw.slice(idx + 1).trim(), modelRoles);
+    if (!PROVIDERS.has(provider)) return undefined;
+    return { name, provider, ...(model ? { model } : {}) };
+  }
+  const obj = asRecord(raw);
+  if (!obj) return undefined;
+  const provider = typeof obj.provider === 'string' ? obj.provider.trim() : undefined;
+  if (!provider || !PROVIDERS.has(provider)) return undefined;
+  const model = typeof obj.model === 'string' ? resolveModelAlias(obj.model, modelRoles) : undefined;
+  return {
+    name,
+    provider,
+    ...(typeof obj.label === 'string' && obj.label.trim() ? { label: obj.label.trim() } : {}),
+    ...(model ? { model } : {}),
+    ...(typeof obj.native === 'boolean' ? { native: obj.native } : {}),
+    ...(typeof obj.write === 'boolean' ? { write: obj.write } : {}),
+    ...(typeof obj.capabilities === 'string' && obj.capabilities.trim() ? { capabilities: obj.capabilities.trim() } : {}),
+    ...(typeof obj.constraints === 'string' && obj.constraints.trim() ? { constraints: obj.constraints.trim() } : {}),
+    ...(typeof obj.promptPrefix === 'string' && obj.promptPrefix.trim() ? { promptPrefix: obj.promptPrefix.trim() } : {}),
+    ...(obj.reviewMode === 'turn' || obj.reviewMode === 'agent-end' ? { reviewMode: obj.reviewMode } : {}),
+    ...(typeof obj.reviewPrompt === 'string' && obj.reviewPrompt.trim() ? { reviewPrompt: obj.reviewPrompt.trim().slice(0, 4000) } : {}),
+    ...(typeof obj.reviewMinChars === 'number' && Number.isSafeInteger(obj.reviewMinChars) && obj.reviewMinChars >= 0 && obj.reviewMinChars <= 100000
+      ? { reviewMinChars: obj.reviewMinChars } : {}),
+    ...(typeof obj.reviewSessionFile === 'boolean' ? { reviewSessionFile: obj.reviewSessionFile } : {}),
+  };
+}
+
+function extractModelRoles(doc) {
+  const out = {};
+  const raw = asRecord(doc?.modelRoles);
+  if (!raw) return out;
+  for (const [key, value] of Object.entries(raw)) {
+    if (typeof value === 'string' && value.trim()) out[key] = value.trim();
+  }
+  return out;
+}
+
+function extractPromptEntries(section, primaryKey, legacyFilesKey) {
+  if (!section) return [];
+  return [
+    ...asStringList(section[legacyFilesKey]).map(value => ({ value, kind: 'file' })),
+    ...asStringList(section[primaryKey]).map(value => ({ value, kind: 'auto' })),
+  ];
+}
+
+/** @param {{ cwd?: string; env?: NodeJS.ProcessEnv }} [options] @returns {import('./perch-config.ts').PerchModeConfig} */
+export function loadPerchConfig(options = {}) {
+  const env = options.env ?? process.env;
+  const agentDir = resolveOmpAgentDir(env);
+  const globalPath = join(agentDir, 'config.yml');
+  const projectBase = options.cwd ? resolve(options.cwd) : undefined;
+  const projectPath = projectBase ? join(projectBase, '.omp', 'config.yml') : undefined;
+
+  const globalDoc = readYamlFile(globalPath);
+  const projectDoc = projectPath && projectPath !== globalPath ? readYamlFile(projectPath) : undefined;
+
+  const modelRoles = {
+    ...extractModelRoles(globalDoc),
+    ...extractModelRoles(projectDoc),
+  };
+
+  const sources = [];
+  const globalPerch = asRecord(globalDoc?.perch);
+  const projectPerch = asRecord(projectDoc?.perch);
+  if (globalPerch) sources.push(globalPath);
+  if (projectPerch && projectPath) sources.push(projectPath);
+
+  const merged = {
+    ...(globalPerch ?? {}),
+    ...(projectPerch ?? {}),
+  };
+
+  const rawLayout = typeof merged.layout === 'string' ? merged.layout.trim() : 'stack';
+  const layout = LAYOUTS.has(rawLayout) ? rawLayout : 'stack';
+
+  const rawHeartbeat = merged.heartbeatSeconds;
+  const heartbeatSeconds = typeof rawHeartbeat === 'number' && Number.isSafeInteger(rawHeartbeat) && rawHeartbeat >= 0 && rawHeartbeat <= 86400
+    ? rawHeartbeat
+    : 0;
+
+  const rawIdleClose = merged.idleCloseSeconds;
+  const idleCloseSeconds = typeof rawIdleClose === 'number' && Number.isSafeInteger(rawIdleClose) && rawIdleClose >= 0 && rawIdleClose <= 86400
+    ? rawIdleClose
+    : 0;
+
+  const rawDiscover = merged.discoverTimeoutMs;
+  const discoverTimeoutMs = typeof rawDiscover === 'number' && Number.isSafeInteger(rawDiscover) && rawDiscover >= 1000 && rawDiscover <= 120000
+    ? rawDiscover
+    : 40000;
+
+  const hasExplicitAllow = Array.isArray(merged.allowTools);
+  const hasExplicitDisable = Array.isArray(merged.disableTools);
+  const allowTools = hasExplicitAllow
+    ? asStringList(merged.allowTools)
+    : hasExplicitDisable
+      ? undefined
+      : [...DEFAULT_ALLOW_TOOLS];
+  const disableTools = hasExplicitDisable ? asStringList(merged.disableTools) : ['task'];
+
+  const globalAutoFile = join(agentDir, 'PERCH_SYSTEM.md');
+  const projectAutoFile = projectBase ? join(projectBase, '.omp', 'PERCH_SYSTEM.md') : undefined;
+  const hasProjectAuto = !!(projectAutoFile && projectAutoFile !== globalAutoFile && existsSync(projectAutoFile));
+  const hasGlobalAuto = existsSync(globalAutoFile);
+
+  // System prompt override priority: project config > project PERCH_SYSTEM.md > global config > global PERCH_SYSTEM.md > built-in
+  const systemPromptCandidates = [];
+  const projectSystemEntries = extractPromptEntries(projectPerch, 'systemPrompt', 'systemPromptFiles');
+  if (projectSystemEntries.length && projectBase) {
+    systemPromptCandidates.push({ scope: 'project', entries: projectSystemEntries, baseDir: projectBase });
+  }
+  if (hasProjectAuto && projectAutoFile && projectBase) {
+    systemPromptCandidates.push({ scope: 'project', entries: [{ value: projectAutoFile, kind: 'file' }], baseDir: projectBase });
+  }
+  const globalSystemEntries = extractPromptEntries(globalPerch, 'systemPrompt', 'systemPromptFiles');
+  if (globalSystemEntries.length) {
+    systemPromptCandidates.push({ scope: 'global', entries: globalSystemEntries, baseDir: agentDir });
+  }
+  if (hasGlobalAuto) {
+    systemPromptCandidates.push({ scope: 'global', entries: [{ value: globalAutoFile, kind: 'file' }], baseDir: agentDir });
+  }
+
+  // Append prompt layers accumulate: global -> project
+  const appendPromptLayers = [];
+  const globalAppendEntries = extractPromptEntries(globalPerch, 'appendSystemPrompt', 'appendSystemPromptFiles');
+  if (globalAppendEntries.length) {
+    appendPromptLayers.push({ scope: 'global', entries: globalAppendEntries, baseDir: agentDir });
+  }
+  const projectAppendEntries = extractPromptEntries(projectPerch, 'appendSystemPrompt', 'appendSystemPromptFiles');
+  if (projectAppendEntries.length && projectBase) {
+    appendPromptLayers.push({ scope: 'project', entries: projectAppendEntries, baseDir: projectBase });
+  }
+
+  const globalBoard = asRecord(globalPerch?.board);
+  const projectBoard = asRecord(projectPerch?.board);
+  const mergedBoard = { ...(globalBoard ?? {}), ...(projectBoard ?? {}) };
+  const board = {
+    enabled: typeof mergedBoard.enabled === 'boolean' ? mergedBoard.enabled : true,
+    autoCreate: typeof mergedBoard.autoCreate === 'boolean' ? mergedBoard.autoCreate : true,
+  };
+
+  const roles = {};
+  for (const rawRoles of [asRecord(globalPerch?.roles), asRecord(projectPerch?.roles)]) {
+    if (!rawRoles) continue;
+    for (const [roleName, roleValue] of Object.entries(rawRoles)) {
+      const parsed = parseRoleEntry(roleName.trim(), roleValue, modelRoles);
+      if (parsed) roles[parsed.name] = parsed;
+    }
+  }
+
+  return {
+    default: merged.default === true,
+    ...(typeof merged.native === 'boolean' ? { native: merged.native } : {}),
+    layout,
+    heartbeatSeconds,
+    idleCloseSeconds,
+    discoverTimeoutMs,
+    ...(allowTools !== undefined ? { allowTools } : {}),
+    disableTools,
+    systemPromptCandidates,
+    appendPromptLayers,
+    ...(typeof merged.workerPromptPrefix === 'string' && merged.workerPromptPrefix.trim() ? { workerPromptPrefix: merged.workerPromptPrefix.trim() } : {}),
+    board,
+    roles,
+    sources,
+  };
 }
