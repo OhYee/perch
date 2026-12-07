@@ -62,7 +62,7 @@ local function selected_text()
     for line = math.min(first[2], last[2]), math.max(first[2], last[2]) do
       end_col = math.max(end_col, vim.fn.virtcol({ line, "$" }))
     end
-    region_type = mode .. math.max(1, end_col - vim.fn.virtcol("v"))
+    region_type = mode .. math.max(1, end_col - vim.fn.virtcol("v", true)[1])
   end
   local opts = { type = region_type, exclusive = vim.o.selection == "exclusive" }
   local lines = vim.fn.getregion(first, last, opts)
@@ -94,8 +94,9 @@ function M.ask(visual)
   local lines = visual and selected_text() or { "" }
   local buf = vim.api.nvim_create_buf(true, true)
   draft_number = draft_number + 1
-  vim.api.nvim_buf_set_name(buf, "perch://draft/" .. draft_number)
-  vim.bo[buf].buftype = "acwrite"
+  local draft_name = "perch://draft/" .. draft_number
+  vim.api.nvim_buf_set_name(buf, draft_name)
+  vim.bo[buf].buftype = "nofile"
   vim.bo[buf].bufhidden = "hide"
   vim.bo[buf].swapfile = false
   vim.bo[buf].filetype = "markdown"
@@ -126,10 +127,22 @@ function M.ask(visual)
     vim.notify("Perch: 消息已提交给 " .. describe(recipient))
   end
 
-  -- 写入事件也会被 :wall 和 :saveas 触发，不能作为发送授权。
+  -- :saveas 使用 BufWriteCmd；临时交还给 Neovim 的文件写入逻辑。
   vim.api.nvim_create_autocmd("BufWriteCmd", {
     buffer = buf,
-    callback = function() error("Perch: 请使用 :PerchSend 或 :wq 发送草稿") end,
+    callback = function(event)
+      if event.file == draft_name then
+        error("Perch: 请指定文件名保存草稿，或使用 :PerchSend 发送")
+      end
+      local command = "noautocmd write" .. (vim.v.cmdbang == 1 and "!" or "") .. vim.v.cmdarg
+      if event.file ~= vim.api.nvim_buf_get_name(buf) then
+        command = command .. " " .. vim.fn.fnameescape(event.file)
+      end
+      vim.bo[buf].buftype = ""
+      local ok, err = pcall(vim.cmd, command)
+      vim.bo[buf].buftype = "nofile"
+      if not ok then error(err) end
+    end,
   })
   vim.api.nvim_buf_create_user_command(buf, "PerchSend", send, {})
   vim.api.nvim_buf_create_user_command(buf, "PerchSendQuit", function()
@@ -142,7 +155,7 @@ function M.ask(visual)
   -- 只转换交互式、无参数的 :wq；其他写入命令不会投递消息。
   vim.keymap.set("c", "<CR>", function()
     if vim.fn.getcmdtype() == ":" and vim.fn.getcmdline():match("^%s*wq%s*$") then
-      return "<C-U>PerchSendQuit<CR>"
+      return "<End><C-U>PerchSendQuit<CR>"
     end
     return "<CR>"
   end, { buffer = buf, expr = true, replace_keycodes = true })

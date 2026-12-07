@@ -97,16 +97,17 @@ assert(sent() == "omp:first\n原会话", vim.inspect(sent()))
 -- 放弃草稿不发送，发送结果未知时保留草稿且不自动重试。
 perch.ask(false)
 edit_message({ "取消" })
-vim.cmd("bwipeout!")
+local discarded_buf = vim.api.nvim_get_current_buf()
+vim.cmd("q!")
+assert(not vim.api.nvim_buf_is_loaded(discarded_buf), ":q! did not discard the draft")
 assert(sent() == "omp:first\n原会话")
 perch.ask(false)
 edit_message({ "失败时保留" })
 vim.env.PERCH_TEST_FAIL = "1"
 local ok = pcall(vim.cmd, "PerchSendQuit")
 assert(not ok, "failed delivery must fail :wq")
-assert(vim.bo.buftype == "acwrite", "failed draft was closed")
+assert(vim.bo.buftype == "nofile", "failed draft was closed")
 assert(vim.api.nvim_buf_get_lines(0, 0, -1, false)[1] == "失败时保留")
-assert(vim.bo.modified, "failed draft lost modified state")
 local failed_buf = vim.api.nvim_get_current_buf()
 local failed_count = send_count()
 vim.cmd("hide")
@@ -134,25 +135,61 @@ vim.env.PERCH_TEST_FAIL = nil
 vim.cmd("bwipeout!")
 
 vim.bo.modified = false
--- 一般写入和批量写入不得投递；隐藏后可通过缓冲区列表恢复。
+-- :wall 正常保存其他文件；显式写文件保存草稿但不发送。
+local other_file = vim.env.PERCH_TEST_OUTPUT .. ".other"
+vim.cmd.enew()
+vim.api.nvim_buf_set_name(0, other_file)
+vim.api.nvim_buf_set_lines(0, 0, -1, false, { "普通文件" })
 perch.ask(false)
 edit_message({ "未发送草稿" })
 local pending_buf = vim.api.nvim_get_current_buf()
 local pending_count = send_count()
-pcall(vim.cmd, "wall")
-pcall(vim.cmd, "write")
-pcall(vim.cmd, "wq " .. vim.fn.fnameescape(vim.env.PERCH_TEST_OUTPUT .. ".wq"))
-pcall(vim.cmd, "write " .. vim.fn.fnameescape(vim.env.PERCH_TEST_OUTPUT .. ".file"))
-pcall(vim.cmd, "saveas " .. vim.fn.fnameescape(vim.env.PERCH_TEST_OUTPUT .. ".saveas"))
+vim.cmd("wall")
+assert(vim.fn.readfile(other_file)[1] == "普通文件")
+assert(not pcall(vim.cmd, "write"), "unnamed draft write claimed success")
+assert(send_count() == pending_count)
+local written_file = vim.env.PERCH_TEST_OUTPUT .. ".file"
+vim.cmd("write " .. vim.fn.fnameescape(written_file))
+assert(vim.fn.readfile(written_file)[1] == "未发送草稿")
+local saved_file = vim.env.PERCH_TEST_OUTPUT .. ".saveas"
+vim.cmd("saveas " .. vim.fn.fnameescape(saved_file))
+assert(vim.fn.readfile(saved_file)[1] == "未发送草稿")
 assert(send_count() == pending_count, "an ordinary write sent a draft")
 vim.cmd("hide")
-pcall(vim.cmd, "wall")
+vim.cmd("wall")
 assert(send_count() == pending_count, "wall retried a hidden draft")
 assert(vim.api.nvim_buf_is_valid(pending_buf) and vim.fn.buflisted(pending_buf) == 1)
 vim.cmd.buffer(pending_buf)
 assert(vim.api.nvim_buf_get_lines(0, 0, -1, false)[1] == "未发送草稿")
+vim.cmd("bwipeout!")
+
+-- 目标目录不存在时不得伪称写入成功，草稿仍可恢复。
+perch.ask(false)
+edit_message({ "写入失败保留" })
+local unsaved_buf = vim.api.nvim_get_current_buf()
+local bad_file = vim.env.PERCH_TEST_OUTPUT .. ".missing/file"
+assert(not pcall(vim.cmd, "saveas " .. vim.fn.fnameescape(bad_file)))
+assert(vim.fn.filereadable(bad_file) == 0 and vim.bo.buftype == "nofile")
+vim.cmd("hide")
+vim.cmd.buffer(unsaved_buf)
+assert(vim.api.nvim_buf_get_lines(0, 0, -1, false)[1] == "写入失败保留")
 assert(send_count() == pending_count)
 vim.cmd("bwipeout!")
+
+-- 带文件名的 :wq 使用 Neovim 原生写入，不发送。
+perch.ask(false)
+edit_message({ "只写入文件" })
+local wq_file = vim.env.PERCH_TEST_OUTPUT .. ".wq"
+vim.cmd("wq " .. vim.fn.fnameescape(wq_file))
+assert(vim.fn.readfile(wq_file)[1] == "只写入文件")
+assert(send_count() == pending_count)
+
+-- 命令行光标处于中间时，:wq 仍完整替换并只发送一次。
+perch.ask(false)
+edit_message({ "命令行光标" })
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes(":wq<Left><CR>", true, false, true), "xt", false)
+assert(sent() == "omp:second\n命令行光标")
+assert(send_count() == pending_count + 1)
 
 -- 块选到行尾时，中间长行应完整保留。
 vim.cmd.enew()
@@ -163,6 +200,17 @@ draft = vim.api.nvim_buf_get_lines(0, 0, -1, false)
 assert(draft[5] == "ab" and draft[6] == "abcdefghij" and draft[7] == "abc", vim.inspect(draft))
 vim.cmd.stopinsert()
 vim.cmd("bwipeout!")
+
+-- 行尾块选从双宽字符或制表符开始时，按字符的首个屏幕列计算宽度。
+for _, prefix in ipairs({ "中", "\t" }) do
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { prefix .. "a", "abcdefghijklmnop", "abc" })
+  vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("gg0<C-v>jj$<F6>", true, false, true), "xt", false)
+  draft = vim.api.nvim_buf_get_lines(0, 0, -1, false)
+  assert(draft[5] == prefix .. "a" and draft[6] == "abcdefghijklmnop" and draft[7] == "abc", vim.inspect(draft))
+  vim.cmd.stopinsert()
+  vim.cmd("bwipeout!")
+end
+vim.api.nvim_buf_set_lines(0, 0, -1, false, { "ab", "abcdefghij", "abc" })
 
 -- 排除末端列时，行号反映实际选区，而不是光标所在行。
 vim.o.selection = "exclusive"
@@ -182,4 +230,5 @@ perch.ask(false)
 edit_message({ "help 窗口测试" })
 typed("wq")
 assert(vim.api.nvim_get_current_buf() == help_buf and vim.bo.buftype == "help")
+vim.fn.writefile({ "complete" }, vim.env.PERCH_TEST_OUTPUT .. ".done")
 print("ok - Perch binding, visual selection, drafts and delivery")

@@ -30,3 +30,4 @@ EOF
 chmod +x "$tmp/perch"
 export PERCH_TEST_ROOT="$root" PERCH_TEST_OUTPUT="$tmp/sent" PATH="$tmp:$PATH"
 nvim --headless -u NONE -l "$root/test/nvim_perch_test.lua"
+test -f "$tmp/sent.done"
