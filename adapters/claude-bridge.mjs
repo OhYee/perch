@@ -38,8 +38,10 @@ async function main() {
   const messages = [];
   const assistantEvents = new Set();
   const waiters = new Set();
+  const followUpQueue = [];
+  const maxFollowUpQueue = 32;
   let active = null;
-  let lastResult = { status: 'completed' };
+  let lastResult = null;
   let running = true;
   let spawned = false;
   let listening = false;
@@ -47,6 +49,7 @@ async function main() {
   let closing = false;
   let killTimer;
   let expiryTimer;
+  let admissionTimer;
   const stopChild = () => {
     if (child.exitCode !== null || child.signalCode !== null) return;
     child.kill('SIGTERM');
@@ -64,8 +67,56 @@ async function main() {
       process.send?.({ ready: true, session: row() });
     }
   };
+  const watchAdmission = () => {
+    if (admissionTimer || !active || active.acknowledged) return;
+    admissionTimer = setTimeout(() => failActive('Claude active message was not acknowledged; delivery status is unknown'), 65000);
+    admissionTimer.unref();
+  };
+  const failActive = error => {
+    const unknown = !!active && !active.acknowledged;
+    const entry = pending.get(active?.id);
+    if (entry) {
+      pending.delete(active.id);
+      reply(entry.socket, { error, deliveryUnknown: true });
+    }
+    running = false;
+    stopChild();
+    finish({ status: 'failed', error, ...(unknown ? { deliveryUnknown: true } : {}) });
+  };
+  const dispatchSend = (text, socket) => {
+    const messageId = randomUUID();
+    if (managed) {
+      active = { id: messageId, text, acknowledged: false, queued: !socket };
+      assistantEvents.clear();
+      if (!socket) watchAdmission();
+    }
+    if (socket) trackPending(pending, messageId, socket, text);
+    const message = { type: 'user', uuid: messageId, session_id: id, message: { role: 'user', content: text }, parent_tool_use_id: null };
+    child.stdin.write(JSON.stringify(message) + '\n', error => {
+      if (error) {
+        if (closing) return;
+        running = false;
+        stopChild();
+        pending.delete(messageId);
+        if (managed && active?.id === messageId) finish({ status: 'failed', error: 'Claude input failed; delivery status is unknown', deliveryUnknown: true });
+        if (socket) reply(socket, { error: 'Claude input failed; delivery status is unknown', deliveryUnknown: true });
+      }
+    });
+  };
   const finish = (result) => {
+    clearTimeout(admissionTimer);
+    admissionTimer = undefined;
+    if (closing && result.status !== 'interrupted') return;
+    if (!running && result.status === 'completed' && followUpQueue.length) result = { status: 'failed', error: 'Claude exited before queued messages could run' };
     active = null;
+    if (managed && running && !closing && result.status === 'completed' && followUpQueue.length) {
+      dispatchSend(followUpQueue.shift(), null);
+      return;
+    }
+    if (followUpQueue.length) {
+      result = { ...result, error: `${result.error || 'Claude session stopped'}; ${followUpQueue.length} queued message(s) not executed` };
+      followUpQueue.length = 0;
+    }
     lastResult = result;
     for (const waiter of waiters) waiter(result);
     waiters.clear();
@@ -73,19 +124,39 @@ async function main() {
   child.stdin.on('error', () => {});
   child.on('spawn', () => { spawned = true; reportReady(); });
   child.on('error', () => { running = false; });
-  child.on('close', () => {
+  let exitObserved = false;
+  let exitSettled = false;
+  let exitDrainTimer;
+  const settleExit = () => {
+    if (exitSettled) return;
+    exitSettled = true;
+    clearTimeout(exitDrainTimer);
     clearTimeout(killTimer);
     running = false;
     for (const { socket } of pending.values()) reply(socket, { error: 'Claude exited before acknowledgment; delivery status is unknown', deliveryUnknown: true });
     pending.clear();
-    finish({ status: closing ? 'interrupted' : 'failed', error: closing ? 'Claude session closed' : 'Claude exited' });
+    if (!closing && (active || lastResult === null)) {
+      const unknown = !!active && !active.acknowledged;
+      const error = unknown ? 'Claude exited before acknowledgment; delivery status is unknown' : active?.queued ? 'Claude exited during a queued turn; outcome is unknown' : active ? 'Claude exited during the active turn; outcome is unknown' : 'Claude exited before the first turn';
+      finish({ status: 'failed', error, ...(unknown ? { deliveryUnknown: true } : {}) });
+    }
+    if (!child.stdout.destroyed) child.stdout.destroy();
     if (managed && !ready) process.send?.({ ready: false, error: 'Claude exited before startup' });
     if ((!managed || !ready || closing) && server.listening) server.close();
     else if (managed && ready && server.listening) expiryTimer = setTimeout(() => server.close(), 60000);
+  };
+  child.on('exit', () => {
+    exitObserved = true;
+    running = false;
+    if (closing) { settleExit(); return; }
+    exitDrainTimer = setTimeout(settleExit, 500);
+    exitDrainTimer.unref();
   });
+  child.on('close', settleExit);
 
   const lines = createInterface({ input: child.stdout });
   lines.on('line', line => {
+    if (closing || (!running && (!exitObserved || exitSettled))) return;
     let event; try { event = JSON.parse(line); } catch { return; }
     if (!event || typeof event !== 'object') return;
     if (event.type === 'user' && event.isReplay && event.session_id === id && event.parent_tool_use_id == null && event.origin?.kind !== 'peer' && event.origin?.kind !== 'channel') {
@@ -95,7 +166,11 @@ async function main() {
       const content = event.message?.content;
       const text = entry?.text ?? (managed && active?.id === event.uuid ? active.text : null) ?? (typeof content === 'string' ? content : Array.isArray(content) ? content.filter(x => x?.type === 'text' && typeof x.text === 'string').map(x => x.text).join('\n') : '');
       if (text) messages.push({ role: 'user', text });
-      if (managed && active?.id === event.uuid) active.acknowledged = true;
+      if (managed && active?.id === event.uuid) {
+        active.acknowledged = true;
+        clearTimeout(admissionTimer);
+        admissionTimer = undefined;
+      }
       if (entry) reply(entry.socket, { accepted: true });
     } else if (event.type === 'assistant' && (!managed || event.session_id === id) && event.parent_tool_use_id == null) {
       if (managed && (!active?.acknowledged || (event.uuid && assistantEvents.has(event.uuid)))) return;
@@ -107,11 +182,17 @@ async function main() {
         if (!managed) process.stdout.write(terminalSafeText(text) + '\n');
       }
     } else if (event.type === 'result' && (!managed || event.session_id === id)) {
-      if (managed && active?.acknowledged) {
-        if (event.is_error || event.subtype !== 'success') {
-          finish({ status: 'failed', error: 'Claude returned an error result' });
-        } else {
-          finish({ status: 'completed' });
+      if (managed && active) {
+        const ids = [event.user_message_uuid, ...(Array.isArray(event.user_message_uuids) ? event.user_message_uuids : [])].filter(value => typeof value === 'string' && value.length);
+        if (ids.length && !ids.includes(active.id)) return;
+        if (!ids.length && (active.queued || followUpQueue.length)) {
+          if (event.origin?.kind && event.origin.kind !== 'human' && !active.acknowledged) return;
+          failActive(active.acknowledged ? 'Claude result could not be attributed to the active message; outcome is unknown' : 'Claude result could not be attributed to the active message; delivery status is unknown');
+        } else if (active.acknowledged) {
+          if (event.is_error || event.subtype !== 'success') finish({ status: 'failed', error: 'Claude returned an error result' });
+          else finish({ status: 'completed' });
+        } else if (active.queued || followUpQueue.length) {
+          failActive('Claude returned a result before acknowledgment; delivery status is unknown');
         }
       } else if (event.is_error && !managed) {
         process.stderr.write(translateDiagnostic('Claude returned an error result.', lang) + '\n');
@@ -134,11 +215,11 @@ async function main() {
       handled = true;
       let req; try { req = JSON.parse(input.slice(0, end)); } catch { reply(socket, { error: 'Invalid request' }); return; }
       if (req?.op === 'info') {
-        reply(socket, { id, pid: child.pid, bridgePid: process.pid, cwd: process.cwd(), managed, running, status: status(), protocolVersion: 2 });
+        reply(socket, { id, pid: child.pid, bridgePid: process.pid, cwd: process.cwd(), managed, running, status: status(), protocolVersion: 2, ...(managed ? { steerQueue: true } : {}) });
       } else if (req?.op === 'history' && (req.limit === null || Number.isSafeInteger(req.limit) && req.limit > 0)) {
         reply(socket, { messages: req.limit === null ? messages : messages.slice(-req.limit) });
       } else if (managed && req?.op === 'waitIdle' && (req.timeoutMs === null || Number.isSafeInteger(req.timeoutMs) && req.timeoutMs >= 0 && req.timeoutMs <= 2147480000)) {
-        if (!active) { reply(socket, lastResult); return; }
+        if (!active && !(exitObserved && !exitSettled && lastResult === null)) { reply(socket, lastResult ?? { status: 'completed' }); return; }
         if (req.timeoutMs === 0) { reply(socket, { status: 'timeout' }); return; }
         socket.setTimeout(0);
         let timer;
@@ -147,36 +228,39 @@ async function main() {
         waiters.add(done);
         socket.once('close', () => { clearTimeout(timer); waiters.delete(done); });
       } else if (managed && req?.op === 'close') {
-        closing = true;
-        finish({ status: 'interrupted', error: 'Claude session closed' });
+        beginClose();
         reply(socket, { closed: true });
-        stopChild();
-        server.close();
       } else if (!running) {
         reply(socket, { error: 'Claude is not running' });
       } else if (req?.op === 'send' && typeof req.text === 'string' && req.text.length > 0 && req.text.length <= 512 * 1024 && pending.size < 100) {
-        if (managed && active) { reply(socket, { error: 'Claude session is busy' }); return; }
-        const messageId = randomUUID();
-        if (managed) {
-          active = { id: messageId, text: req.text, acknowledged: false };
-          assistantEvents.clear();
-        }
-        trackPending(pending, messageId, socket, req.text);
-        const message = { type: 'user', uuid: messageId, session_id: id, message: { role: 'user', content: req.text }, parent_tool_use_id: null };
-        child.stdin.write(JSON.stringify(message) + '\n', error => {
-          if (error) {
-            running = false;
-            stopChild();
-            pending.delete(messageId);
-            if (managed && active?.id === messageId) finish({ status: 'failed', error: 'Claude input failed; delivery status is unknown' });
-            reply(socket, { error: 'Claude input failed; delivery status is unknown', deliveryUnknown: true });
+        if (!managed && req.steer === true) { reply(socket, { error: 'Claude --steer requires a managed session' }); return; }
+        if (managed && active) {
+          if (req.steer === true && followUpQueue.length < maxFollowUpQueue) {
+            followUpQueue.push(req.text);
+            watchAdmission();
+            reply(socket, { accepted: true, queued: true });
+          } else {
+            reply(socket, { error: 'Claude session is busy' });
           }
-        });
+          return;
+        }
+        dispatchSend(req.text, socket);
       } else {
         reply(socket, { error: 'Invalid request' });
       }
     });
   });
+  const beginClose = () => {
+    if (closing) return;
+    closing = true;
+    running = false;
+    const unknown = !!active && !active.acknowledged;
+    for (const { socket } of pending.values()) reply(socket, { error: 'Claude session closed before acknowledgment; delivery status is unknown', deliveryUnknown: true });
+    pending.clear();
+    finish({ status: 'interrupted', error: unknown ? 'Claude session closed before acknowledgment; delivery status is unknown' : active ? 'Claude session closed; active turn outcome is unknown' : 'Claude session closed', ...(unknown ? { deliveryUnknown: true } : {}) });
+    stopChild();
+    if (server.listening) server.close();
+  };
   server.on('error', () => {
     stopChild();
     if (managed && !ready) process.send?.({ ready: false, error: 'Claude bridge could not start' });
@@ -190,11 +274,7 @@ async function main() {
     reportReady();
     if (!managed) process.stderr.write(`${translateDiagnostic('Claude bridge session:', lang)} claude:${id}\n`);
   });
-  for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => {
-    closing = true;
-    stopChild();
-    server.close();
-  });
+  for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, beginClose);
 }
 
 main().catch(error => {

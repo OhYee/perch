@@ -170,17 +170,24 @@ export async function start({ cwd, model, executable }) {
   return launchBridge(new URL('./claude-bridge.mjs', import.meta.url), { cwd, args });
 }
 
-export async function send(session, text) {
+export async function send(session, text, options = {}) {
   if (!session?._bridge || !session.send || typeof text !== 'string' || !text.length) throw new Error('Claude session does not support sending');
+  if (options?.steer === true && !session._managed) throw new Error('Claude --steer requires a managed session');
   const id = session.id?.slice('claude:'.length);
   const current = session._managed ? session : await lookupBridge(session.id);
   if (!current || current.pid !== session.pid) throw new Error('Claude session is no longer available');
-  const response = await request(id, { op: 'send', text });
+  if (options?.steer === true) {
+    const info = await request(id, { op: 'info' }, 1000);
+    if (info.id !== id || info.pid !== session.pid) throw new Error('Claude session is no longer available');
+    if (info.managed !== true || info.steerQueue !== true) throw new Error('Claude --steer requires a newer managed bridge; restart the session');
+  }
+  const response = await request(id, options?.steer === true ? { op: 'send', text, steer: true } : { op: 'send', text });
   if (!response.accepted) {
     const error = new Error('Claude did not acknowledge delivery');
     error.deliveryUnknown = true;
     throw error;
   }
+  if (response.queued === true) return { queued: true };
 }
 
 export async function waitIdle(session, timeoutMs) {
@@ -189,8 +196,9 @@ export async function waitIdle(session, timeoutMs) {
   const requestTimeout = timeoutMs === null ? null : Math.min(timeoutMs + 5000, 2147483647);
   const result = await request(session.id.slice(7), { op: 'waitIdle', timeoutMs }, requestTimeout);
   if (!['completed', 'timeout', 'needs_input', 'failed', 'interrupted'].includes(result.status) ||
-      (result.error !== undefined && typeof result.error !== 'string')) throw new Error('Invalid Claude wait response');
-  return { status: result.status, ...(result.error !== undefined ? { error: result.error } : {}) };
+      (result.error !== undefined && typeof result.error !== 'string') ||
+      (result.deliveryUnknown !== undefined && typeof result.deliveryUnknown !== 'boolean')) throw new Error('Invalid Claude wait response');
+  return { status: result.status, ...(result.error !== undefined ? { error: result.error } : {}), ...(result.deliveryUnknown === true ? { deliveryUnknown: true } : {}) };
 }
 
 export async function close(session) {

@@ -70,6 +70,12 @@ function fixture(t) {
     export async function recordNativeStatus(report) { record(['agy:status', report]); return 'AGY fixture'; }
     export async function recordNativeHook(payload) { record(['agy:hook', payload]); return { conversation: payload?.conversationId ?? null, status: 'idle' }; }
   `;
+  const claude = `
+    import { appendFileSync } from 'node:fs';
+    const record = value => appendFileSync(process.env.CALL_LOG, JSON.stringify(value) + '\\n');
+    export async function lookupBridge(id) { record(['claude:lookup', id]); return { id, provider: 'claude', pid: 123, send: true }; }
+    export async function send(session, text, options) { record(['claude:send', text, options]); return process.env.SESSION_STATUS === 'running' ? { queued: true } : undefined; }
+  `;
   const terminal = `
     import { appendFileSync } from 'node:fs';
     export { supportedTerminalKeys } from ${JSON.stringify(new URL('../terminal-input.mjs', import.meta.url).href)};
@@ -84,6 +90,7 @@ function fixture(t) {
       './adapters/omp.mjs': ${JSON.stringify(adapter)},
       './adapters/codex.mjs': ${JSON.stringify(codex)},
       './adapters/agy.mjs': ${JSON.stringify(agy)},
+      './adapters/claude.mjs': ${JSON.stringify(claude)},
       './terminal-input.mjs': ${JSON.stringify(terminal)},
     };
     export async function resolve(specifier, context, nextResolve) {
@@ -213,11 +220,11 @@ test('send --steer forwards to OMP and rejects unsupported providers before deli
   const uncertain = f.run(['send', id, 'unknown', '--steer', '--json'], { SEND_UNKNOWN: '1' });
   assert.equal(uncertain.status, 1);
   assert.deepEqual(JSON.parse(uncertain.stdout), { accepted: null });
-  for (const other of [agyManaged, 'claude:example']) {
+  for (const other of [agyManaged]) {
     const result = f.run(['send', other, 'no delivery', '--steer', '--json']);
     assert.equal(result.status, 1);
     assert.deepEqual(JSON.parse(result.stdout), { accepted: false });
-    assert.match(result.stderr, /only for OMP and Codex/);
+    assert.match(result.stderr, /only for OMP, Codex and Claude/);
   }
   assert.deepEqual(f.calls(), [
     ['lookup', id], ['send-steer', 'idle', { lang: 'en', steer: true }],
@@ -230,8 +237,31 @@ test('send --steer forwards to Codex and keeps accepted JSON', t => {
   const f = fixture(t);
   const result = f.run(['send', 'codex:example', 'follow up', '--steer', '--json']);
   assert.equal(result.status, 0, result.stderr);
-  assert.deepEqual(JSON.parse(result.stdout), { accepted: true });
+  assert.deepEqual(JSON.parse(result.stdout), { accepted: true, queued: true });
   assert.deepEqual(f.calls(), [['codex:send', 'follow up', { lang: 'en', steer: true }]]);
+});
+
+test('send --steer reports Claude queue admission and ordinary idle delivery', t => {
+  const f = fixture(t);
+  const id = 'claude:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const queued = f.run(['send', id, 'next', '--steer', '--json'], { SESSION_STATUS: 'running' });
+  assert.equal(queued.status, 0, queued.stderr);
+  assert.deepEqual(JSON.parse(queued.stdout), { accepted: true, queued: true });
+  const idle = f.run(['send', id, 'idle', '--steer', '--json']);
+  assert.equal(idle.status, 0, idle.stderr);
+  assert.deepEqual(JSON.parse(idle.stdout), { accepted: true });
+  assert.deepEqual(f.calls(), [
+    ['claude:lookup', id], ['claude:send', 'next', { lang: 'en', steer: true }],
+    ['claude:lookup', id], ['claude:send', 'idle', { lang: 'en', steer: true }],
+  ]);
+});
+
+test('Claude queue admission does not promise the next turn', t => {
+  const f = fixture(t);
+  const id = 'claude:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const result = f.run(['send', id, 'follow-up', '--steer'], { SESSION_STATUS: 'running' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /Accepted \(queued\)\./);
 });
 
 test('AGY CLI publishes managed, native, and process capabilities without internal identity fields', t => {
