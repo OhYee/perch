@@ -35,6 +35,7 @@ test('roles lists merged configuration and sources without launching providers',
   assert.equal(result.status, 0, result.stderr);
   const data = JSON.parse(result.stdout);
   assert.deepEqual(data.sources, [join(f.home, '.config', 'perch', 'config.yml'), join(f.project, '.perch', 'config.yml')]);
+  assert.equal(data.idleCloseSeconds, 0);
   assert.deepEqual(data.roles.map(r => [r.name, r.provider, r.model, r.write]), [
     ['scout', 'omp', 'project-model:high', false], ['other', 'codex', 'codex-model', undefined],
   ]);
