@@ -128,6 +128,12 @@ test('shared server identifies only loaded CLI threads and accepts a turn withou
   assert.equal(calls.includes('thread/queue/add'), false);
 });
 
+test('steer rejects a shared Codex session before native delivery', async () => {
+  const before = await readFile(process.env.CODEX_TEST_LOG, 'utf8');
+  await assert.rejects(send({ id: `codex:${id}`, _threadId: id }, 'do not deliver', { steer: true }), /managed Codex/);
+  assert.equal(await readFile(process.env.CODEX_TEST_LOG, 'utf8'), before);
+});
+
 test('shared list maps native current status without requesting turns or extra state', async () => {
   const cases = [
     [{ type: 'idle' }, 'idle'],
@@ -454,5 +460,625 @@ test('managed failed and interrupted turns do not return an earlier answer', asy
     assert.deepEqual(await waitIdle(session, 1000), { status: 'failed', error: 'fixture failure' });
     await send(session, 'interrupt');
     assert.deepEqual(await waitIdle(session, 1000), { status: 'interrupted' });
+  });
+});
+
+test('managed Codex accepts a steer while a turn is running', async () => {
+  await withManagedFixture(async session => {
+    await send(session, 'hold');
+    assert.deepEqual(await send(session, 'follow-up', { steer: true }), { queued: true });
+  });
+});
+
+test('managed Codex queues follow-up on steer while busy and runs it after current turn completes', async () => {
+  await withManagedFixture(async (session, fixture) => {
+    const sending = send(session, 'slow-start');
+    const deadline = Date.now() + 3000;
+    while (!(await readFile(fixture.log, 'utf8')).includes('"slow-start"')) {
+      if (Date.now() >= deadline) throw new Error('fixture did not receive slow-start');
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    await assert.rejects(send(session, 'blocked'), /busy/);
+    assert.deepEqual(await send(session, 'codex-queued', { steer: true }), { queued: true });
+    const waiting = waitIdle(session, 5000);
+    await writeFile(process.env.CODEX_FIXTURE_RELEASE, '');
+    await sending;
+    assert.deepEqual(await waiting, { status: 'completed' });
+    const entries = (await readFile(fixture.log, 'utf8')).trim().split('\n').map(JSON.parse);
+    assert.ok(entries.some(e => e.method === 'turn/start' && e.params?.input?.[0]?.text === 'codex-queued'));
+  });
+});
+
+test('managed queue drains after completion precedes the start receipt and preserves order', async () => {
+  await withManagedFixture(async (session, fixture) => {
+    const sending = send(session, 'early-slow-start');
+    const deadline = Date.now() + 3000;
+    while (!(await readFile(fixture.log, 'utf8')).includes('"early-slow-start"')) {
+      if (Date.now() >= deadline) throw new Error('fixture did not receive early-slow-start');
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.deepEqual(await send(session, 'early', { steer: true }), { queued: true });
+    assert.deepEqual(await send(session, 'hold', { steer: true }), { queued: true });
+    await writeFile(process.env.CODEX_FIXTURE_RELEASE, '');
+    await sending;
+    await assert.rejects(send(session, 'later'), /busy/);
+    assert.deepEqual(await waitIdle(session, 0), { status: 'timeout' });
+    while (!(await readFile(fixture.log, 'utf8')).includes('"hold"')) {
+      if (Date.now() >= deadline) throw new Error('fixture did not receive queued hold');
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    const entries = (await readFile(fixture.log, 'utf8')).trim().split('\n').map(JSON.parse);
+    assert.deepEqual(entries.filter(e => e.method === 'turn/start').map(e => e.params.input[0].text), ['early-slow-start', 'early', 'hold']);
+  });
+});
+
+test('managed wait reports queued delivery failure instead of a previous success', async () => {
+  for (const [text, message] of [['reject', /rejected/], ['unconfirmed', /delivery.*unknown/i]]) {
+    await withManagedFixture(async (session, fixture) => {
+      const sending = send(session, 'slow-start');
+      const deadline = Date.now() + 3000;
+      while (!(await readFile(fixture.log, 'utf8')).includes('"slow-start"')) {
+        if (Date.now() >= deadline) throw new Error('fixture did not receive slow-start');
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      assert.deepEqual(await send(session, text, { steer: true }), { queued: true });
+      assert.deepEqual(await send(session, 'not-delivered', { steer: true }), { queued: true });
+      await writeFile(process.env.CODEX_FIXTURE_RELEASE, '');
+      await sending;
+      const result = await waitIdle(session, 3000);
+      assert.equal(result.status, 'failed');
+      assert.match(result.error, message);
+      const entries = (await readFile(fixture.log, 'utf8')).trim().split('\n').map(JSON.parse);
+      assert.equal(entries.some(e => e.params?.input?.[0]?.text === 'not-delivered'), false);
+      if (text === 'reject') {
+        await send(session, 'early');
+        assert.deepEqual(await waitIdle(session, 1000), { status: 'completed' });
+      } else {
+        await assert.rejects(send(session, 'early'), /delivery.*unknown/i);
+      }
+    });
+  }
+});
+
+test('managed queue stops when a turn fails before its start receipt', async () => {
+  await withManagedFixture(async (session, fixture) => {
+    const sending = send(session, 'early-slow-fail');
+    const deadline = Date.now() + 3000;
+    while (!(await readFile(fixture.log, 'utf8')).includes('"early-slow-fail"')) {
+      if (Date.now() >= deadline) throw new Error('fixture did not receive early-slow-fail');
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.deepEqual(await send(session, 'not-delivered', { steer: true }), { queued: true });
+    await writeFile(process.env.CODEX_FIXTURE_RELEASE, '');
+    await sending;
+    assert.deepEqual(await waitIdle(session, 1000), { status: 'failed', error: 'fixture failure' });
+    const entries = (await readFile(fixture.log, 'utf8')).trim().split('\n').map(JSON.parse);
+    assert.equal(entries.some(e => e.params?.input?.[0]?.text === 'not-delivered'), false);
+  });
+});
+
+test('managed wait reports failure when a preceding unconfirmed turn prevents queued delivery', async () => {
+  for (const [text, message, unknown] of [['slow-reject', /rejected/, false], ['slow-unconfirmed', /delivery.*unknown/i, true]]) {
+    await withManagedFixture(async (session, fixture) => {
+      const sending = assert.rejects(send(session, text), error => (error.deliveryUnknown === true) === unknown);
+      const deadline = Date.now() + 3000;
+      while (!(await readFile(fixture.log, 'utf8')).includes(`"${text}"`)) {
+        if (Date.now() >= deadline) throw new Error(`fixture did not receive ${text}`);
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      assert.deepEqual(await send(session, 'not-delivered', { steer: true }), { queued: true });
+      await writeFile(process.env.CODEX_FIXTURE_RELEASE, '');
+      await sending;
+      const result = await waitIdle(session, 1000);
+      assert.equal(result.status, 'failed');
+      assert.match(result.error, message);
+      const entries = (await readFile(fixture.log, 'utf8')).trim().split('\n').map(JSON.parse);
+      assert.equal(entries.some(e => e.params?.input?.[0]?.text === 'not-delivered'), false);
+    });
+  }
+});
+
+test('managed queued turn without a receipt eventually reports unknown delivery without retry', async () => {
+  await withManagedFixture(async (session, fixture) => {
+    const sending = send(session, 'slow-start');
+    const deadline = Date.now() + 3000;
+    while (!(await readFile(fixture.log, 'utf8')).includes('"slow-start"')) {
+      if (Date.now() >= deadline) throw new Error('fixture did not receive slow-start');
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.deepEqual(await send(session, 'no-receipt', { steer: true }), { queued: true });
+    assert.deepEqual(await send(session, 'not-delivered', { steer: true }), { queued: true });
+    await writeFile(process.env.CODEX_FIXTURE_RELEASE, '');
+    await sending;
+    const result = await waitIdle(session, 12000);
+    assert.equal(result.status, 'failed');
+    assert.match(result.error, /delivery.*unknown/i);
+    await assert.rejects(send(session, 'must-not-queue', { steer: true }), /delivery.*unknown/i);
+    const entries = (await readFile(fixture.log, 'utf8')).trim().split('\n').map(JSON.parse);
+    assert.equal(entries.filter(e => e.params?.input?.[0]?.text === 'no-receipt').length, 1);
+    assert.equal(entries.some(e => e.params?.input?.[0]?.text === 'not-delivered'), false);
+    await writeFile(`${process.env.CODEX_FIXTURE_RELEASE}.late`, '');
+    const recoveryDeadline = Date.now() + 3000;
+    while (!(await history(session, 20)).some(message => message.text === 'answer fixture-turn-2')) {
+      if (Date.now() >= recoveryDeadline) throw new Error('late completion was not observed');
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.match((await waitIdle(session, 0)).error, /not delivered/i);
+    await send(session, 'early');
+    assert.deepEqual(await waitIdle(session, 1000), { status: 'completed' });
+  });
+});
+
+test('older protocol v2 managed bridge rejects steer but accepts ordinary sends', async () => {
+  await withManagedFixture(async () => {
+    const socketPath = join(managedDir(), `${id}.sock`);
+    const row = { id: `codex:${id}`, provider: 'codex', send: true, history: true, wait: true, close: true,
+      _threadId: id, _managed: true, _socket: socketPath, _protocolVersion: 2 };
+    const calls = [];
+    const legacy = createNetServer(socket => socket.once('data', data => {
+      const request = JSON.parse(data.toString());
+      calls.push(request);
+      socket.end(JSON.stringify({ result: request.method === 'info' ? row : { turnId: 'legacy-turn' } }) + '\n');
+    }));
+    await new Promise((resolve, reject) => { legacy.once('error', reject); legacy.listen(socketPath, resolve); });
+    await chmod(socketPath, 0o600);
+    try {
+      const session = await lookupBridge(row.id);
+      assert.equal(session.wait, true);
+      await assert.rejects(send(session, 'do not deliver', { steer: true }), /does not support.*(?:restart|restart.*session)/i);
+      assert.equal(calls.some(call => call.method === 'send'), false);
+      assert.deepEqual(await send(session, 'ordinary'), { turnId: 'legacy-turn' });
+      assert.deepEqual(calls.filter(call => call.method === 'send').map(call => call.params), [{ text: 'ordinary' }]);
+    } finally {
+      await new Promise(resolve => legacy.close(resolve));
+    }
+  });
+});
+
+test('waiting sees unknown queued delivery after provider exits until explicit close', async () => {
+  await withManagedFixture(async (session, fixture) => {
+    const sending = send(session, 'slow-start');
+    const deadline = Date.now() + 3000;
+    while (!(await readFile(fixture.log, 'utf8')).includes('"slow-start"')) {
+      if (Date.now() >= deadline) throw new Error('fixture did not receive slow-start');
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.deepEqual(await send(session, 'exit-before-receipt', { steer: true }), { queued: true });
+    const waiting = waitIdle(session, 5000);
+    await writeFile(process.env.CODEX_FIXTURE_RELEASE, '');
+    await sending;
+    const result = await waiting;
+    assert.equal(result.status, 'failed');
+    assert.match(result.error, /delivery.*unknown/i);
+    await new Promise(resolve => setTimeout(resolve, 2400));
+    assert.deepEqual(await waitIdle(session, 0), result);
+    assert.equal((await lookupBridge(session.id)).status, 'failed');
+    await assert.rejects(send(session, 'another'), /no longer running/);
+    await close(session);
+    assert.equal(await lookupBridge(session.id), null);
+    const entries = (await readFile(fixture.log, 'utf8')).trim().split('\n').map(JSON.parse);
+    assert.equal(entries.filter(e => e.params?.input?.[0]?.text === 'exit-before-receipt').length, 1);
+  });
+});
+
+test('waiting sees failure if provider exits during an admitted queued turn', async () => {
+  await withManagedFixture(async (session, fixture) => {
+    const sending = send(session, 'slow-start');
+    const deadline = Date.now() + 3000;
+    while (!(await readFile(fixture.log, 'utf8')).includes('"slow-start"')) {
+      if (Date.now() >= deadline) throw new Error('fixture did not receive slow-start');
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.deepEqual(await send(session, 'exit-after-receipt', { steer: true }), { queued: true });
+    const waiting = waitIdle(session, 5000);
+    await writeFile(process.env.CODEX_FIXTURE_RELEASE, '');
+    await sending;
+    const result = await waiting;
+    assert.equal(result.status, 'failed');
+    assert.match(result.error, /app-server exited/i);
+  });
+});
+
+test('ordinary admission without a receipt fails accepted follow-ups with unknown delivery', async () => {
+  await withManagedFixture(async (session, fixture) => {
+    const sending = assert.rejects(send(session, 'no-receipt'), error => error.deliveryUnknown === true);
+    const deadline = Date.now() + 3000;
+    while (!(await readFile(fixture.log, 'utf8')).includes('"no-receipt"')) {
+      if (Date.now() >= deadline) throw new Error('fixture did not receive no-receipt');
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.deepEqual(await send(session, 'not-delivered', { steer: true }), { queued: true });
+    const result = await waitIdle(session, 12000);
+    await sending;
+    assert.equal(result.status, 'failed');
+    assert.match(result.error, /delivery.*unknown/i);
+    const entries = (await readFile(fixture.log, 'utf8')).trim().split('\n').map(JSON.parse);
+    assert.equal(entries.filter(e => e.params?.input?.[0]?.text === 'no-receipt').length, 1);
+    assert.equal(entries.some(e => e.params?.input?.[0]?.text === 'not-delivered'), false);
+  });
+});
+
+test('unknown ordinary submission cannot accept a later steer while the turn is unresolved', async () => {
+  await withManagedFixture(async (session, fixture) => {
+    await assert.rejects(send(session, 'no-receipt'), error => error.deliveryUnknown === true);
+    const result = await waitIdle(session, 2000);
+    assert.equal(result.status, 'failed');
+    await assert.rejects(send(session, 'must-not-queue', { steer: true }), /delivery.*unknown/i);
+    const entries = (await readFile(fixture.log, 'utf8')).trim().split('\n').map(JSON.parse);
+    assert.equal(entries.some(e => e.params?.input?.[0]?.text === 'must-not-queue'), false);
+  });
+});
+
+test('completion before a missing receipt drains accepted follow-ups', async () => {
+  await withManagedFixture(async (session, fixture) => {
+    const sending = send(session, 'early-slow-start').catch(error => {
+      assert.equal(error.deliveryUnknown, true);
+    });
+    const deadline = Date.now() + 3000;
+    while (!(await readFile(fixture.log, 'utf8')).includes('"early-slow-start"')) {
+      if (Date.now() >= deadline) throw new Error('fixture did not receive early-slow-start');
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.deepEqual(await send(session, 'early', { steer: true }), { queued: true });
+    assert.deepEqual(await waitIdle(session, 12000), { status: 'completed' });
+    await sending;
+    const entries = (await readFile(fixture.log, 'utf8')).trim().split('\n').map(JSON.parse);
+    assert.deepEqual(entries.filter(e => e.method === 'turn/start').map(e => e.params.input[0].text), ['early-slow-start', 'early']);
+  });
+});
+
+test('late rejection resolves a timed out ordinary admission without retry', async () => {
+  await withManagedFixture(async (session, fixture) => {
+    await assert.rejects(send(session, 'late-reject'), error => error.deliveryUnknown === true);
+    assert.equal((await lookupBridge(session.id)).status, 'failed');
+    await assert.rejects(send(session, 'blocked', { steer: true }), /delivery.*unknown/i);
+    await writeFile(`${process.env.CODEX_FIXTURE_RELEASE}.late`, '');
+    const deadline = Date.now() + 3000;
+    let result;
+    do {
+      result = await waitIdle(session, 0);
+      if (/rejected/i.test(result.error ?? '')) break;
+      if (Date.now() >= deadline) throw new Error('late rejection was not observed');
+      await new Promise(resolve => setTimeout(resolve, 10));
+    } while (true);
+    assert.equal(result.status, 'failed');
+    await send(session, 'early');
+    assert.deepEqual(await waitIdle(session, 1000), { status: 'completed' });
+    const entries = (await readFile(fixture.log, 'utf8')).trim().split('\n').map(JSON.parse);
+    assert.equal(entries.filter(e => e.params?.input?.[0]?.text === 'late-reject').length, 1);
+  });
+});
+
+test('late success cannot hide follow-ups discarded after a queued timeout', async () => {
+  await withManagedFixture(async (session, fixture) => {
+    const sending = send(session, 'slow-start');
+    const deadline = Date.now() + 3000;
+    while (!(await readFile(fixture.log, 'utf8')).includes('"slow-start"')) {
+      if (Date.now() >= deadline) throw new Error('fixture did not receive slow-start');
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.deepEqual(await send(session, 'late-success', { steer: true }), { queued: true });
+    assert.deepEqual(await send(session, 'not-delivered', { steer: true }), { queued: true });
+    await writeFile(process.env.CODEX_FIXTURE_RELEASE, '');
+    await sending;
+    assert.equal((await waitIdle(session, 12000)).status, 'failed');
+    await writeFile(`${process.env.CODEX_FIXTURE_RELEASE}.late`, '');
+    const doneDeadline = Date.now() + 3000;
+    while (!(await history(session, 20)).some(message => message.text === 'answer fixture-turn-2')) {
+      if (Date.now() >= doneDeadline) throw new Error('late turn did not finish');
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    const result = await waitIdle(session, 0);
+    assert.equal(result.status, 'failed');
+    assert.match(result.error, /not delivered/i);
+    const entries = (await readFile(fixture.log, 'utf8')).trim().split('\n').map(JSON.parse);
+    assert.equal(entries.filter(e => e.params?.input?.[0]?.text === 'late-success').length, 1);
+    assert.equal(entries.some(e => e.params?.input?.[0]?.text === 'not-delivered'), false);
+  });
+});
+
+test('queued turn completed before its missing receipt releases later queued work', async () => {
+  await withManagedFixture(async (session, fixture) => {
+    const sending = send(session, 'slow-start');
+    const deadline = Date.now() + 3000;
+    while (!(await readFile(fixture.log, 'utf8')).includes('"slow-start"')) {
+      if (Date.now() >= deadline) throw new Error('fixture did not receive slow-start');
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.deepEqual(await send(session, 'early-no-receipt', { steer: true }), { queued: true });
+    assert.deepEqual(await send(session, 'early', { steer: true }), { queued: true });
+    await writeFile(process.env.CODEX_FIXTURE_RELEASE, '');
+    await sending;
+    assert.deepEqual(await waitIdle(session, 12000), { status: 'completed' });
+    const entries = (await readFile(fixture.log, 'utf8')).trim().split('\n').map(JSON.parse);
+    assert.deepEqual(entries.filter(e => e.method === 'turn/start').map(e => e.params.input[0].text), ['slow-start', 'early-no-receipt', 'early']);
+  });
+});
+
+test('late rejection after a started event remains an unresolved protocol conflict', async () => {
+  await withManagedFixture(async session => {
+    await assert.rejects(send(session, 'late-reject-after-start'), error => error.deliveryUnknown === true);
+    await writeFile(`${process.env.CODEX_FIXTURE_RELEASE}.late`, '');
+    const deadline = Date.now() + 3000;
+    let result;
+    do {
+      result = await waitIdle(session, 0);
+      if (/contradict/i.test(result.error ?? '')) break;
+      if (Date.now() >= deadline) throw new Error('late contradictory rejection was not observed');
+      await new Promise(resolve => setTimeout(resolve, 10));
+    } while (true);
+    assert.equal(result.status, 'failed');
+    assert.equal((await lookupBridge(session.id)).status, 'failed');
+    await assert.rejects(send(session, 'blocked', { steer: true }), /contradict/i);
+  });
+});
+
+test('an old turn completion does not attach to an unresolved admission', async () => {
+  await withManagedFixture(async session => {
+    await send(session, 'early');
+    assert.deepEqual(await waitIdle(session, 1000), { status: 'completed' });
+    await assert.rejects(send(session, 'late-reject-stale'), error => error.deliveryUnknown === true);
+    assert.equal((await lookupBridge(session.id)).status, 'failed');
+    await writeFile(`${process.env.CODEX_FIXTURE_RELEASE}.late`, '');
+    const deadline = Date.now() + 3000;
+    while (!/rejected/i.test((await waitIdle(session, 0)).error ?? '')) {
+      if (Date.now() >= deadline) throw new Error('late rejection was not observed');
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    await send(session, 'early');
+    assert.deepEqual(await waitIdle(session, 1000), { status: 'completed' });
+  });
+});
+
+test('observed completion resolves an unconfirmed malformed receipt', async () => {
+  await withManagedFixture(async session => {
+    await assert.rejects(send(session, 'unconfirmed-then-start'), error => error.deliveryUnknown === true);
+    assert.equal((await lookupBridge(session.id)).status, 'failed');
+    await writeFile(`${process.env.CODEX_FIXTURE_RELEASE}.late`, '');
+    const deadline = Date.now() + 3000;
+    while ((await waitIdle(session, 0)).status !== 'completed') {
+      if (Date.now() >= deadline) throw new Error('completion did not resolve delivery');
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    await send(session, 'early');
+    assert.deepEqual(await waitIdle(session, 1000), { status: 'completed' });
+  });
+});
+
+test('late success resolves an ordinary admission without retry', async () => {
+  await withManagedFixture(async (session, fixture) => {
+    await assert.rejects(send(session, 'late-success'), error => error.deliveryUnknown === true);
+    assert.equal((await lookupBridge(session.id)).status, 'failed');
+    await writeFile(`${process.env.CODEX_FIXTURE_RELEASE}.late`, '');
+    const deadline = Date.now() + 3000;
+    while ((await waitIdle(session, 0)).status !== 'completed') {
+      if (Date.now() >= deadline) throw new Error('late success was not observed');
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.equal((await lookupBridge(session.id)).status, 'idle');
+    await send(session, 'early');
+    assert.deepEqual(await waitIdle(session, 1000), { status: 'completed' });
+    const entries = (await readFile(fixture.log, 'utf8')).trim().split('\n').map(JSON.parse);
+    assert.equal(entries.filter(e => e.params?.input?.[0]?.text === 'late-success').length, 1);
+  });
+});
+
+test('late rejection resolves a timed out queued admission', async () => {
+  await withManagedFixture(async (session, fixture) => {
+    const sending = send(session, 'slow-start');
+    const deadline = Date.now() + 3000;
+    while (!(await readFile(fixture.log, 'utf8')).includes('"slow-start"')) {
+      if (Date.now() >= deadline) throw new Error('fixture did not receive slow-start');
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.deepEqual(await send(session, 'late-reject', { steer: true }), { queued: true });
+    await writeFile(process.env.CODEX_FIXTURE_RELEASE, '');
+    await sending;
+    assert.equal((await waitIdle(session, 12000)).status, 'failed');
+    await writeFile(`${process.env.CODEX_FIXTURE_RELEASE}.late`, '');
+    const rejectionDeadline = Date.now() + 3000;
+    while (!/rejected/i.test((await waitIdle(session, 0)).error ?? '')) {
+      if (Date.now() >= rejectionDeadline) throw new Error('late rejection was not observed');
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    await send(session, 'early');
+    assert.deepEqual(await waitIdle(session, 1000), { status: 'completed' });
+    const entries = (await readFile(fixture.log, 'utf8')).trim().split('\n').map(JSON.parse);
+    assert.equal(entries.filter(e => e.params?.input?.[0]?.text === 'late-reject').length, 1);
+  });
+});
+
+test('late queued acceptance retains failure if the provider then exits', async () => {
+  await withManagedFixture(async (session, fixture) => {
+    const sending = send(session, 'slow-start');
+    const deadline = Date.now() + 3000;
+    while (!(await readFile(fixture.log, 'utf8')).includes('"slow-start"')) {
+      if (Date.now() >= deadline) throw new Error('fixture did not receive slow-start');
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.deepEqual(await send(session, 'late-success-exit', { steer: true }), { queued: true });
+    await writeFile(process.env.CODEX_FIXTURE_RELEASE, '');
+    await sending;
+    assert.equal((await waitIdle(session, 12000)).status, 'failed');
+    await writeFile(`${process.env.CODEX_FIXTURE_RELEASE}.late`, '');
+    const exitDeadline = Date.now() + 3000;
+    let result;
+    do {
+      result = await waitIdle(session, 0);
+      if (/app-server exited/i.test(result.error ?? '')) break;
+      if (Date.now() >= exitDeadline) throw new Error('provider exit was not observed');
+      await new Promise(resolve => setTimeout(resolve, 10));
+    } while (true);
+    assert.equal(result.status, 'failed');
+    assert.equal((await lookupBridge(session.id)).status, 'failed');
+    const entries = (await readFile(fixture.log, 'utf8')).trim().split('\n').map(JSON.parse);
+    assert.equal(entries.filter(e => e.params?.input?.[0]?.text === 'late-success-exit').length, 1);
+  });
+});
+
+test('completed events settle an immediate receipt missing a turn ID', async () => {
+  await withManagedFixture(async (session, fixture) => {
+    assert.deepEqual(await send(session, 'completed-missing-id'), { turnId: 'fixture-turn-1' });
+    assert.deepEqual(await waitIdle(session, 1000), { status: 'completed' });
+    assert.deepEqual((await history(session, 1))[0], { role: 'assistant', text: 'answer fixture-turn-1' });
+    const entries = (await readFile(fixture.log, 'utf8')).trim().split('\n').map(JSON.parse);
+    assert.equal(entries.filter(e => e.params?.input?.[0]?.text === 'completed-missing-id').length, 1);
+  });
+});
+
+test('late receipt missing a turn ID remains unknown until observed completion', async () => {
+  await withManagedFixture(async (session, fixture) => {
+    await assert.rejects(send(session, 'late-missing-id'), error => error.deliveryUnknown === true);
+    await writeFile(`${process.env.CODEX_FIXTURE_RELEASE}.late`, '');
+    const deadline = Date.now() + 3000;
+    while (!(await readFile(fixture.log, 'utf8')).includes('"reply":"fixture-barrier"')) {
+      if (Date.now() >= deadline) throw new Error('bridge did not process the missing-ID receipt');
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    const unknown = await waitIdle(session, 0);
+    assert.equal(unknown.status, 'failed');
+    assert.match(unknown.error, /delivery.*unknown/i);
+    assert.doesNotMatch(unknown.error, /contradict/i);
+    await assert.rejects(send(session, 'blocked', { steer: true }), /delivery.*unknown/i);
+    await writeFile(`${process.env.CODEX_FIXTURE_RELEASE}.finish`, '');
+    const completionDeadline = Date.now() + 3000;
+    while ((await waitIdle(session, 0)).status !== 'completed') {
+      if (Date.now() >= completionDeadline) throw new Error('completion did not resolve delivery');
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    await send(session, 'early');
+    assert.deepEqual(await waitIdle(session, 1000), { status: 'completed' });
+    const entries = (await readFile(fixture.log, 'utf8')).trim().split('\n').map(JSON.parse);
+    assert.equal(entries.filter(e => e.params?.input?.[0]?.text === 'late-missing-id').length, 1);
+  });
+});
+
+test('completed events settle an immediate response without result', async () => {
+  await withManagedFixture(async (session, fixture) => {
+    assert.deepEqual(await send(session, 'completed-no-result'), { turnId: 'fixture-turn-1' });
+    assert.deepEqual(await waitIdle(session, 1000), { status: 'completed' });
+    assert.deepEqual((await history(session, 1))[0], { role: 'assistant', text: 'answer fixture-turn-1' });
+    const entries = (await readFile(fixture.log, 'utf8')).trim().split('\n').map(JSON.parse);
+    assert.equal(entries.filter(e => e.params?.input?.[0]?.text === 'completed-no-result').length, 1);
+  });
+});
+
+test('late response without result stays unknown until observed completion', async () => {
+  await withManagedFixture(async (session, fixture) => {
+    await assert.rejects(send(session, 'late-no-result'), error => error.deliveryUnknown === true);
+    await writeFile(`${process.env.CODEX_FIXTURE_RELEASE}.late`, '');
+    const deadline = Date.now() + 3000;
+    while (!(await readFile(fixture.log, 'utf8')).includes('"reply":"fixture-barrier"')) {
+      if (Date.now() >= deadline) throw new Error('bridge did not process the response without result');
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    const unknown = await waitIdle(session, 0);
+    assert.equal(unknown.status, 'failed');
+    assert.match(unknown.error, /delivery.*unknown/i);
+    assert.doesNotMatch(unknown.error, /contradict/i);
+    await assert.rejects(send(session, 'blocked', { steer: true }), /delivery.*unknown/i);
+    await writeFile(`${process.env.CODEX_FIXTURE_RELEASE}.finish`, '');
+    const completionDeadline = Date.now() + 3000;
+    while ((await waitIdle(session, 0)).status !== 'completed') {
+      if (Date.now() >= completionDeadline) throw new Error('completion did not resolve delivery');
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    await send(session, 'early');
+    assert.deepEqual(await waitIdle(session, 1000), { status: 'completed' });
+    const entries = (await readFile(fixture.log, 'utf8')).trim().split('\n').map(JSON.parse);
+    assert.equal(entries.filter(e => e.params?.input?.[0]?.text === 'late-no-result').length, 1);
+  });
+});
+
+test('explicit rejection after observed completion remains a protocol conflict', async () => {
+  await withManagedFixture(async session => {
+    await assert.rejects(send(session, 'completed-then-reject'), error => error.deliveryUnknown === true && /contradict/i.test(error.message));
+    const result = await waitIdle(session, 0);
+    assert.equal(result.status, 'failed');
+    assert.match(result.error, /contradict/i);
+    await assert.rejects(send(session, 'blocked', { steer: true }), /contradict/i);
+  });
+});
+
+test('explicit rejection resolves an immediate response without result', async () => {
+  await withManagedFixture(async session => {
+    await assert.rejects(send(session, 'no-result-then-reject'), error => error.deliveryUnknown === true);
+    await writeFile(`${process.env.CODEX_FIXTURE_RELEASE}.finish`, '');
+    const deadline = Date.now() + 3000;
+    while (!/rejected/i.test((await waitIdle(session, 0)).error ?? '')) {
+      if (Date.now() >= deadline) throw new Error('rejection after missing result was not observed');
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    await send(session, 'early');
+    assert.deepEqual(await waitIdle(session, 1000), { status: 'completed' });
+  });
+});
+
+test('explicit rejection resolves a late response without result', async () => {
+  await withManagedFixture(async (session, fixture) => {
+    await assert.rejects(send(session, 'late-no-result-then-reject'), error => error.deliveryUnknown === true);
+    await writeFile(`${process.env.CODEX_FIXTURE_RELEASE}.late`, '');
+    const barrierDeadline = Date.now() + 3000;
+    while (!(await readFile(fixture.log, 'utf8')).includes('"reply":"fixture-barrier"')) {
+      if (Date.now() >= barrierDeadline) throw new Error('bridge did not process the response without result');
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    await writeFile(`${process.env.CODEX_FIXTURE_RELEASE}.finish`, '');
+    const deadline = Date.now() + 3000;
+    while (!/rejected/i.test((await waitIdle(session, 0)).error ?? '')) {
+      if (Date.now() >= deadline) throw new Error('rejection after late missing result was not observed');
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    await send(session, 'early');
+    assert.deepEqual(await waitIdle(session, 1000), { status: 'completed' });
+  });
+});
+
+test('explicit rejection resolves an immediate response missing turn ID', async () => {
+  await withManagedFixture(async session => {
+    await assert.rejects(send(session, 'missing-id-then-reject'), error => error.deliveryUnknown === true);
+    await writeFile(`${process.env.CODEX_FIXTURE_RELEASE}.finish`, '');
+    const deadline = Date.now() + 3000;
+    while (!/rejected/i.test((await waitIdle(session, 0)).error ?? '')) {
+      if (Date.now() >= deadline) throw new Error('rejection after missing turn ID was not observed');
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    await send(session, 'early');
+    assert.deepEqual(await waitIdle(session, 1000), { status: 'completed' });
+  });
+});
+
+test('explicit rejection resolves a late response missing turn ID', async () => {
+  await withManagedFixture(async (session, fixture) => {
+    await assert.rejects(send(session, 'late-missing-id-then-reject'), error => error.deliveryUnknown === true);
+    await writeFile(`${process.env.CODEX_FIXTURE_RELEASE}.late`, '');
+    const barrierDeadline = Date.now() + 3000;
+    while (!(await readFile(fixture.log, 'utf8')).includes('"reply":"fixture-barrier"')) {
+      if (Date.now() >= barrierDeadline) throw new Error('bridge did not process the missing-ID receipt');
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    await writeFile(`${process.env.CODEX_FIXTURE_RELEASE}.finish`, '');
+    const deadline = Date.now() + 3000;
+    while (!/rejected/i.test((await waitIdle(session, 0)).error ?? '')) {
+      if (Date.now() >= deadline) throw new Error('rejection after late missing turn ID was not observed');
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    await send(session, 'early');
+    assert.deepEqual(await waitIdle(session, 1000), { status: 'completed' });
+  });
+});
+
+test('adjacent malformed and rejected responses resolve without retry', async () => {
+  await withManagedFixture(async (session, fixture) => {
+    await assert.rejects(send(session, 'adjacent-no-result-reject'), error => error.deliveryUnknown === true);
+    const deadline = Date.now() + 3000;
+    while (!/rejected/i.test((await waitIdle(session, 0)).error ?? '')) {
+      if (Date.now() >= deadline) throw new Error('adjacent rejection was not observed');
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    await send(session, 'early');
+    assert.deepEqual(await waitIdle(session, 1000), { status: 'completed' });
+    const entries = (await readFile(fixture.log, 'utf8')).trim().split('\n').map(JSON.parse);
+    assert.equal(entries.filter(e => e.params?.input?.[0]?.text === 'adjacent-no-result-reject').length, 1);
   });
 });

@@ -732,8 +732,8 @@ async function run([command, ...args]) {
     }
   }
   const provider = id.split(':', 1)[0];
-  if (command === 'send' && values.steer && provider !== 'omp') {
-    throw Error(tr('--steer is currently supported only for OMP', '--steer 目前仅支持 OMP'));
+  if (command === 'send' && values.steer && provider !== 'omp' && provider !== 'codex') {
+    throw Error(tr('--steer is currently supported only for OMP and Codex', '--steer 目前仅支持 OMP 和 Codex'));
   }
   const api = await adapter(provider);
   if (command === 'resume') {

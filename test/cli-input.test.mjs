@@ -36,6 +36,14 @@ function fixture(t) {
       if (options.steer && process.env.SESSION_STATUS === 'running') return { steered: true };
     }
   `;
+  const codex = `
+    import { appendFileSync } from 'node:fs';
+    export async function lookupBridge(id) { return { id, provider: 'codex', send: true }; }
+    export async function send(session, text, options) {
+      appendFileSync(process.env.CALL_LOG, JSON.stringify(['codex:send', text, options]) + '\\n');
+      return { queued: true };
+    }
+  `;
   const agy = `
     import { appendFileSync } from 'node:fs';
     const record = value => appendFileSync(process.env.CALL_LOG, JSON.stringify(value) + '\\n');
@@ -74,6 +82,7 @@ function fixture(t) {
   writeFileSync(loader, `
     const modules = {
       './adapters/omp.mjs': ${JSON.stringify(adapter)},
+      './adapters/codex.mjs': ${JSON.stringify(codex)},
       './adapters/agy.mjs': ${JSON.stringify(agy)},
       './terminal-input.mjs': ${JSON.stringify(terminal)},
     };
@@ -204,17 +213,25 @@ test('send --steer forwards to OMP and rejects unsupported providers before deli
   const uncertain = f.run(['send', id, 'unknown', '--steer', '--json'], { SEND_UNKNOWN: '1' });
   assert.equal(uncertain.status, 1);
   assert.deepEqual(JSON.parse(uncertain.stdout), { accepted: null });
-  for (const other of [agyManaged, 'codex:example', 'claude:example']) {
+  for (const other of [agyManaged, 'claude:example']) {
     const result = f.run(['send', other, 'no delivery', '--steer', '--json']);
     assert.equal(result.status, 1);
     assert.deepEqual(JSON.parse(result.stdout), { accepted: false });
-    assert.match(result.stderr, /only for OMP/);
+    assert.match(result.stderr, /only for OMP and Codex/);
   }
   assert.deepEqual(f.calls(), [
     ['lookup', id], ['send-steer', 'idle', { lang: 'en', steer: true }],
     ['lookup', id], ['send-steer', 'busy', { lang: 'en', steer: true }],
     ['lookup', id], ['send-steer', 'unknown', { lang: 'en', steer: true }],
   ]);
+});
+
+test('send --steer forwards to Codex and keeps accepted JSON', t => {
+  const f = fixture(t);
+  const result = f.run(['send', 'codex:example', 'follow up', '--steer', '--json']);
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout), { accepted: true });
+  assert.deepEqual(f.calls(), [['codex:send', 'follow up', { lang: 'en', steer: true }]]);
 });
 
 test('AGY CLI publishes managed, native, and process capabilities without internal identity fields', t => {
