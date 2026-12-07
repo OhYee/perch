@@ -1082,3 +1082,81 @@ test('adjacent malformed and rejected responses resolve without retry', async ()
     assert.equal(entries.filter(e => e.params?.input?.[0]?.text === 'adjacent-no-result-reject').length, 1);
   });
 });
+
+test('invalid turn receipt status remains unknown until a matching terminal event', async () => {
+  for (const [text, terminal] of [['invalid-status-null', { status: 'completed' }], ['invalid-status-future', { status: 'failed', error: 'fixture failure' }]]) {
+    await withManagedFixture(async (session, fixture) => {
+      await assert.rejects(send(session, text), error => error.deliveryUnknown === true);
+      const unknown = await waitIdle(session, 0);
+      assert.equal(unknown.status, 'failed');
+      assert.match(unknown.error, /delivery.*unknown/i);
+      assert.equal((await lookupBridge(session.id)).status, 'failed');
+      await assert.rejects(send(session, 'blocked', { steer: true }), /delivery.*unknown/i);
+      await writeFile(`${process.env.CODEX_FIXTURE_RELEASE}.finish`, '');
+      const deadline = Date.now() + 3000;
+      while (true) {
+        const result = await waitIdle(session, 0);
+        if (result.status === terminal.status && result.error === terminal.error) break;
+        if (Date.now() >= deadline) throw new Error('terminal event did not resolve invalid status');
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      const entries = (await readFile(fixture.log, 'utf8')).trim().split('\n').map(JSON.parse);
+      assert.equal(entries.filter(e => e.params?.input?.[0]?.text === text).length, 1);
+      await send(session, 'early');
+      assert.deepEqual(await waitIdle(session, 1000), { status: 'completed' });
+    });
+  }
+});
+
+test('invalid queued receipt status reports unknown and preserves discarded follow-ups', async () => {
+  for (const text of ['invalid-status-null', 'invalid-status-future']) {
+    await withManagedFixture(async (session, fixture) => {
+      const sending = send(session, 'slow-start');
+      const deadline = Date.now() + 3000;
+      while (!(await readFile(fixture.log, 'utf8')).includes('"slow-start"')) {
+        if (Date.now() >= deadline) throw new Error('fixture did not receive slow-start');
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      assert.deepEqual(await send(session, text, { steer: true }), { queued: true });
+      assert.deepEqual(await send(session, 'not-delivered', { steer: true }), { queued: true });
+      await writeFile(process.env.CODEX_FIXTURE_RELEASE, '');
+      await sending;
+      const result = await waitIdle(session, 3000);
+      assert.equal(result.status, 'failed');
+      assert.match(result.error, /delivery.*unknown/i);
+      await writeFile(`${process.env.CODEX_FIXTURE_RELEASE}.finish`, '');
+      const completionDeadline = Date.now() + 3000;
+      while (!(await readFile(fixture.log, 'utf8')).includes('"reply":"fixture-terminal"')) {
+        if (Date.now() >= completionDeadline) throw new Error('terminal event was not processed');
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      assert.match((await waitIdle(session, 0)).error, /not delivered/i);
+      await send(session, 'early');
+      assert.deepEqual(await waitIdle(session, 1000), { status: 'completed' });
+      const entries = (await readFile(fixture.log, 'utf8')).trim().split('\n').map(JSON.parse);
+      assert.equal(entries.filter(e => e.params?.input?.[0]?.text === text).length, 1);
+      assert.equal(entries.some(e => e.params?.input?.[0]?.text === 'not-delivered'), false);
+    });
+  }
+});
+
+test('an omitted turn status retains existing compatibility', async () => {
+  await withManagedFixture(async session => {
+    assert.deepEqual(await send(session, 'omitted-status'), { turnId: 'fixture-turn-1' });
+    assert.deepEqual(await waitIdle(session, 1000), { status: 'completed' });
+  });
+});
+
+test('explicit rejection resolves an invalid status with no observed execution', async () => {
+  await withManagedFixture(async session => {
+    await assert.rejects(send(session, 'invalid-status-reject'), error => error.deliveryUnknown === true);
+    await writeFile(`${process.env.CODEX_FIXTURE_RELEASE}.finish`, '');
+    const deadline = Date.now() + 3000;
+    while (!/rejected/i.test((await waitIdle(session, 0)).error ?? '')) {
+      if (Date.now() >= deadline) throw new Error('rejection after invalid status was not observed');
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    await send(session, 'early');
+    assert.deepEqual(await waitIdle(session, 1000), { status: 'completed' });
+  });
+});

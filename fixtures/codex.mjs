@@ -33,6 +33,32 @@ if (process.argv[2] === 'app-server' && process.argv[3] === '--stdio') {
       if (text !== 'partial') item(turnId, { id: `${turnId}-answer`, type: 'agentMessage', phase: text === 'legacy' ? null : 'final_answer', text: `answer ${turnId}` });
       complete(turnId, 'completed');
     };
+    if (text === 'invalid-status-reject') {
+      write({ id: message.id, result: { turn: { id: turnId, status: null, items: [] } } });
+      const timer = setInterval(() => {
+        if (!existsSync(`${process.env.CODEX_FIXTURE_RELEASE}.finish`)) return;
+        clearInterval(timer);
+        write({ id: message.id, error: { code: -32600 } });
+      }, 10);
+      return;
+    }
+    if (text === 'invalid-status-null' || text === 'invalid-status-future') {
+      write({ id: message.id, result: { turn: { id: turnId, status: text === 'invalid-status-null' ? null : 'futureStatus', items: [] } } });
+      const timer = setInterval(() => {
+        if (!existsSync(`${process.env.CODEX_FIXTURE_RELEASE}.finish`)) return;
+        clearInterval(timer);
+        if (text === 'invalid-status-future') complete(turnId, 'failed', { message: 'fixture failure' });
+        else complete(turnId, 'completed');
+        write({ id: 'fixture-terminal', method: 'currentTime/read', params: {} });
+      }, 10);
+      return;
+    }
+    if (text === 'omitted-status') {
+      write({ id: message.id, result: { turn: { id: turnId, items: [] } } });
+      start();
+      finish();
+      return;
+    }
     if (text === 'completed-missing-id' || text === 'completed-no-result') {
       start();
       finish();

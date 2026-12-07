@@ -101,7 +101,9 @@ function isTerminalTurn(turn) {
 }
 
 function observeAdmissionTurn(id) {
-  if (admission && !admission.turnId && typeof id === 'string' && !turns.has(id)) admission.turnId = id;
+  if (!admission || typeof id !== 'string' || !id) return;
+  if (!admission.turnId && !turns.has(id)) admission.turnId = id;
+  if (admission.turnId === id) admission.observed = true;
 }
 
 function settleAdmission(attempt) {
@@ -120,7 +122,7 @@ function finishLateAdmission(attempt, error, result) {
     return;
   }
   if (error) {
-    if (error.code === 'CODEX_RPC_REJECTED' && !attempt.turnId) {
+    if (error.code === 'CODEX_RPC_REJECTED' && !attempt.observed) {
       settleAdmission(attempt);
       followUpFailure = { status: 'failed', error: { message: attempt.discarded
         ? 'Codex rejected the turn; remaining queued turns were not delivered'
@@ -128,6 +130,9 @@ function finishLateAdmission(attempt, error, result) {
     } else if (error.code === 'CODEX_RPC_REJECTED') {
       attempt.conflict = true;
       followUpFailure = { status: 'failed', error: { message: 'Codex rejection contradicts an observed turn; delivery is unknown' } };
+    } else if (error.code === 'CODEX_START_CONFLICT') {
+      attempt.conflict = true;
+      followUpFailure = { status: 'failed', error: { message: error.message } };
     }
     return;
   }
@@ -166,8 +171,19 @@ function handleNative(message) {
     const request = requests.get(message.id);
     if (!request) return;
     const id = message.result?.turn?.id;
-    const invalid = !Object.hasOwn(message, 'result') || (request.attempt && (typeof id !== 'string' || !id));
+    const status = message.result?.turn?.status;
+    const validId = typeof id === 'string' && !!id;
+    const validStatus = status === undefined || status === 'inProgress' || isTerminalTurn(message.result?.turn);
+    const invalid = !Object.hasOwn(message, 'result') || (request.attempt && (!validId || !validStatus));
     if (!message.error && invalid) {
+      if (request.attempt && validId) {
+        if (request.attempt.turnId ? request.attempt.turnId !== id : turns.has(id)) {
+          requests.delete(message.id);
+          request.reject(Object.assign(new Error('Codex turn receipt contradicts observed events; delivery is unknown'), { code: 'CODEX_START_CONFLICT' }));
+          return;
+        }
+        request.attempt.turnId = id;
+      }
       if (!request.attempt) requests.delete(message.id);
       request.reject(Object.assign(new Error('Invalid Codex app-server response'), { code: 'CODEX_START_UNCONFIRMED' }));
       return;
@@ -242,7 +258,7 @@ async function startTurn(text, queued = false) {
     return turn;
   } catch (error) {
     const observed = attempt.turnId && turns.get(attempt.turnId);
-    if (attempt.late?.error?.code === 'CODEX_RPC_REJECTED' && attempt.turnId) {
+    if (attempt.late?.error?.code === 'CODEX_RPC_REJECTED' && attempt.observed) {
       error = Object.assign(new Error('Codex rejection contradicts an observed turn; delivery is unknown'), { code: 'CODEX_START_CONFLICT' });
     }
     if (attempt.late?.result?.turn?.id && attempt.turnId && attempt.late.result.turn.id !== attempt.turnId) {
@@ -252,7 +268,7 @@ async function startTurn(text, queued = false) {
       turn = observed;
       return turn;
     }
-    if (error.code === 'CODEX_RPC_REJECTED' && attempt.turnId) {
+    if (error.code === 'CODEX_RPC_REJECTED' && attempt.observed) {
       error = Object.assign(new Error('Codex rejection contradicts an observed turn; delivery is unknown'), { code: 'CODEX_START_CONFLICT' });
       attempt.conflict = true;
     }
