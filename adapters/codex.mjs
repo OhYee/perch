@@ -337,7 +337,8 @@ export async function history(session, limit) {
 export async function start({ cwd, model, executable } = {}) {
   if (executable !== undefined) throw new Error('A custom executable is supported only for Claude');
   const env = process.env.CODEX_HOME ? { ...process.env, CODEX_HOME: resolve(process.env.CODEX_HOME) } : process.env;
-  return launchBridge(new URL('./codex-bridge.mjs', import.meta.url), { cwd, env, args: [model ?? ''] });
+  const row = await launchBridge(new URL('./codex-bridge.mjs', import.meta.url), { cwd, env, args: [model ?? ''] });
+  return row._generation === undefined ? { ...row, _legacyBridge: true } : row;
 }
 
 export async function waitIdle(session, timeoutMs = null) {

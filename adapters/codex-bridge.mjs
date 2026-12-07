@@ -475,6 +475,6 @@ try {
   handoff.ready(row);
 } catch {
   await shutdown().catch(() => {});
-  if (process.send && process.connected) process.send({ ready: false, error: 'Could not start the private Codex app-server' });
+  if (process.send && process.connected) process.send({ ready: false, error: 'Could not start the private Codex app-server' }, () => {});
   process.exitCode = 1;
 }

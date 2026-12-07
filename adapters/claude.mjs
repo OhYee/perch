@@ -119,9 +119,9 @@ async function bridgeSession(id, procs) {
       const managedArgs = index => isAbsolute(args[index] ?? '') && args[index + 1] === '--managed' &&
         ((args.length === index + 3 && args[index + 2] === '') ||
          (args.length === index + 5 && args[index + 2] === '--model' && !!args[index + 3] && args[index + 4] === ''));
-      const standalone = args[1] === '--perch-internal-bridge' && args[2] === 'claude-bridge.mjs' && managedArgs(3);
+      const standalone = runtimeKind === 'native' && args[1] === '--perch-internal-bridge' && args[2] === 'claude-bridge.mjs' && managedArgs(3);
       const portable = runtimeKind === 'mjs' && args[1] === portableEntry && args[2] === '--perch-internal-bridge' && args[3] === 'claude-bridge.mjs' && managedArgs(4);
-      const source = args[1] === fileURLToPath(new URL('./claude-bridge.mjs', import.meta.url)) && managedArgs(2);
+      const source = runtimeKind === 'package' && args[1] === fileURLToPath(new URL('./claude-bridge.mjs', import.meta.url)) && managedArgs(2);
       bridge = actual.dev === own.dev && actual.ino === own.ino && own.dev === installed.dev && own.ino === installed.ino && (standalone || portable || source);
     }
     const managed = meta.managed === true && bridge && parent.args.includes('--managed');

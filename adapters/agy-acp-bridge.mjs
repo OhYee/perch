@@ -540,6 +540,6 @@ try {
   handoff.ready(row);
 } catch (error) {
   await shutdown().catch(() => {});
-  if (process.connected) process.send({ ready: false, error: problems[error.reason] ?? problems.startup });
+  if (process.connected) process.send({ ready: false, error: problems[error.reason] ?? problems.startup }, () => {});
   process.exitCode = 1;
 }

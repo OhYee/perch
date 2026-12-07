@@ -287,7 +287,7 @@ async function main() {
   };
   server.on('error', () => {
     stopChild();
-    if (managed && !ready && process.connected) process.send({ ready: false, error: 'Claude bridge could not start' });
+    if (managed && !ready && process.connected) process.send({ ready: false, error: 'Claude bridge could not start' }, () => {});
     process.stderr.write(translateDiagnostic('Claude bridge could not start.', lang) + '\n');
     process.exitCode = 1;
   });
@@ -302,7 +302,7 @@ async function main() {
 }
 
 main().catch(error => {
-  if (process.send && process.connected) process.send({ ready: false, error: error.message });
+  if (process.send && process.connected) process.send({ ready: false, error: error.message }, () => {});
   else process.stderr.write(error.message + '\n');
   process.exitCode = 1;
 });
