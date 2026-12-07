@@ -34,6 +34,11 @@ try {
     `console.log(JSON.stringify({backend:'tmux',pane:'fixture'}));\n`, { mode: 0o755 });
   assert.equal(run('--version').trim(), version);
   assert.match(run('--help', '--lang', 'en'), /perch list/);
+  const debate = json('debate', 'open', '--topic', 'Portable debate', '--participants', 'alice,bob');
+  assert.equal(json('debate', 'submit', debate.id, '--actor', 'alice', '--claim', 'first position', '--evidence', 'first proof').status, 'round0');
+  assert.doesNotMatch(JSON.stringify(json('debate', 'brief', debate.id)), /first position/);
+  assert.equal(json('debate', 'submit', debate.id, '--actor', 'bob', '--claim', 'second position', '--evidence', 'second proof').status, 'ready');
+  assert.match(JSON.stringify(json('debate', 'status', debate.id)), /first position/);
   const { path, status } = json('integration', 'install', 'omp');
   assert.equal(status, 'installed');
   assert.equal(json('integration', 'install', 'omp').status, 'already_installed');

@@ -31,7 +31,7 @@ const style = (text, code, stream = process.stdout) =>
   stream.isTTY && !Object.hasOwn(process.env, 'NO_COLOR') && process.env.TERM !== 'dumb' && !process.argv.slice(2).includes('--json')
     ? `\x1b[${code}m${text}\x1b[0m` : text;
 function highlightHelp(help) {
-  const token = /(\bperch\s+)(integration(?:\s+(?:install(?:\s+(?:omp|agy))?|agy-hook|agy-statusline))?|list|roles|mcp|start|resume|send|input|wait|history|view|close|version|update|help)\b|(?<![\w-])--[\w-]+|(?<![\w-])-[a-zA-Z](?![\w-])|<[^<>\n]+>|\b(?:idle|running|blocked|failed|stopped|unknown)\b/g;
+  const token = /(\bperch\s+)(integration(?:\s+(?:install(?:\s+(?:omp|agy))?|agy-hook|agy-statusline))?|list|roles|mcp|start|resume|send|input|wait|history|view|close|debate|version|update|help)\b|(?<![\w-])--[\w-]+|(?<![\w-])-[a-zA-Z](?![\w-])|<[^<>\n]+>|\b(?:idle|running|blocked|failed|stopped|unknown)\b/g;
   return help.split('\n').map(line => {
     if (/^\s*(?:Usage:|用法：|Examples:|示例：)\s*$/.test(line)) return style(line, 1);
     return line.replace(token, (match, prefix, command) => {
@@ -459,6 +459,7 @@ async function run([command, ...args]) {
   else if (command === 'input') Object.assign(options, { key: opt('string'), enter: opt() });
   else if (command === 'start') Object.assign(options, { role: opt('string'), prompt: opt('string'), cwd: opt('string'), model: opt('string'), resume: opt('string'), executable: opt('string'), native: opt(), pane: opt('string'), split: opt('string'), target: opt('string'), workspace: opt('string'), tab: opt('string') });
   else if (command === 'wait') options.timeout = opt('string');
+  else if (command === 'debate') Object.assign(options, { topic: opt('string'), mode: opt('string'), participants: opt('string'), 'no-evidence': opt(), actor: opt('string'), claim: opt('string'), claims: opt('string'), evidence: opt('string'), viewer: opt('string'), stdin: opt() });
   else if (command === 'board') Object.assign(options, { socket: opt('string'), token: opt('string'), item: opt('string'), text: opt('string'), stdin: opt(), handoff: opt(), title: opt('string'), decision: opt('string'), revision: opt('string'), target: opt('string'), items: opt('string') });
   else if (!['resume', 'close', 'integration', 'view', 'version', 'update'].includes(command)) throw Error(tr(`Unknown command: ${quote(command)}\n${rootHelp}`, `未知命令：${quote(command)}\n${rootHelp}`));
   let values, positionals;
@@ -471,6 +472,42 @@ async function run([command, ...args]) {
     const result = await runMcpStdio();
     if (result.closed) process.exit(process.exitCode ?? 0);
     return;
+  }
+  if (command === 'debate') {
+    const [op, debateId, ...extra] = positionals;
+    if (!op || extra.length) throw Error(help);
+    const api = await import('./debate.mjs');
+    if (op === 'open') {
+      if (debateId) throw Error(help);
+      const result = api.openDebate({ topic: values.topic, mode: values.mode ?? 'blind',
+        participants: (values.participants ?? '').split(',').map(s => s.trim()).filter(Boolean),
+        requireEvidence: !values['no-evidence'] });
+      return values.json ? json(result) : console.log(`${style(tr('Opened debate', '已创建辩论'), 32)}: ${style(quote(result.id), 36)}`);
+    }
+    if (!debateId) throw Error(help);
+    if (op === 'submit') {
+      const sources = Number(Boolean(values.stdin)) + Number(values.claims !== undefined) + Number(values.claim !== undefined);
+      if (sources !== 1 || (values.evidence !== undefined && values.claim === undefined)) {
+        throw Error(tr('Choose exactly one of --claim, --claims, or --stdin; --evidence requires --claim', '请只选择 --claim、--claims 或 --stdin 中的一项；--evidence 需要 --claim'));
+      }
+      let claims, payload;
+      if (values.stdin) {
+        if (process.stdin.isTTY) throw Error(tr('--stdin expects piped or redirected JSON', '--stdin 需要管道或重定向 JSON'));
+        payload = (await readStdin(1024 * 1024, tr('Debate payload exceeds 1 MiB', '辩论载荷超过 1 MiB'))).toString('utf8');
+      } else if (values.claims !== undefined) payload = values.claims;
+      else claims = [{ claim: values.claim, evidence: values.evidence ?? '' }];
+      if (payload !== undefined) {
+        if (Buffer.byteLength(payload) > 1024 * 1024) throw Error(tr('Debate payload exceeds 1 MiB', '辩论载荷超过 1 MiB'));
+        try { claims = JSON.parse(payload); } catch { throw Error(tr('Invalid debate claims JSON', '辩论立场 JSON 格式无效')); }
+      }
+      return json(api.submitClaims(debateId, { actor: values.actor, claims }));
+    }
+    if (op === 'status') return json(api.getDebateStatus(debateId, { viewer: values.viewer }));
+    if (op === 'brief') {
+      const result = api.renderDebateBrief(debateId);
+      return values.json ? json(result) : console.log(result.markdown);
+    }
+    throw Error(help);
   }
   if (command === 'roles') {
     if (positionals.length) throw Error(help);
