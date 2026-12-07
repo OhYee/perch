@@ -507,7 +507,7 @@ export class BoardStore {
         this.db.query('UPDATE items SET reviewer = ? WHERE id = ?').run(newWorker, item.id);
       }
       this.db.query(
-        "INSERT INTO bindings(worker,item,role,attempt,initial_attempt) VALUES(?,?,?,?,?) ON CONFLICT(worker) WHERE worker NOT IN ('main', 'user') DO UPDATE SET item=excluded.item, role=excluded.role, attempt=excluded.attempt, initial_attempt=excluded.initial_attempt",
+        "INSERT INTO bindings(worker,item,role,attempt,initial_attempt) VALUES(?,?,?,?,?) ON CONFLICT(worker) WHERE worker NOT IN ('main', 'user') DO UPDATE SET item=excluded.item, role=excluded.role, attempt=excluded.attempt",
       ).run(newWorker, item.id, binding.role, item.attempt, item.attempt);
       this.record('item', item.id, 'main', `Worker ${oldWorker} resumed as ${newWorker}.`, 'assign', item.attempt);
       return item.id;
