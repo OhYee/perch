@@ -27,8 +27,11 @@ const nativeId = new RegExp(`^agy:native-([1-9]\\d{0,9})\\.([0-9a-f]{16})-(${uui
 const receiptName = /^pid-([1-9]\d{0,9})\.json$/u;
 const acpReceiptName = new RegExp(`^acp-([1-9]\\d{0,9})-(${uuid})\\.json$`, 'u');
 const reportLimit = 4096;
+// 文件系统时间戳可能按较粗的时钟更新；超出此余量仍视为无效收据。
+const receiptMtimeToleranceMs = 20;
 const inlineSendLimit = 4096;
 const transcriptLimit = 32 * 1024 * 1024;
+const metadataLimit = 8 * 1024 * 1024;
 const observeMs = 850;
 const statuses = new Set(['unknown', 'idle', 'running', 'blocked', 'failed']);
 const hookEvents = new Set(['SessionStart', 'PreInvocation', 'Stop']);
@@ -289,6 +292,43 @@ function safeTitle(value) {
   return typeof value === 'string' && value.length <= 256 && value.trim() && !/[\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]/u.test(value) ? value : null;
 }
 
+async function acpMetadataTitles(claims) {
+  if (!claims.some(({ report }) => !safeTitle(report.title))) return new Map();
+  const home = resolve(homedir());
+  const directories = [home, join(home, '.gemini'), join(home, '.gemini', 'antigravity-cli'), join(home, '.gemini', 'antigravity-cli', 'cache')];
+  const path = join(directories.at(-1), 'conversation_metadata.json');
+  const trustedDirectory = info => info.isDirectory() && info.uid === uid && !(info.mode & 0o022);
+  const trustedFile = info => info.isFile() && info.uid === uid && info.nlink === 1 && !(info.mode & 0o022) && info.size > 0 && info.size <= metadataLimit;
+  try {
+    const before = await Promise.all(directories.map(path => lstat(path)));
+    if (!before.every(trustedDirectory)) return new Map();
+    const original = await lstat(path);
+    if (!trustedFile(original)) return new Map();
+    const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const info = await file.stat();
+      if (!trustedFile(info) || !sameFile(original, info) || original.size !== info.size) return new Map();
+      const buffer = Buffer.allocUnsafe(info.size + 1);
+      const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
+      if (bytesRead !== info.size) return new Map();
+      const after = await Promise.all(directories.map(path => lstat(path)));
+      const latest = await file.stat();
+      if (!after.every((info, i) => trustedDirectory(info) && sameFile(before[i], info))
+        || !trustedFile(latest) || latest.size !== info.size || latest.mtimeMs !== info.mtimeMs || latest.ctimeMs !== info.ctimeMs) return new Map();
+      const conversations = JSON.parse(buffer.toString('utf8', 0, bytesRead))?.conversations;
+      const titles = new Map();
+      for (const { report } of claims) {
+        const id = report.conversation;
+        if (!conversationId.test(id) || !Object.hasOwn(conversations ?? {}, id)) continue;
+        const summary = conversations[id]?.summary;
+        const title = summary?.ID === id ? safeTitle(summary.Title) : null;
+        if (title) titles.set(id, title);
+      }
+      return titles;
+    } finally { await file.close(); }
+  } catch { return new Map(); }
+}
+
 async function parentPid(pid) {
   if (!Number.isSafeInteger(pid) || pid <= 1) return 0;
   if (process.platform === 'darwin') {
@@ -440,7 +480,7 @@ async function readReceipt(directory, pid, conversation = null) {
       if (report?.version !== 1 || report.pid !== pid || typeof report.tty !== 'string'
         || !['statusline', 'hook'].includes(source)
         || typeof report.generation !== 'string' || !/^[0-9a-f]{16}$/u.test(report.generation)
-        || !Number.isSafeInteger(report.observedAt) || report.observedAt > Date.now() || report.observedAt > Math.ceil(info.mtimeMs)
+        || !Number.isSafeInteger(report.observedAt) || report.observedAt > Date.now() || report.observedAt > Math.ceil(info.mtimeMs) + receiptMtimeToleranceMs
         || (report.conversation !== null && (typeof report.conversation !== 'string' || !conversationId.test(report.conversation)))
         || !statuses.has(report.status)) return null;
       if (conversation && (source !== 'hook' || report.conversation !== null && report.conversation !== conversation)) return null;
@@ -592,6 +632,7 @@ export function createNativeAdapter({
   inspectStatusSource: verifySource = inspectStatusSource,
   inspectHookSource: verifyHookSource,
   sendInput = sendTerminalInput,
+  readAcpMetadataTitles = acpMetadataTitles,
   confirmTurnMs = 500,
 } = {}) {
   const canObserveStatus = process.platform === 'darwin' || verifySource !== inspectStatusSource;
@@ -738,10 +779,13 @@ export function createNativeAdapter({
     if (native[2] !== generation(row)) return undefined;
     const reports = acp(row) ? new Map() : await reportsFor(rows, since, pid);
     const acpClaims = await acpReports();
+    const candidate = acp(row) && acpClaims.sessions.find(item => item.owner.pid === pid && item.report.conversation === native[3]);
+    const titles = candidate ? await readAcpMetadataTitles([candidate]) : new Map();
+    const owner = candidate && (await currentRows(pid)).get(pid);
     const stable = await stableClaims(acpClaims, reports);
     if (acp(row)) {
-      const claim = stable.acp && acpClaims.sessions.find(item => item.owner.pid === pid && item.report.conversation === native[3]);
-      return claim && generation(claim.owner) === native[2] ? sessionRow(claim.owner, claim.report) : undefined;
+      if (!stable.acp || !candidate || !owner || !acp(owner) || !ownsReport(candidate.report, owner) || generation(owner) !== native[2]) return undefined;
+      return sessionRow(owner, { ...candidate.report, title: safeTitle(candidate.report.title) ?? titles.get(candidate.report.conversation) ?? null });
     }
     const report = reports.get(pid);
     if (!report || !rows.has(pid) || !stable.tui || acpClaims.tuiConflicts?.has(report.conversation)) return undefined;
@@ -757,12 +801,18 @@ export function createNativeAdapter({
       const tuiRows = new Map([...rows].filter(([, row]) => !acp(row)));
       const reports = await reportsFor(tuiRows, since);
       const claims = await acpReports();
+      const titles = await readAcpMetadataTitles(claims.sessions);
+      const owners = claims.sessions.length ? await currentRows() : new Map();
       const stable = await stableClaims(claims, reports);
       const tui = [...tuiRows.values()].map(row => {
         const report = reports.get(row.pid);
         return report && stable.tui && !claims.tuiConflicts?.has(report.conversation) ? sessionRow(row, report) : processRow(row);
       });
-      return [...tui, ...(stable.acp ? claims.sessions.map(({ owner, report }) => sessionRow(owner, report)) : [])];
+      const acpSessions = stable.acp ? claims.sessions.filter(({ owner, report }) => {
+        const current = owners.get(owner.pid);
+        return current && acp(current) && ownsReport(report, current) && generation(current) === generation(owner);
+      }).map(claim => ({ ...claim, owner: owners.get(claim.owner.pid) })) : [];
+      return [...tui, ...acpSessions.map(({ owner, report }) => sessionRow(owner, { ...report, title: safeTitle(report.title) ?? titles.get(report.conversation) ?? null }))];
     },
     lookupNative,
     async recordNativeStatus(input) {
