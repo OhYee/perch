@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -254,4 +256,219 @@ perch:
   assert.doesNotMatch(rMissing.prompt, /SUPER_SECRET_TOKEN/);
   assert.match(rMissing.prompt, /# Global Config Inline/);
   assert.match(rMissing.prompt, /Inline still works\./);
+});
+
+async function fixture(t) {
+  const root = await mkdtemp(join(tmpdir(), 'perch-standalone-'));
+  const home = join(root, 'home');
+  const cwd = join(root, 'project');
+  for (const dir of [join(home, '.omp', 'agent'), join(home, '.config', 'perch'), join(cwd, '.omp'), join(cwd, '.perch')]) {
+    await mkdir(dir, { recursive: true });
+  }
+  t.after(() => rm(root, { recursive: true, force: true }));
+  return { root, home, cwd, env: { HOME: home } };
+}
+
+test('standalone layers combine with OMP configuration and project roles take precedence', async t => {
+  const { home, cwd, env } = await fixture(t);
+  const globalOmp = join(home, '.omp', 'agent', 'config.yml');
+  const globalPerch = join(home, '.config', 'perch', 'config.yml');
+  const projectOmp = join(cwd, '.omp', 'config.yml');
+  const projectPerch = join(cwd, '.perch', 'config.yml');
+  await writeFile(globalOmp, 'modelRoles:\n  worker: global-model\nperch:\n  default: true\n  heartbeatSeconds: 12\n  board:\n    enabled: false\n  roles:\n    removed: "omp:global"\n    coder: "omp:@worker"\n');
+  await writeFile(globalPerch, 'defaults:\n  heartbeatSeconds: 23\n  native: true\nmodels:\n  worker: standalone-model\nroles:\n  removed: null\n  coder:\n    provider: agy\n    model: global-perch\n  global-only: "omp:@worker"\nboard:\n  autoCreate: false\n');
+  await writeFile(projectOmp, 'modelRoles:\n  worker: project-model\nperch:\n  heartbeatSeconds: 34\n  roles:\n    coder: "omp:@worker"\n    project-only: "omp:project"\n');
+  await writeFile(projectPerch, 'defaults:\n  heartbeatSeconds: 45\nperch:\n  defaults:\n    layout: right\n  roles:\n    project-only: false\n    reviewer: "omp:@worker"\nmodels:\n  worker: final-model\n');
+  const cfg = loadPerchConfig({ cwd, env });
+  assert.equal(cfg.default, true);
+  assert.equal(cfg.heartbeatSeconds, 45);
+  assert.equal(cfg.native, true);
+  assert.equal(cfg.layout, 'right');
+  assert.deepEqual(cfg.board, { enabled: false, autoCreate: false });
+  assert.equal(cfg.roles.removed, undefined);
+  assert.equal(cfg.roles['project-only'], undefined);
+  assert.equal(cfg.roles.coder.model, 'final-model');
+  assert.equal(cfg.roles['global-only'].model, 'final-model');
+  assert.equal(cfg.roles.reviewer.model, 'final-model');
+  assert.deepEqual(cfg.sources, [globalOmp, globalPerch, projectOmp, projectPerch]);
+});
+
+test('standalone prompt candidates fall back in order and append all four layers', async t => {
+  const { root, home, cwd, env } = await fixture(t);
+  const globalOmp = join(home, '.omp', 'agent');
+  const globalPerch = join(home, '.config', 'perch');
+  await writeFile(join(globalOmp, 'config.yml'), 'perch:\n  systemPrompt: "legacy global"\n  appendSystemPrompt: "append one"\n');
+  await writeFile(join(globalPerch, 'config.yml'), 'systemPrompt: "standalone global"\nappendSystemPrompt: "append two"\n');
+  await writeFile(join(cwd, '.omp', 'config.yml'), 'perch:\n  systemPrompt: "legacy project"\n  appendSystemPrompt: "append three"\n');
+  await writeFile(join(cwd, '.perch', 'config.yml'), 'systemPrompt: ./missing.md\nappendSystemPrompt: "append four"\n');
+  await writeFile(join(globalPerch, 'SYSTEM.md'), 'global auto');
+  await writeFile(join(cwd, '.perch', 'SYSTEM.md'), 'project auto');
+  const cfg = loadPerchConfig({ cwd, env });
+  const { prompt, warnings } = renderPerchSystemPromptWithWarnings(cfg, { cwd, env });
+  assert.ok(warnings.some(w => w.includes('missing.md')));
+  assert.match(prompt, /^project auto/);
+  assert.match(prompt, /append one[\s\S]*append two[\s\S]*append three[\s\S]*append four/);
+  await rm(join(cwd, '.perch', 'SYSTEM.md'));
+  assert.match(renderPerchSystemPromptWithWarnings(loadPerchConfig({ cwd, env }), { cwd, env }).prompt, /^legacy project/);
+  await writeFile(join(root, 'outside.md'), 'outside secret');
+  await symlink(join(root, 'outside.md'), join(cwd, '.perch', 'SYSTEM.md'));
+  const escaped = renderPerchSystemPromptWithWarnings(loadPerchConfig({ cwd, env }), { cwd, env });
+  assert.match(escaped.prompt, /^legacy project/);
+  assert.doesNotMatch(escaped.prompt, /outside secret/);
+  assert.ok(escaped.warnings.some(w => w.includes('non-symlink')));
+});
+
+test('project Perch config symlinks are confined while legacy and in-project links remain usable', async t => {
+  const { root, home, cwd, env } = await fixture(t);
+  await writeFile(join(home, '.config', 'perch', 'config.yml'), 'heartbeatSeconds: 10\n');
+  await writeFile(join(root, 'outside.yml'), 'heartbeatSeconds: 99\nperch:\n  layout: tab\n');
+  await symlink(join(root, 'outside.yml'), join(cwd, '.perch', 'config.yml'));
+  await symlink(join(root, 'outside.yml'), join(cwd, '.omp', 'config.yml'));
+  let cfg = loadPerchConfig({ cwd, env });
+  assert.equal(cfg.heartbeatSeconds, 10);
+  assert.equal(cfg.layout, 'tab');
+  await rm(join(cwd, '.perch', 'config.yml'));
+  await rm(join(cwd, '.omp', 'config.yml'));
+  await writeFile(join(cwd, 'perch.yml'), 'heartbeatSeconds: 20\n');
+  await writeFile(join(cwd, 'omp.yml'), 'perch:\n  layout: right\n');
+  await symlink('../perch.yml', join(cwd, '.perch', 'config.yml'));
+  await symlink('../omp.yml', join(cwd, '.omp', 'config.yml'));
+  cfg = loadPerchConfig({ cwd, env });
+  assert.equal(cfg.heartbeatSeconds, 20);
+  assert.equal(cfg.layout, 'right');
+});
+
+test('standalone config directory honors explicit and absolute XDG overrides', async t => {
+  const { root, home, cwd } = await fixture(t);
+  const override = join(root, 'override');
+  const xdg = join(root, 'xdg');
+  await mkdir(override);
+  await mkdir(join(xdg, 'perch'), { recursive: true });
+  await writeFile(join(override, 'config.yml'), 'idleCloseSeconds: 17\n');
+  await writeFile(join(xdg, 'perch', 'config.yml'), 'idleCloseSeconds: 18\n');
+  await writeFile(join(home, '.config', 'perch', 'config.yml'), 'idleCloseSeconds: 19\n');
+  assert.equal(loadPerchConfig({ cwd, env: { HOME: home, XDG_CONFIG_HOME: xdg, PERCH_CONFIG_DIR: override } }).idleCloseSeconds, 17);
+  assert.equal(loadPerchConfig({ cwd, env: { HOME: home, XDG_CONFIG_HOME: xdg } }).idleCloseSeconds, 18);
+  assert.equal(loadPerchConfig({ cwd, env: { HOME: home, XDG_CONFIG_HOME: 'relative' } }).idleCloseSeconds, 19);
+});
+
+test('legacy global config remains readable beyond the standalone size limit', async t => {
+  const { home, cwd, env } = await fixture(t);
+  await writeFile(join(home, '.omp', 'agent', 'config.yml'), `# ${'x'.repeat(256 * 1024)}\nperch:\n  heartbeatSeconds: 31\n`);
+  assert.equal(loadPerchConfig({ cwd, env }).heartbeatSeconds, 31);
+});
+
+test('legacy project config remains readable beyond the standalone size limit', async t => {
+  const { cwd, env } = await fixture(t);
+  await writeFile(join(cwd, '.omp', 'config.yml'), `# ${'x'.repeat(256 * 1024)}\nperch:\n  heartbeatSeconds: 32\n`);
+  assert.equal(loadPerchConfig({ cwd, env }).heartbeatSeconds, 32);
+});
+
+test('standalone defaults, top-level and nested sections merge roles and board fields', async t => {
+  const { home, cwd, env } = await fixture(t);
+  await writeFile(join(home, '.config', 'perch', 'config.yml'), `
+defaults:
+  heartbeatSeconds: 1
+  board: { enabled: false, autoCreate: true }
+  roles:
+    keep: "omp:default"
+    replace: "omp:default"
+    remove: "omp:default"
+heartbeatSeconds: 2
+board: { autoCreate: false }
+roles:
+  replace: "omp:top"
+  top: "omp:top"
+perch:
+  defaults:
+    heartbeatSeconds: 3
+    roles:
+      replace: "omp:nested-default"
+      nested-default: "omp:nested-default"
+  heartbeatSeconds: 4
+  roles:
+    replace: "omp:nested"
+    remove: null
+    nested: "omp:nested"
+`);
+  const cfg = loadPerchConfig({ cwd, env });
+  assert.equal(cfg.heartbeatSeconds, 4);
+  assert.deepEqual(cfg.board, { enabled: false, autoCreate: false });
+  assert.equal(cfg.roles.keep.model, 'default');
+  assert.equal(cfg.roles.top.model, 'top');
+  assert.equal(cfg.roles['nested-default'].model, 'nested-default');
+  assert.equal(cfg.roles.nested.model, 'nested');
+  assert.equal(cfg.roles.replace.model, 'nested');
+  assert.equal(cfg.roles.remove, undefined);
+});
+
+test('project root containment accepts files when the real project root is filesystem root', async t => {
+  const { cwd, env } = await fixture(t);
+  const configPath = join(cwd, '.perch', 'config.yml');
+  const promptPath = join(cwd, '.perch', 'SYSTEM.md');
+  await writeFile(configPath, 'heartbeatSeconds: 33\n');
+  await writeFile(promptPath, 'root prompt');
+  const realpath = fs.realpathSync;
+  const patch = t.mock.method(fs, 'realpathSync', path => {
+    if (path === cwd) return '/';
+    if (path === configPath) return '/.perch/config.yml';
+    if (path === promptPath) return '/.perch/SYSTEM.md';
+    return realpath(path);
+  });
+  syncBuiltinESMExports();
+  try {
+    const cfg = loadPerchConfig({ cwd, env });
+    assert.equal(cfg.heartbeatSeconds, 33);
+    assert.match(renderPerchSystemPromptWithWarnings(cfg, { cwd, env }).prompt, /^root prompt/);
+  } finally {
+    patch.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test('identical legacy global and project paths do not promote automatic prompt over explicit config', async t => {
+  const { cwd, env } = await fixture(t);
+  await writeFile(join(cwd, '.omp', 'config.yml'), 'perch:\n  systemPrompt: "explicit config"\n');
+  await writeFile(join(cwd, '.omp', 'PERCH_SYSTEM.md'), 'automatic prompt');
+  env.PI_CODING_AGENT_DIR = join(cwd, '.omp');
+  const prompt = renderPerchSystemPromptWithWarnings(loadPerchConfig({ cwd, env }), { cwd, env }).prompt;
+  assert.match(prompt, /^explicit config/);
+});
+
+test('shared OMP and Perch directory loads both legacy and standalone sections', async t => {
+  const { home, cwd, env } = await fixture(t);
+  env.PERCH_CONFIG_DIR = join(home, '.omp', 'agent');
+  await writeFile(join(env.PERCH_CONFIG_DIR, 'config.yml'), 'perch:\n  heartbeatSeconds: 21\nnative: true\n');
+  const cfg = loadPerchConfig({ cwd, env });
+  assert.equal(cfg.heartbeatSeconds, 21);
+  assert.equal(cfg.native, true);
+});
+
+test('legacy OMP models maps do not override modelRoles aliases', async t => {
+  const { home, cwd, env } = await fixture(t);
+  await writeFile(join(home, '.omp', 'agent', 'config.yml'), 'modelRoles:\n  worker: correct\nmodels:\n  worker: incorrect\nperch:\n  roles:\n    worker: "omp:@worker"\n');
+  assert.equal(loadPerchConfig({ cwd, env }).roles.worker.model, 'correct');
+});
+
+test('shared global config appends once and keeps both automatic prompt fallbacks', async t => {
+  const { home, cwd, env } = await fixture(t);
+  const dir = join(home, '.omp', 'agent');
+  env.PERCH_CONFIG_DIR = dir;
+  const config = join(dir, 'config.yml');
+  await writeFile(config, 'perch:\n  systemPrompt: "Director"\n  appendSystemPrompt: "Global rule."\n');
+  let prompt = renderPerchSystemPromptWithWarnings(loadPerchConfig({ cwd, env }), { cwd, env }).prompt;
+  assert.match(prompt, /^Director/);
+  assert.equal(prompt.match(/Global rule\./g)?.length, 1);
+
+  await writeFile(config, 'appendSystemPrompt: "Top rule."\nperch:\n  appendSystemPrompt: "Nested rule."\n');
+  await writeFile(join(dir, 'SYSTEM.md'), 'Standalone system');
+  await writeFile(join(dir, 'PERCH_SYSTEM.md'), 'Legacy system');
+  prompt = renderPerchSystemPromptWithWarnings(loadPerchConfig({ cwd, env }), { cwd, env }).prompt;
+  assert.match(prompt, /^Standalone system/);
+  assert.doesNotMatch(prompt, /Top rule\./);
+  assert.equal(prompt.match(/Nested rule\./g)?.length, 1);
+  await rm(join(dir, 'SYSTEM.md'));
+  prompt = renderPerchSystemPromptWithWarnings(loadPerchConfig({ cwd, env }), { cwd, env }).prompt;
+  assert.match(prompt, /^Legacy system/);
+  assert.equal(prompt.match(/Nested rule\./g)?.length, 1);
 });

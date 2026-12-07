@@ -133,6 +133,14 @@ export function resolveOmpAgentDir(env = process.env) {
   return join(root, 'agent');
 }
 
+function resolvePerchConfigDir(env) {
+  const override = env.PERCH_CONFIG_DIR?.trim();
+  if (override) return resolve(override);
+  const home = env.HOME ? resolve(env.HOME) : resolve(homedir());
+  const xdg = env.XDG_CONFIG_HOME?.trim();
+  return join(xdg && isAbsolute(xdg) ? resolve(xdg) : join(home, '.config'), 'perch');
+}
+
 function tokenizeYaml(source) {
   const result = [];
   for (const rawLine of source.replace(/\r\n/g, '\n').split('\n')) {
@@ -360,7 +368,7 @@ function isWithinDir(filePath, baseDir) {
   try {
     const realBase = realpathSync(baseDir);
     const realFile = realpathSync(filePath);
-    return realFile === realBase || realFile.startsWith(`${realBase}${sep}`);
+    return realFile === realBase || realFile.startsWith(realBase.endsWith(sep) ? realBase : `${realBase}${sep}`);
   } catch {
     return false;
   }
@@ -510,11 +518,19 @@ function asStringList(value) {
   return [];
 }
 
-function readYamlFile(path) {
+function readYamlFile(path, projectRoot, standalone = false) {
   if (!existsSync(path)) return undefined;
   try {
-    const text = readFileSync(path, 'utf8');
-    return asRecord(parseYaml(text));
+    if (projectRoot) {
+      const root = realpathSync(projectRoot);
+      const target = realpathSync(path);
+      if (target !== root && !target.startsWith(root.endsWith(sep) ? root : `${root}${sep}`)) return undefined;
+    }
+    if (standalone) {
+      const info = statSync(path);
+      if (!info.isFile() || info.size > 256 * 1024) return undefined;
+    }
+    return asRecord(parseYaml(readFileSync(path, 'utf8')));
   } catch {
     return undefined;
   }
@@ -569,14 +585,32 @@ function parseRoleEntry(name, raw, modelRoles) {
   };
 }
 
-function extractModelRoles(doc) {
+function extractModelRoles(doc, standalone = false) {
   const out = {};
-  const raw = asRecord(doc?.modelRoles);
-  if (!raw) return out;
-  for (const [key, value] of Object.entries(raw)) {
-    if (typeof value === 'string' && value.trim()) out[key] = value.trim();
+  for (const key of standalone ? ['modelRoles', 'models'] : ['modelRoles']) {
+    const raw = asRecord(doc?.[key]);
+    if (!raw) continue;
+    for (const [alias, value] of Object.entries(raw)) {
+      if (typeof value === 'string' && value.trim()) out[alias] = value.trim();
+    }
   }
   return out;
+}
+
+function normalizeStandaloneSection(doc) {
+  if (!doc) return undefined;
+  const nested = asRecord(doc.perch);
+  const sections = [asRecord(doc.defaults), doc, asRecord(nested?.defaults), nested];
+  const combined = Object.assign({}, ...sections);
+  for (const key of ['roles', 'board']) {
+    const mappings = sections.map(section => asRecord(section?.[key])).filter(Boolean);
+    if (mappings.length) combined[key] = Object.assign({}, ...mappings);
+  }
+  delete combined.perch;
+  delete combined.defaults;
+  delete combined.models;
+  delete combined.modelRoles;
+  return Object.keys(combined).length ? combined : undefined;
 }
 
 function extractPromptEntries(section, primaryKey, legacyFilesKey) {
@@ -591,28 +625,37 @@ function extractPromptEntries(section, primaryKey, legacyFilesKey) {
 export function loadPerchConfig(options = {}) {
   const env = options.env ?? process.env;
   const agentDir = resolveOmpAgentDir(env);
+  const perchDir = resolvePerchConfigDir(env);
   const globalPath = join(agentDir, 'config.yml');
+  const standaloneGlobalPath = join(perchDir, 'config.yml');
   const projectBase = options.cwd ? resolve(options.cwd) : undefined;
   const projectPath = projectBase ? join(projectBase, '.omp', 'config.yml') : undefined;
+  const standaloneProjectPath = projectBase ? join(projectBase, '.perch', 'config.yml') : undefined;
 
   const globalDoc = readYamlFile(globalPath);
+  const standaloneGlobalDoc = standaloneGlobalPath === globalPath ? globalDoc : readYamlFile(standaloneGlobalPath, undefined, true);
   const projectDoc = projectPath && projectPath !== globalPath ? readYamlFile(projectPath) : undefined;
-
+  const standaloneProjectDoc = standaloneProjectPath && standaloneProjectPath !== standaloneGlobalPath
+    ? readYamlFile(standaloneProjectPath, projectBase, true) : undefined;
   const modelRoles = {
     ...extractModelRoles(globalDoc),
+    ...extractModelRoles(standaloneGlobalDoc, true),
     ...extractModelRoles(projectDoc),
+    ...extractModelRoles(standaloneProjectDoc, true),
   };
 
-  const sources = [];
   const globalPerch = asRecord(globalDoc?.perch);
+  const standaloneGlobalPerch = normalizeStandaloneSection(standaloneGlobalDoc);
   const projectPerch = asRecord(projectDoc?.perch);
-  if (globalPerch) sources.push(globalPath);
-  if (projectPerch && projectPath) sources.push(projectPath);
-
-  const merged = {
-    ...(globalPerch ?? {}),
-    ...(projectPerch ?? {}),
-  };
+  const standaloneProjectPerch = normalizeStandaloneSection(standaloneProjectDoc);
+  const layers = [
+    { section: globalPerch, path: globalPath },
+    { section: standaloneGlobalPerch, path: standaloneGlobalPath },
+    { section: projectPerch, path: projectPath },
+    { section: standaloneProjectPerch, path: standaloneProjectPath },
+  ];
+  const sources = layers.filter(layer => layer.section && layer.path).map(layer => layer.path);
+  const merged = Object.assign({}, ...layers.map(layer => layer.section));
 
   const rawLayout = typeof merged.layout === 'string' ? merged.layout.trim() : 'stack';
   const layout = LAYOUTS.has(rawLayout) ? rawLayout : 'stack';
@@ -641,52 +684,46 @@ export function loadPerchConfig(options = {}) {
       : [...DEFAULT_ALLOW_TOOLS];
   const disableTools = hasExplicitDisable ? asStringList(merged.disableTools) : ['task'];
 
-  const globalAutoFile = join(agentDir, 'PERCH_SYSTEM.md');
-  const projectAutoFile = projectBase ? join(projectBase, '.omp', 'PERCH_SYSTEM.md') : undefined;
-  const hasProjectAuto = !!(projectAutoFile && projectAutoFile !== globalAutoFile && existsSync(projectAutoFile));
-  const hasGlobalAuto = existsSync(globalAutoFile);
-
-  // System prompt override priority: project config > project PERCH_SYSTEM.md > global config > global PERCH_SYSTEM.md > built-in
   const systemPromptCandidates = [];
-  const projectSystemEntries = extractPromptEntries(projectPerch, 'systemPrompt', 'systemPromptFiles');
-  if (projectSystemEntries.length && projectBase) {
-    systemPromptCandidates.push({ scope: 'project', entries: projectSystemEntries, baseDir: projectBase });
-  }
-  if (hasProjectAuto && projectAutoFile && projectBase) {
-    systemPromptCandidates.push({ scope: 'project', entries: [{ value: projectAutoFile, kind: 'file' }], baseDir: projectBase });
-  }
-  const globalSystemEntries = extractPromptEntries(globalPerch, 'systemPrompt', 'systemPromptFiles');
-  if (globalSystemEntries.length) {
-    systemPromptCandidates.push({ scope: 'global', entries: globalSystemEntries, baseDir: agentDir });
-  }
-  if (hasGlobalAuto) {
-    systemPromptCandidates.push({ scope: 'global', entries: [{ value: globalAutoFile, kind: 'file' }], baseDir: agentDir });
-  }
-
-  // Append prompt layers accumulate: global -> project
   const appendPromptLayers = [];
-  const globalAppendEntries = extractPromptEntries(globalPerch, 'appendSystemPrompt', 'appendSystemPromptFiles');
-  if (globalAppendEntries.length) {
-    appendPromptLayers.push({ scope: 'global', entries: globalAppendEntries, baseDir: agentDir });
+  // 同一层先尝试显式配置，再尝试自动发现文件；失败时继续回退。
+  const promptLayers = [
+    { section: globalPerch, scope: 'global', baseDir: agentDir, auto: join(agentDir, 'PERCH_SYSTEM.md') },
+    { section: standaloneGlobalPerch, scope: 'global', baseDir: perchDir, auto: join(perchDir, 'SYSTEM.md') },
+    ...(projectBase ? [
+      { section: projectPerch, scope: 'project', baseDir: projectBase, auto: join(projectBase, '.omp', 'PERCH_SYSTEM.md'), duplicate: projectPath === globalPath },
+      { section: standaloneProjectPerch, scope: 'project', baseDir: projectBase, auto: join(projectBase, '.perch', 'SYSTEM.md'), duplicate: standaloneProjectPath === standaloneGlobalPath },
+    ] : []),
+  ];
+  for (const [index, layer] of promptLayers.entries()) {
+    if (index === 0 && globalPath === standaloneGlobalPath) continue;
+    const append = extractPromptEntries(layer.section, 'appendSystemPrompt', 'appendSystemPromptFiles');
+    if (append.length) appendPromptLayers.push({ scope: layer.scope, entries: append, baseDir: layer.baseDir });
   }
-  const projectAppendEntries = extractPromptEntries(projectPerch, 'appendSystemPrompt', 'appendSystemPromptFiles');
-  if (projectAppendEntries.length && projectBase) {
-    appendPromptLayers.push({ scope: 'project', entries: projectAppendEntries, baseDir: projectBase });
+  for (const layer of promptLayers.reverse()) {
+    const entries = extractPromptEntries(layer.section, 'systemPrompt', 'systemPromptFiles');
+    if (entries.length) systemPromptCandidates.push({ scope: layer.scope, entries, baseDir: layer.baseDir });
+    if (!layer.duplicate && existsSync(layer.auto)) systemPromptCandidates.push({ scope: layer.scope, entries: [{ value: layer.auto, kind: 'file' }], baseDir: layer.baseDir });
   }
 
-  const globalBoard = asRecord(globalPerch?.board);
-  const projectBoard = asRecord(projectPerch?.board);
-  const mergedBoard = { ...(globalBoard ?? {}), ...(projectBoard ?? {}) };
+  const mergedBoard = Object.assign({}, ...layers.map(layer => asRecord(layer.section?.board)));
   const board = {
     enabled: typeof mergedBoard.enabled === 'boolean' ? mergedBoard.enabled : true,
     autoCreate: typeof mergedBoard.autoCreate === 'boolean' ? mergedBoard.autoCreate : true,
   };
 
   const roles = {};
-  for (const rawRoles of [asRecord(globalPerch?.roles), asRecord(projectPerch?.roles)]) {
+  for (const layer of layers) {
+    const rawRoles = asRecord(layer.section?.roles);
     if (!rawRoles) continue;
     for (const [roleName, roleValue] of Object.entries(rawRoles)) {
-      const parsed = parseRoleEntry(roleName.trim(), roleValue, modelRoles);
+      const name = roleName.trim();
+      if (!name) continue;
+      if (roleValue === null || roleValue === false) {
+        delete roles[name];
+        continue;
+      }
+      const parsed = parseRoleEntry(name, roleValue, modelRoles);
       if (parsed) roles[parsed.name] = parsed;
     }
   }

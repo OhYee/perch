@@ -774,3 +774,43 @@ console.log(JSON.stringify({ backend: 'tern', pane: 901 }));
   assert.ok(launches[0].includes('--resume=11111111-1111-4111-8111-111111111111'));
   assert.ok(launches[0].includes('--prompt-interactive=continue-prompt'));
 });
+
+test('OMP mode consumes standalone default, roles, and system prompt', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'perch-standalone-mode-'));
+  const home = join(root, 'home');
+  const cwd = join(root, 'project');
+  await mkdir(join(home, '.config', 'perch'), { recursive: true });
+  await mkdir(join(cwd, '.perch'), { recursive: true });
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await writeFile(join(home, '.config', 'perch', 'config.yml'), 'default: true\nboard:\n  enabled: false\nroles:\n  reviewer: "omp:fixture-model"\n');
+  await writeFile(join(cwd, '.perch', 'SYSTEM.md'), 'Project director\n{{roles}}');
+  const oldHome = process.env.HOME;
+  const oldConfigDir = process.env.PERCH_CONFIG_DIR;
+  const oldXdg = process.env.XDG_CONFIG_HOME;
+  process.env.HOME = home;
+  delete process.env.PERCH_CONFIG_DIR;
+  delete process.env.XDG_CONFIG_HOME;
+  t.after(() => {
+    for (const [key, value] of Object.entries({ HOME: oldHome, PERCH_CONFIG_DIR: oldConfigDir, XDG_CONFIG_HOME: oldXdg })) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+  });
+  const handlers = new Map();
+  let active = ['read', 'task'];
+  const ctx = {
+    mode: 'tui', cwd, agent: { kind: 'main', id: 'main' }, hasUI: false,
+    sessionManager: { getSessionId: () => 'fixture', getSessionFile: () => undefined, getBranch: () => [], getEntries: () => [] },
+  };
+  extension({
+    arktype: schema => schema, on: (event, handler) => handlers.set(event, handler),
+    registerCommand: () => {}, registerTool: () => {}, getActiveTools: () => active,
+    setActiveTools: async tools => { active = tools; }, appendEntry: () => {},
+  });
+  t.after(() => handlers.get('session_shutdown')({}, ctx));
+  await handlers.get('session_start')({}, ctx);
+  assert.ok(active.includes('perch'));
+  assert.ok(!active.includes('task'));
+  const result = await handlers.get('before_agent_start')({ reason: 'prompt', prompt: 'hello', systemPrompt: ['base'] }, ctx);
+  assert.match(result.systemPrompt[1], /Project director/);
+  assert.match(result.systemPrompt[1], /`reviewer`.*`fixture-model`/);
+});
