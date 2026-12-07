@@ -62,7 +62,9 @@ local function selected_text()
     for line = math.min(first[2], last[2]), math.max(first[2], last[2]) do
       end_col = math.max(end_col, vim.fn.virtcol({ line, "$" }))
     end
-    region_type = mode .. math.max(1, end_col - vim.fn.virtcol("v", true)[1])
+    -- 块选中的 $ 把终点放在当前行的行尾之后。
+    local start_col = math.min(vim.fn.virtcol("v", true)[1], vim.fn.virtcol("$"))
+    region_type = mode .. math.max(1, end_col - start_col)
   end
   local opts = { type = region_type, exclusive = vim.o.selection == "exclusive" }
   local lines = vim.fn.getregion(first, last, opts)
@@ -103,6 +105,20 @@ function M.ask(visual)
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
   vim.bo[buf].modified = true
   local last_sent
+  local previous_name
+  vim.api.nvim_create_autocmd("BufFilePre", {
+    buffer = buf,
+    callback = function() previous_name = vim.api.nvim_buf_get_name(buf) end,
+  })
+  vim.api.nvim_create_autocmd("BufFilePost", {
+    buffer = buf,
+    callback = function()
+      local name = previous_name
+      vim.schedule(function()
+        if previous_name == name then previous_name = nil end
+      end)
+    end,
+  })
 
   local function send()
     local message = table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
@@ -141,7 +157,16 @@ function M.ask(visual)
       vim.bo[buf].buftype = ""
       local ok, err = pcall(vim.cmd, command)
       vim.bo[buf].buftype = "nofile"
-      if not ok then error(err) end
+      if not ok then
+        -- :saveas 已先重命名缓冲区；写失败时恢复，才能重试同一目标。
+        if previous_name and event.file == vim.api.nvim_buf_get_name(buf) then
+          local name = previous_name
+          previous_name = nil
+          vim.api.nvim_buf_set_name(buf, name)
+        end
+        error(err)
+      end
+      previous_name = nil
     end,
   })
   vim.api.nvim_buf_create_user_command(buf, "PerchSend", send, {})
