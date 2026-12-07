@@ -470,6 +470,8 @@ export class BoardStore {
     return this.db.transaction(() => {
       const binding = this.bindingForWorker(oldWorker);
       if (!binding) return undefined;
+      const destination = this.bindingForWorker(newWorker);
+      if (destination && (destination.item !== binding.item || destination.role !== binding.role)) return undefined;
       const item = this.db.query('SELECT * FROM items WHERE id = ?').get(binding.item) as ItemRow | null;
       if (!item || item.state === 'done' || item.state === 'cancelled') return undefined;
 
@@ -505,7 +507,7 @@ export class BoardStore {
         this.db.query('UPDATE items SET reviewer = ? WHERE id = ?').run(newWorker, item.id);
       }
       this.db.query(
-        'INSERT INTO bindings(worker,item,role,attempt,initial_attempt) VALUES(?,?,?,?,?) ON CONFLICT(worker) DO UPDATE SET item=excluded.item, role=excluded.role, attempt=excluded.attempt, initial_attempt=excluded.initial_attempt',
+        "INSERT INTO bindings(worker,item,role,attempt,initial_attempt) VALUES(?,?,?,?,?) ON CONFLICT(worker) WHERE worker NOT IN ('main', 'user') DO UPDATE SET item=excluded.item, role=excluded.role, attempt=excluded.attempt",
       ).run(newWorker, item.id, binding.role, item.attempt, item.attempt);
       this.record('item', item.id, 'main', `Worker ${oldWorker} resumed as ${newWorker}.`, 'assign', item.attempt);
       return item.id;
