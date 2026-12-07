@@ -284,10 +284,16 @@ function requireManaged(session) {
   if (!session || !uuid.test(session._threadId ?? '') || session.id !== `codex:${session._threadId}`) throw new Error(unavailable);
 }
 
-export async function send(session, text) {
+export async function send(session, text, options = {}) {
   requireManaged(session);
   if (typeof text !== 'string' || !text.trim()) throw new Error('Message must not be empty');
-  if (session._managed) return managedRequest(session, 'send', { text });
+  if (session._managed) {
+    if (options?.steer === true && session._steerQueue !== true) {
+      throw new Error('This Codex bridge does not support queued steer; restart the session');
+    }
+    return managedRequest(session, 'send', options?.steer === true ? { text, steer: true } : { text });
+  }
+  if (options?.steer === true) throw new Error('--steer is only supported for managed Codex sessions');
   let submitted = false;
   try {
     return await rpc(async request => {

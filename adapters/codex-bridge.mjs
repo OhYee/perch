@@ -13,10 +13,18 @@ const requests = new Map();
 const turns = new Map();
 const approvals = new Map();
 const connections = new Set();
+const followUpQueue = [];
+const maxFollowUpQueue = 32;
+const turnStartTimeoutMs = 10000;
 let nextId = 0;
 let threadId;
 let currentId = null;
 let starting = false;
+let drainingFollowUp = false;
+let queuedTurnId = null;
+let uncertainTurn = false;
+let admission = null;
+let followUpFailure = null;
 let row;
 let server;
 let socketPath;
@@ -26,15 +34,37 @@ let childClosed = false;
 let resolveChildClosed;
 const childClosedPromise = new Promise(resolve => { resolveChildClosed = resolve; });
 
-function nativeRequest(method, params) {
+function nativeRequest(method, params, timeoutMs = null, attempt = null) {
   if (childClosed || closing) return Promise.reject(new Error('Codex app-server is no longer running'));
   return new Promise((resolve, reject) => {
     const id = ++nextId;
-    requests.set(id, { resolve, reject });
+    if (attempt) attempt.requestId = id;
+    let unconfirmed = false;
+    const timer = timeoutMs === null ? null : setTimeout(() => {
+      if (!requests.has(id)) return;
+      unconfirmed = true;
+      const turn = attempt?.turnId && turns.get(attempt.turnId);
+      if (!attempt || isTerminalTurn(turn)) requests.delete(id);
+      reject(Object.assign(new Error('Codex app-server request timed out; delivery may be unknown'), { code: 'CODEX_START_TIMEOUT' }));
+    }, timeoutMs);
+    requests.set(id, {
+      attempt,
+      resolve: result => { clearTimeout(timer); if (unconfirmed) finishLateAdmission(attempt, null, result); else resolve(result); },
+      reject: error => {
+        clearTimeout(timer);
+        if (unconfirmed) finishLateAdmission(attempt, error);
+        else {
+          if (attempt && error.code === 'CODEX_START_UNCONFIRMED' && requests.has(id)) unconfirmed = true;
+          reject(error);
+        }
+      },
+    });
     child.stdin.write(JSON.stringify({ id, method, params }) + '\n', error => {
       if (!error) return;
+      const request = requests.get(id);
+      if (!request) return;
       requests.delete(id);
-      reject(new Error('Codex app-server write failed; delivery may be unknown'));
+      request.reject(Object.assign(new Error('Codex app-server write failed; delivery may be unknown'), { code: 'CODEX_START_UNCONFIRMED' }));
     });
   });
 }
@@ -66,6 +96,62 @@ function rememberItem(turn, item) {
   else turn.items[index] = item;
 }
 
+function isTerminalTurn(turn) {
+  return turn?.status === 'completed' || turn?.status === 'failed' || turn?.status === 'interrupted';
+}
+
+function observeAdmissionTurn(id) {
+  if (!admission || typeof id !== 'string' || !id) return;
+  if (!admission.turnId && !turns.has(id)) admission.turnId = id;
+  if (admission.turnId === id) admission.observed = true;
+}
+
+function settleAdmission(attempt) {
+  requests.delete(attempt.requestId);
+  if (admission === attempt) admission = null;
+  uncertainTurn = false;
+  followUpFailure = attempt.discarded
+    ? { status: 'failed', error: { message: 'Remaining queued turns were not delivered' } }
+    : null;
+}
+
+function finishLateAdmission(attempt, error, result) {
+  if (!attempt || admission !== attempt || closing || childClosed) return;
+  if (!attempt.handled) {
+    attempt.late = { error, result };
+    return;
+  }
+  if (error) {
+    if (error.code === 'CODEX_RPC_REJECTED' && !attempt.observed) {
+      settleAdmission(attempt);
+      followUpFailure = { status: 'failed', error: { message: attempt.discarded
+        ? 'Codex rejected the turn; remaining queued turns were not delivered'
+        : 'Codex rejected the turn' } };
+    } else if (error.code === 'CODEX_RPC_REJECTED') {
+      attempt.conflict = true;
+      followUpFailure = { status: 'failed', error: { message: 'Codex rejection contradicts an observed turn; delivery is unknown' } };
+    } else if (error.code === 'CODEX_START_CONFLICT') {
+      attempt.conflict = true;
+      followUpFailure = { status: 'failed', error: { message: error.message } };
+    }
+    return;
+  }
+  const id = result?.turn?.id;
+  if (typeof id !== 'string' || !id) return;
+  if ((attempt.turnId && attempt.turnId !== id) || (!attempt.turnId && turns.has(id))) {
+    attempt.conflict = true;
+    followUpFailure = { status: 'failed', error: { message: 'Codex turn receipt contradicts observed events; delivery is unknown' } };
+    return;
+  }
+  attempt.turnId = id;
+  const turn = rememberTurn(result.turn);
+  if (turn.status === 'inProgress') {
+    currentId = id;
+    if (attempt.queued) queuedTurnId = id;
+  }
+  settleAdmission(attempt);
+}
+
 function handleNative(message) {
   if (message.method && Object.hasOwn(message, 'id')) {
     if (message.method === 'currentTime/read') {
@@ -84,23 +170,50 @@ function handleNative(message) {
   if (Object.hasOwn(message, 'id')) {
     const request = requests.get(message.id);
     if (!request) return;
+    const id = message.result?.turn?.id;
+    const status = message.result?.turn?.status;
+    const validId = typeof id === 'string' && !!id;
+    const validStatus = status === undefined || status === 'inProgress' || isTerminalTurn(message.result?.turn);
+    const invalid = !Object.hasOwn(message, 'result') || (request.attempt && (!validId || !validStatus));
+    if (!message.error && invalid) {
+      if (request.attempt && validId) {
+        if (request.attempt.turnId ? request.attempt.turnId !== id : turns.has(id)) {
+          requests.delete(message.id);
+          request.reject(Object.assign(new Error('Codex turn receipt contradicts observed events; delivery is unknown'), { code: 'CODEX_START_CONFLICT' }));
+          return;
+        }
+        request.attempt.turnId = id;
+      }
+      if (!request.attempt) requests.delete(message.id);
+      request.reject(Object.assign(new Error('Invalid Codex app-server response'), { code: 'CODEX_START_UNCONFIRMED' }));
+      return;
+    }
     requests.delete(message.id);
     if (message.error) request.reject(Object.assign(new Error(`Codex app-server rejected ${message.error.code ?? 'the request'}`), { code: 'CODEX_RPC_REJECTED' }));
-    else if (Object.hasOwn(message, 'result')) request.resolve(message.result);
-    else request.reject(new Error('Invalid Codex app-server response'));
+    else request.resolve(message.result);
     return;
   }
   const params = message.params ?? {};
   if (params.threadId !== threadId) return;
   if (message.method === 'turn/started') {
+    observeAdmissionTurn(params.turn?.id);
     const turn = rememberTurn(params.turn);
     if (turn.status === 'inProgress') currentId = turn.id;
   } else if (message.method === 'item/completed' && typeof params.turnId === 'string') {
+    observeAdmissionTurn(params.turnId);
     rememberItem(rememberTurn({ id: params.turnId, status: 'inProgress' }), params.item);
   } else if (message.method === 'turn/completed') {
+    observeAdmissionTurn(params.turn?.id);
     const turn = rememberTurn(params.turn);
     if (currentId === turn.id) currentId = null;
+    if (admission?.unresolved && admission.turnId === turn.id && isTerminalTurn(turn) && !admission.conflict) settleAdmission(admission);
+    if (queuedTurnId === turn.id) queuedTurnId = null;
     for (const [id, pendingTurn] of approvals) if (pendingTurn === turn.id || pendingTurn === null) approvals.delete(id);
+    if (turn.status === 'completed' && followUpQueue.length > 0 && !closing) {
+      void drainFollowUp();
+    } else if (turn.status !== 'completed') {
+      followUpQueue.length = 0;
+    }
   } else if (message.method === 'serverRequest/resolved') {
     approvals.delete(params.requestId);
   } else if (message.method === 'thread/name/updated' && row) {
@@ -113,9 +226,15 @@ child.on('error', () => {});
 child.once('close', () => {
   childClosed = true;
   resolveChildClosed();
-  for (const request of requests.values()) request.reject(new Error('Codex app-server exited; delivery may be unknown'));
+  for (const request of requests.values()) request.reject(Object.assign(new Error('Codex app-server exited; delivery may be unknown'), { code: 'CODEX_START_UNCONFIRMED' }));
   requests.clear();
-  if (!closing) void shutdown();
+  if (!closing && (drainingFollowUp || followUpQueue.length > 0 || queuedTurnId || followUpFailure)) {
+    followUpQueue.length = 0;
+    followUpFailure ??= { status: 'failed', error: { message: queuedTurnId
+      ? 'Codex app-server exited during a queued turn'
+      : 'Codex app-server exited; queued turn delivery may be unknown' } };
+    // 保留终态供等待者读取，直到调用方显式关闭会话。
+  } else if (!closing) void shutdown();
 });
 createInterface({ input: child.stdout }).on('line', line => {
   try { handleNative(JSON.parse(line)); } catch {
@@ -123,9 +242,89 @@ createInterface({ input: child.stdout }).on('line', line => {
   }
 });
 
+async function startTurn(text, queued = false) {
+  starting = true;
+  const attempt = { turnId: null, requestId: null, discarded: false, queued };
+  admission = attempt;
+  let turn;
+  try {
+    const result = await nativeRequest('turn/start', { threadId, input: [{ type: 'text', text, text_elements: [] }] }, turnStartTimeoutMs, attempt);
+    const id = result?.turn?.id;
+    if (attempt.turnId ? attempt.turnId !== id : turns.has(id)) {
+      throw Object.assign(new Error('Codex turn receipt contradicts observed events; delivery is unknown'), { code: 'CODEX_START_CONFLICT' });
+    }
+    turn = rememberTurn(result?.turn);
+    if (turn.status === 'inProgress') currentId = turn.id;
+    return turn;
+  } catch (error) {
+    const observed = attempt.turnId && turns.get(attempt.turnId);
+    if (attempt.late?.error?.code === 'CODEX_RPC_REJECTED' && attempt.observed) {
+      error = Object.assign(new Error('Codex rejection contradicts an observed turn; delivery is unknown'), { code: 'CODEX_START_CONFLICT' });
+    }
+    if (attempt.late?.result?.turn?.id && attempt.turnId && attempt.late.result.turn.id !== attempt.turnId) {
+      error = Object.assign(new Error('Codex turn receipt contradicts observed events; delivery is unknown'), { code: 'CODEX_START_CONFLICT' });
+    }
+    if ((error.code === 'CODEX_START_TIMEOUT' || error.code === 'CODEX_START_UNCONFIRMED') && isTerminalTurn(observed)) {
+      turn = observed;
+      return turn;
+    }
+    if (error.code === 'CODEX_RPC_REJECTED' && attempt.observed) {
+      error = Object.assign(new Error('Codex rejection contradicts an observed turn; delivery is unknown'), { code: 'CODEX_START_CONFLICT' });
+      attempt.conflict = true;
+    }
+    if (error.code === 'CODEX_START_CONFLICT') attempt.conflict = true;
+    if (error.code !== 'CODEX_RPC_REJECTED') attempt.unresolved = true;
+    error.attempt = attempt;
+    throw error;
+  } finally {
+    starting = false;
+    if (turn) requests.delete(attempt.requestId);
+    if ((turn || !attempt.unresolved) && admission === attempt) admission = null;
+    if (turn?.status === 'completed' && followUpQueue.length > 0) void drainFollowUp();
+    else if (turn && turn.status !== 'inProgress' && turn.status !== 'completed') followUpQueue.length = 0;
+  }
+}
+
+async function drainFollowUp() {
+  if (drainingFollowUp || closing || starting || currentId || followUpQueue.length === 0) return;
+  drainingFollowUp = true;
+  try {
+    while (!closing && !starting && !currentId && followUpQueue.length > 0) {
+      const nextText = followUpQueue.shift();
+      const turn = await startTurn(nextText, true);
+      if (turn.status === 'inProgress') {
+        queuedTurnId = turn.id;
+        break;
+      }
+      if (turn.status !== 'completed') {
+        followUpQueue.length = 0;
+        break;
+      }
+    }
+  } catch (error) {
+    if (error.attempt) error.attempt.discarded = followUpQueue.length > 0;
+    if (error.code !== 'CODEX_RPC_REJECTED') uncertainTurn = true;
+    followUpQueue.length = 0;
+    followUpFailure = {
+      status: 'failed',
+      error: { message: error.code === 'CODEX_RPC_REJECTED'
+        ? 'Codex rejected a queued turn; remaining queued turns were not delivered'
+        : error.code === 'CODEX_START_CONFLICT' ? error.message
+          : 'Codex queued turn delivery is unknown; remaining queued turns were not delivered' },
+    };
+    if (error.attempt) {
+      error.attempt.handled = true;
+      if (error.attempt.late) finishLateAdmission(error.attempt, error.attempt.late.error, error.attempt.late.result);
+    }
+  } finally {
+    drainingFollowUp = false;
+  }
+}
+
 async function shutdown(except) {
   if (shutdownPromise) return shutdownPromise;
   closing = true;
+  followUpQueue.length = 0;
   shutdownPromise = (async () => {
     if (server?.listening) server.close();
     for (const connection of connections) if (connection !== except) connection.destroy();
@@ -145,29 +344,54 @@ async function handleClient(message) {
   if (closing) throw new Error('Codex managed session is closing');
   if (message.method === 'info') {
     const pending = currentId && [...approvals.values()].some(id => id === currentId || id === null);
-    return { ...row, status: pending ? 'blocked' : starting || currentId ? 'running' : 'idle' };
+    return { ...row, status: childClosed || followUpFailure ? 'failed' : pending ? 'blocked' : starting || currentId || drainingFollowUp || followUpQueue.length > 0 ? 'running' : 'idle' };
   }
   if (message.method === 'history') return { turns: [...turns.values()] };
   if (message.method === 'idle') {
-    const turn = turns.get(currentId ?? [...turns.keys()].at(-1)) ?? null;
+    const turn = followUpFailure ?? turns.get(currentId ?? [...turns.keys()].at(-1)) ?? null;
     const pending = currentId && [...approvals.values()].some(id => id === currentId || id === null);
-    return { active: starting || !!currentId, pending: !!pending, turn };
+    return { active: !followUpFailure && (starting || !!currentId || drainingFollowUp || followUpQueue.length > 0), pending: !!pending, turn };
   }
   if (message.method !== 'send') throw new Error('Unsupported Codex managed request');
+  if (childClosed) throw new Error('Codex app-server is no longer running');
   const text = message.params?.text;
   if (typeof text !== 'string' || !text.trim()) throw new Error('Message must not be empty');
-  if (starting || currentId) throw new Error('Codex session is busy');
-  starting = true;
+  if (message.params?.steer !== undefined && typeof message.params.steer !== 'boolean') throw new Error('Invalid steer option');
+  if (uncertainTurn || (followUpFailure && (starting || currentId || drainingFollowUp))) {
+    throw new Error(`${followUpFailure.error.message}; cannot queue while the turn is unresolved`);
+  }
+  if (starting || currentId || drainingFollowUp || followUpQueue.length > 0) {
+    if (message.params?.steer === true && followUpQueue.length < maxFollowUpQueue) {
+      followUpQueue.push(text);
+      return { queued: true };
+    }
+    throw new Error('Codex session is busy');
+  }
+  const previousFailure = followUpFailure;
+  followUpFailure = null;
   try {
-    const result = await nativeRequest('turn/start', { threadId, input: [{ type: 'text', text, text_elements: [] }] });
-    const turn = rememberTurn(result?.turn);
-    if (turn.status === 'inProgress') currentId = turn.id;
+    const turn = await startTurn(text);
     return { turnId: turn.id };
   } catch (error) {
-    if (error.code !== 'CODEX_RPC_REJECTED') error.deliveryUnknown = true;
+    if (error.attempt) error.attempt.discarded = followUpQueue.length > 0;
+    if (followUpQueue.length > 0) {
+      followUpQueue.length = 0;
+      followUpFailure = { status: 'failed', error: { message: error.code === 'CODEX_RPC_REJECTED'
+        ? 'Codex rejected the preceding turn; queued turns were not delivered'
+        : error.code === 'CODEX_START_CONFLICT' ? error.message : 'Codex preceding turn delivery is unknown; queued turns were not delivered' } };
+    } else if (!childClosed) {
+      followUpFailure = error.code === 'CODEX_RPC_REJECTED' ? previousFailure
+        : { status: 'failed', error: { message: error.code === 'CODEX_START_CONFLICT' ? error.message : 'Codex turn delivery is unknown' } };
+    }
+    if (error.code !== 'CODEX_RPC_REJECTED') {
+      uncertainTurn = true;
+      error.deliveryUnknown = true;
+    }
+    if (error.attempt) {
+      error.attempt.handled = true;
+      if (error.attempt.late) finishLateAdmission(error.attempt, error.attempt.late.error, error.attempt.late.result);
+    }
     throw error;
-  } finally {
-    starting = false;
   }
 }
 
@@ -211,7 +435,7 @@ try {
   threadId = thread.id;
   socketPath = join(managedDir(), `${threadId}.sock`);
   row = { id: `codex:${threadId}`, provider: 'codex', pid: child.pid, cwd: thread.cwd ?? process.cwd(), title: typeof thread.name === 'string' ? thread.name : null,
-    send: true, history: true, wait: true, close: true, historyMode: 'live', _threadId: threadId, _managed: true, _socket: socketPath, _protocolVersion: 2 };
+    send: true, history: true, wait: true, close: true, historyMode: 'live', _threadId: threadId, _managed: true, _socket: socketPath, _protocolVersion: 2, _steerQueue: true };
   server = net.createServer(accept);
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(socketPath, resolve); });
   await chmod(socketPath, 0o600);

@@ -254,9 +254,13 @@ For managed OMP, slash-leading prompts are forwarded unchanged, including
 /skill: prompts after the first turn. Execution depends on OMP RPC support and
 may differ from its TUI. For managed OMP, --steer sends a steering message while
 busy and starts a normal turn when idle. Native OMP TUI already steers messages.
-While a prompt is awaiting admission, --steer is rejected without delivery.
-Other providers do not yet support --steer. A session identity change invalidates the handle;
-use list to obtain the current ID. Submission does not wait for a reply or approve
+While an OMP prompt is awaiting admission, --steer is rejected without delivery.
+For managed Codex, --steer queues a follow-up while busy and starts a normal turn
+when idle. A queued message starts only after the current turn completes successfully;
+wait reports failure if a queued turn is rejected or its delivery is unknown.
+Shared Codex sessions and other providers do not support --steer.
+A session identity change invalidates the handle; use list to obtain the current ID.
+Submission does not wait for a reply or approve
 permission requests. Plugin-enabled native agy sessions deliver prompts via the
 verified terminal pane (staging multiline or long prompts to a private file);
 statusline-only native agy sessions do not support send.`,
@@ -273,8 +277,9 @@ send 使用提供方的消息投递通道，不根据文本推断意图，也不
 结果未知时先检查会话，不要自动重试。
 托管 OMP 的斜杠开头提示词原样转发，包括第一轮之后的 /skill: 提示词。
 能否执行取决于 OMP RPC 支持，可能与 TUI 不同。托管 OMP 使用 --steer 时，忙碌期间发送中途纠偏消息，
-空闲时启动正常轮次；原生 OMP TUI 本身就会纠偏。其他提供方暂不支持 --steer。
-首条消息等待准入回执时，--steer 会被拒绝且不会投递。
+空闲时启动正常轮次；原生 OMP TUI 本身就会纠偏。OMP 首条消息等待准入回执时，--steer 会被拒绝且不会投递。
+托管 Codex 忙碌时，--steer 将消息排队，在当前轮次成功结束后启动；空闲时启动正常轮次。
+排队消息被拒绝或投递结果未知时，wait 会报告失败。共享 Codex 会话及其他提供方不支持 --steer。
 会话身份变化会使句柄失效，请通过 list 获取当前 ID。投递不等待回复，也不会批准权限请求。
 安装 hook 插件的原生 agy 会话通过已校验的终端窗格投递消息（多行或长消息写入私有临时文件后引用）；仅启用状态行的原生 agy 会话不支持 send。`,
       examples: `# 先将 id 设为 list 或 start 返回的已有会话 ID。
