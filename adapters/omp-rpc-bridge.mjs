@@ -45,13 +45,14 @@ function needsInput(turn) {
 
 function rpc(type, fields = {}, id = randomUUID()) {
   if (stopped || !child?.stdin.writable) return Promise.reject(new Error('OMP RPC process unavailable'));
+  const isDelivery = type === 'prompt' || type === 'steer';
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       pending.delete(id);
-      const error = new Error(type === 'prompt' ? 'OMP prompt admission timed out; delivery status is unknown' : 'OMP RPC request timed out');
-      if (type === 'prompt') error.deliveryUnknown = true;
+      const error = new Error(isDelivery ? 'OMP prompt admission timed out; delivery status is unknown' : 'OMP RPC request timed out');
+      if (isDelivery) error.deliveryUnknown = true;
       reject(error);
-    }, type === 'prompt' ? 110000 : 15000);
+    }, isDelivery ? 110000 : 15000);
     pending.set(id, { type, resolve, reject, timer });
     child.stdin.write(JSON.stringify({ id, type, ...fields }) + '\n', error => {
       if (!error) return;
@@ -59,7 +60,7 @@ function rpc(type, fields = {}, id = randomUUID()) {
       if (entry) {
         clearTimeout(entry.timer); pending.delete(id);
         const failure = new Error('OMP RPC transport failed; delivery status may be unknown');
-        if (type === 'prompt') failure.deliveryUnknown = true;
+        if (isDelivery) failure.deliveryUnknown = true;
         entry.reject(failure);
       }
     });
@@ -222,12 +223,29 @@ async function handleRequest(req, socket) {
   if (req.op !== 'info' && req.id !== identity) throw new Error('OMP session identity changed');
   if (req.op === 'send') {
     if (typeof req.text !== 'string' || !req.text || Buffer.byteLength(req.text) > 512 * 1024) throw new Error('Invalid message');
+    if (req.steer !== undefined && typeof req.steer !== 'boolean') throw new Error('Invalid steer option');
+    if (req.steer === true) {
+      const state = await checkedState();
+      if (active || state.isSettled !== true) {
+        await rpc('steer', { message: req.text });
+        if (!active && latest?.result && ['failed', 'interrupted'].includes(latest.result.status)) latest = null;
+        return { steered: true, ...(active ? { turnId: active.id } : {}) };
+      }
+    }
     if (active) throw new Error('OMP session is busy');
     const turn = { id: randomUUID(), admitted: false, yielded: false, finalizing: false, done: false, result: null };
     active = turn;
     try {
       const state = await checkedState();
-      if (state.isSettled !== true) throw new Error('OMP session is busy');
+      if (state.isSettled !== true) {
+        if (req.steer === true) {
+          if (active === turn) active = null;
+          await rpc('steer', { message: req.text });
+          if (latest?.result && ['failed', 'interrupted'].includes(latest.result.status)) latest = null;
+          return { steered: true };
+        }
+        throw new Error('OMP session is busy');
+      }
       await rpc('prompt', { message: req.text }, turn.id);
       return { turnId: turn.id };
     } catch (error) {
@@ -316,8 +334,9 @@ try {
     stopped = true;
     for (const entry of pending.values()) {
       clearTimeout(entry.timer);
-      const error = new Error(entry.type === 'prompt' ? 'OMP RPC process exited; delivery status is unknown' : 'OMP RPC process exited');
-      if (entry.type === 'prompt') error.deliveryUnknown = true;
+      const isDelivery = entry.type === 'prompt' || entry.type === 'steer';
+      const error = new Error(isDelivery ? 'OMP RPC process exited; delivery status is unknown' : 'OMP RPC process exited');
+      if (isDelivery) error.deliveryUnknown = true;
       entry.reject(error);
     }
     pending.clear();
