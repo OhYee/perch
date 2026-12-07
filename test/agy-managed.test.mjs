@@ -1,14 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { spawn } from 'node:child_process';
-import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, rmdir, symlink, unlink, writeFile } from 'node:fs/promises';
+import { execFileSync, spawn } from 'node:child_process';
+import { chmod, copyFile, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, rmdir, symlink, unlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { close, historyManaged, listManaged, lookupBridge, managedDir, send, start, waitIdle } from '../adapters/agy-managed.mjs';
+import { createNativeAdapter, listNative, nativeReceiptDirectory } from '../adapters/agy-native.mjs';
+import { list } from '../adapters/agy.mjs';
 
 const cli = fileURLToPath(new URL('../cli.mjs', import.meta.url));
 const provider = await readFile(new URL('../fixtures/agy.mjs', import.meta.url), 'utf8');
@@ -676,4 +678,61 @@ test('AGY resume does not start a second ACP while a crashed owner still has a l
     await until(async () => (await f.trace()).some(m => m.orphan === 'released'));
     await unlink(row._socket).catch(error => { if (error.code !== 'ENOENT') throw error; });
   }
+});
+
+test('AGY list suppresses ACP hook observations for managed processes but keeps external processes', { skip: process.platform !== 'linux' }, async t => {
+  const f = await fixture(t);
+  const agy = join(dirname(f.cwd), 'bin', 'agy');
+  const actualAgy = join(f.home, 'agy-real');
+  await copyFile(process.execPath, actualAgy);
+  await writeFile(agy, `#!/bin/sh\nexec 3<&0\n'${actualAgy}' "$@" <&3 &\nwait "$!"\n`, { mode: 0o755 });
+  const oldExecutable = process.env.PERCH_AGY_EXECUTABLE;
+  process.env.PERCH_AGY_EXECUTABLE = actualAgy;
+  t.after(() => { if (oldExecutable === undefined) delete process.env.PERCH_AGY_EXECUTABLE; else process.env.PERCH_AGY_EXECUTABLE = oldExecutable; });
+  await writeFile(join(f.cwd, 'package.json'), '{"type":"module"}');
+  await writeFile(join(f.cwd, 'acp'), provider.replace('#!/usr/bin/env node', '')
+    .replace('const argv = process.argv.slice(2);', 'const argv = ["acp", ...process.argv.slice(2)];'));
+
+  const first = await f.start();
+  const second = await f.start();
+  const external = spawn(agy, ['acp', '--dangerously-skip-permissions'], { cwd: f.cwd, stdio: ['pipe', 'ignore', 'ignore'] });
+  let externalAgy;
+  t.after(() => { if (externalAgy && alive(externalAgy)) process.kill(externalAgy); external.kill(); });
+  const observedProviders = await until(async () => {
+    const trace = await f.trace();
+    const providers = [first.pid, second.pid, external.pid].map(pid => trace.find(event => event.ppid === pid)?.pid);
+    return providers.every(Boolean) ? providers : null;
+  });
+  externalAgy = observedProviders[2];
+  const receiptDirectory = nativeReceiptDirectory();
+  t.after(() => rm(receiptDirectory, { recursive: true, force: true }));
+  const boot = (await readFile('/proc/sys/kernel/random/boot_id', 'utf8')).trim();
+  const processes = new Map();
+  for (const pid of observedProviders) {
+    const stat = await readFile(`/proc/${pid}/stat`, 'utf8');
+    const fields = stat.slice(stat.lastIndexOf(') ') + 2).trim().split(/\s+/u);
+    const tty = execFileSync('/bin/ps', ['-p', String(pid), '-o', 'tty='], { encoding: 'utf8' }).trim();
+    processes.set(pid, { pid, ppid: Number(fields[1]), tty, birth: `${boot}:${fields[19]}:${fields[4]}`,
+      cwd: f.cwd, argv: [actualAgy, 'acp', '--dangerously-skip-permissions'], isAgy: true });
+  }
+  let caller;
+  const reporter = createNativeAdapter({
+    async inspectProcesses(pid) { return pid === undefined ? [...processes.values()] : [processes.get(pid)].filter(Boolean); },
+    async inspectHookSource() { return caller; },
+  });
+  const ids = ['aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'];
+  for (const [index, pid] of observedProviders.entries()) {
+    const id = ids[index];
+    caller = pid;
+    await reporter.recordNativeHook({ conversationId: id, hookEventName: 'SessionStart', cwd: f.cwd,
+      transcriptPath: join(f.home, '.gemini', 'antigravity-cli', 'brain', id, '.system_generated', 'logs', 'transcript_full.jsonl') });
+  }
+
+  const observed = await listNative();
+  assert.deepEqual(new Set(observed.filter(row => row._nativeSource === 'acp').map(row => row.pid)),
+    new Set(observedProviders));
+  const sessions = await list();
+  assert.ok(sessions.some(row => row.id === first.id));
+  assert.ok(sessions.some(row => row.id === second.id));
+  assert.deepEqual(sessions.filter(row => row._nativeSource === 'acp').map(row => row.pid), [externalAgy]);
 });

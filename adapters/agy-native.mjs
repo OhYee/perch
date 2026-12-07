@@ -23,11 +23,15 @@ const storageUnavailable = 'AGY status line callback refused: private report sto
 const hintOnly = 'AGY native sessions are report-only; use the original terminal';
 const uuid = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
 const conversationId = new RegExp(`^${uuid}$`, 'u');
-const nativeId = new RegExp(`^agy:native-([1-9]\\d{0,9})\\.([0-9a-f]{16})-${uuid}$`, 'u');
+const nativeId = new RegExp(`^agy:native-([1-9]\\d{0,9})\\.([0-9a-f]{16})-(${uuid})$`, 'u');
 const receiptName = /^pid-([1-9]\d{0,9})\.json$/u;
+const acpReceiptName = new RegExp(`^acp-([1-9]\\d{0,9})-(${uuid})\\.json$`, 'u');
 const reportLimit = 4096;
+// 文件系统时间戳可能按较粗的时钟更新；超出此余量仍视为无效收据。
+const receiptMtimeToleranceMs = 20;
 const inlineSendLimit = 4096;
 const transcriptLimit = 32 * 1024 * 1024;
+const metadataLimit = 8 * 1024 * 1024;
 const observeMs = 850;
 const statuses = new Set(['unknown', 'idle', 'running', 'blocked', 'failed']);
 const hookEvents = new Set(['SessionStart', 'PreInvocation', 'Stop']);
@@ -50,6 +54,13 @@ function interactiveArgs(argv) {
   return true;
 }
 
+function acp(row) {
+  return Number.isSafeInteger(row.pid) && row.pid > 0 && row.isAgy === true && typeof row.birth === 'string' && !!row.birth
+    && Array.isArray(row.argv) && row.argv[1] === 'acp';
+}
+
+function supported(row) { return interactive(row) || acp(row); }
+
 function onTTY(tty) { return !!tty && tty !== '?' && tty !== '??' && tty !== '-'; }
 
 function interactive(row) {
@@ -58,7 +69,7 @@ function interactive(row) {
 }
 
 async function command(file, argv) {
-  return (await exec(file, argv, { timeout: 1500, maxBuffer: 4 * 1024 * 1024, env: { ...process.env, LC_ALL: 'C' } })).stdout;
+  return (await exec(file, argv, { timeout: 1500, maxBuffer: 4 * 1024 * 1024, env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' } })).stdout;
 }
 
 async function selectedExecutable(name) {
@@ -72,15 +83,25 @@ async function selectedExecutable(name) {
 }
 
 async function installation() {
-  const path = await selectedExecutable('agy');
-  if (path) {
+  const selected = await selectedExecutable('agy');
+  const configured = process.env.PERCH_AGY_EXECUTABLE;
+  if (configured && !isAbsolute(configured)) return null;
+  const paths = [...new Set([selected, configured, join(resolve(homedir()), '.local', 'bin', 'agy')].filter(Boolean))];
+  const files = [];
+  const names = new Set();
+  for (const path of paths) {
     try {
       const exe = await realpath(path);
       const info = await stat(exe, { bigint: true });
-      if (info.isFile() && !(info.mode & 0o022n)) return { info, names: [...new Set([path, exe, 'agy'])].sort((a, b) => b.length - a.length) };
-    } catch { /* 无法确认 PATH 上选定的安装，不回退到其他副本。 */ }
+      // 包装脚本不能证明子进程身份；只按受信任文件的设备号和 inode 匹配进程映像。
+      if (!info.isFile() || (info.uid !== BigInt(uid) && info.uid !== 0n) || (info.mode & 0o022n)) continue;
+      files.push(info);
+      names.add(path);
+      names.add(exe);
+      if (path === selected) names.add('agy');
+    } catch { /* 不把缺失或无法验证的路径作为候选。 */ }
   }
-  return null;
+  return files.length ? { files, names: [...names].sort((a, b) => b.length - a.length) } : null;
 }
 
 function sameFile(a, b) { return a.dev === b.dev && a.ino === b.ino; }
@@ -92,13 +113,13 @@ export function macArgv(args, names) {
   return args === executable ? [executable] : [executable, ...args.slice(executable.length + 1).split(' ')];
 }
 
-async function macOsInfo(pids) {
+async function macOsInfo(pids, all = false) {
   const raw = await command('/bin/ps', ['-ww', '-p', pids.join(','), '-o', 'pid=,ppid=,uid=,pgid=,tpgid=,tty=,stat=,lstart=,args=']).catch(() => '');
   const rows = [];
   for (const line of raw.split('\n')) {
     const m = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(-?\d+)\s+(\S+)\s+(\S+)\s+([A-Za-z]{3} [A-Za-z]{3}\s+\d{1,2} \d\d:\d\d:\d\d \d{4})\s+(.+)$/u.exec(line);
-    if (!m || Number(m[3]) !== uid || m[4] !== m[5] || !onTTY(m[6]) || /^[TZ]/u.test(m[7])) continue;
-    rows.push({ pid: Number(m[1]), ppid: Number(m[2]), group: Number(m[4]), tty: m[6], birth: m[8], args: m[9] });
+    if (!m || Number(m[3]) !== uid || /^[TZ]/u.test(m[7]) || (!all && (m[4] !== m[5] || !onTTY(m[6])))) continue;
+    rows.push({ pid: Number(m[1]), ppid: Number(m[2]), group: Number(m[4]), foreground: m[4] === m[5], tty: m[6], birth: m[8], args: m[9] });
   }
   return rows;
 }
@@ -131,14 +152,17 @@ async function macFiles(pids) {
 }
 
 async function macProcesses(pids, install) {
-  const before = new Map((await macOsInfo(pids)).filter(row => interactiveArgs(macArgv(row.args, install.names))).map(row => [row.pid, row]));
+  const before = new Map((await macOsInfo(pids, true)).filter(row => {
+    const argv = macArgv(row.args, install.names);
+    return argv && (argv[1] === 'acp' || row.foreground && onTTY(row.tty) && interactiveArgs(argv));
+  }).map(row => [row.pid, row]));
   if (!before.size) return [];
   const files = await macFiles([...before.keys()]);
   if (!files.size) return [];
-  const after = await macOsInfo([...files.keys()]);
+  const after = await macOsInfo([...files.keys()], true);
   return after.flatMap(row => {
     const file = files.get(row.pid);
-    if (!file.exe || !sameFile(file.exe, install.info) || !sameMacProcess(row, before.get(row.pid))) return [];
+    if (!file?.exe || !install.files.some(info => sameFile(file.exe, info)) || !sameMacProcess(row, before.get(row.pid)) || row.foreground !== before.get(row.pid).foreground) return [];
     const { args, ...identity } = row;
     return [{ ...identity, argv: macArgv(args, install.names), isAgy: true, cwd: file.cwd && isAbsolute(file.cwd) ? file.cwd : null }];
   });
@@ -175,8 +199,8 @@ async function inspectStatusSource() {
 function linuxStat(text) {
   const fields = text.slice(text.lastIndexOf(') ') + 2).trim().split(/\s+/u);
   const [state, ppid, pgid, , tty, tpgid] = fields;
-  if (/^[TZ]/u.test(state) || tty === '0' || pgid !== tpgid || !/^\d+$/u.test(fields[19])) return null;
-  return { ppid: Number(ppid), tty, ticks: fields[19] };
+  if (/^[TZ]/u.test(state) || !/^\d+$/u.test(fields[19])) return null;
+  return { ppid: Number(ppid), tty, foreground: tty !== '0' && pgid === tpgid, ticks: fields[19] };
 }
 
 async function linuxProcess({ pid, tty }, boot, install) {
@@ -189,12 +213,12 @@ async function linuxProcess({ pid, tty }, boot, install) {
       readFile(join(dir, 'cmdline'), 'utf8'),
       readlink(join(dir, 'cwd')).catch(() => null),
     ]);
-    if (!sameFile(exe, install.info) || !raw.endsWith('\0')) return null;
+    if (!install.files.some(info => sameFile(exe, info)) || !raw.endsWith('\0')) return null;
     const argv = raw.slice(0, -1).split('\0');
-    if (!interactiveArgs(argv)) return null;
+    if (argv[1] !== 'acp' && (!before.foreground || !interactiveArgs(argv))) return null;
     const after = linuxStat(await readFile(join(dir, 'stat'), 'utf8'));
     const currentExe = await stat(join(dir, 'exe'), { bigint: true });
-    if (!after || after.ticks !== before.ticks || after.tty !== before.tty || after.ppid !== before.ppid || !sameFile(exe, currentExe)) return null;
+    if (!after || after.ticks !== before.ticks || after.tty !== before.tty || after.ppid !== before.ppid || after.foreground !== before.foreground || !sameFile(exe, currentExe)) return null;
     return { pid, ppid: after.ppid, tty, birth: `${boot}:${after.ticks}:${after.tty}`, argv, isAgy: true, cwd: cwd && isAbsolute(cwd) ? cwd : null };
   } catch { return null; }
 }
@@ -204,18 +228,33 @@ async function inspectProcesses(pid) {
   if (!install) return [];
   if (process.platform === 'darwin' && pid !== undefined) return macProcesses([pid], install);
   const candidates = pid !== undefined ? [] : (await processes().catch(() => []))
-    .filter(row => onTTY(row.tty) && macArgv(row.args, install.names));
+    .filter(row => macArgv(row.args, install.names));
   if (process.platform === 'darwin') return candidates.length ? macProcesses(candidates.map(row => row.pid), install) : [];
   if (process.platform === 'linux') {
     const boot = (await readFile('/proc/sys/kernel/random/boot_id', 'utf8').catch(() => '')).trim();
     if (!boot) return [];
     if (pid !== undefined) {
       const tty = (await command('/bin/ps', ['-p', String(pid), '-o', 'tty=']).catch(() => '')).trim();
-      if (!onTTY(tty)) return [];
+      if (!tty) return [];
       const row = await linuxProcess({ pid, tty }, boot, install);
       return row ? [row] : [];
     }
-    return (await Promise.all(candidates.map(row => linuxProcess(row, boot, install)))).filter(Boolean);
+    // argv[0] 可能是任意符号链接；收据只提供候选 PID，仍须完整核实实际映像与代际。
+    const known = new Set(candidates.map(row => row.pid));
+    const extra = [];
+    try {
+      const directory = nativeReceiptDirectory();
+      await privateReceiptDirectory(directory);
+      for (const name of await readdir(directory)) {
+        const reported = pidFrom(acpReceiptName.exec(name));
+        if (reported !== undefined && !known.has(reported)) { known.add(reported); extra.push(reported); }
+      }
+    } catch { /* 没有可信收据目录时仅检查进程快照。 */ }
+    const reportedRows = await Promise.all(extra.map(async candidate => {
+      const tty = (await command('/bin/ps', ['-p', String(candidate), '-o', 'tty=']).catch(() => '')).trim();
+      return tty ? linuxProcess({ pid: candidate, tty }, boot, install) : null;
+    }));
+    return [...await Promise.all(candidates.map(row => linuxProcess(row, boot, install))), ...reportedRows].filter(Boolean);
   }
   return [];
 }
@@ -245,12 +284,49 @@ async function privateReceiptDirectory(path) {
   return file;
 }
 
-function privateReceipt(file) {
-  return file.isFile() && file.uid === uid && file.nlink === 1 && (file.mode & 0o7777) === 0o600 && file.size > 0 && file.size < reportLimit;
+function privateReceipt(file, bounded = true) {
+  return file.isFile() && file.uid === uid && file.nlink === 1 && (file.mode & 0o7777) === 0o600 && (!bounded || file.size > 0 && file.size < reportLimit);
 }
 
 function safeTitle(value) {
   return typeof value === 'string' && value.length <= 256 && value.trim() && !/[\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]/u.test(value) ? value : null;
+}
+
+async function acpMetadataTitles(claims) {
+  if (!claims.some(({ report }) => !safeTitle(report.title))) return new Map();
+  const home = resolve(homedir());
+  const directories = [home, join(home, '.gemini'), join(home, '.gemini', 'antigravity-cli'), join(home, '.gemini', 'antigravity-cli', 'cache')];
+  const path = join(directories.at(-1), 'conversation_metadata.json');
+  const trustedDirectory = info => info.isDirectory() && info.uid === uid && !(info.mode & 0o022);
+  const trustedFile = info => info.isFile() && info.uid === uid && info.nlink === 1 && !(info.mode & 0o022) && info.size > 0 && info.size <= metadataLimit;
+  try {
+    const before = await Promise.all(directories.map(path => lstat(path)));
+    if (!before.every(trustedDirectory)) return new Map();
+    const original = await lstat(path);
+    if (!trustedFile(original)) return new Map();
+    const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const info = await file.stat();
+      if (!trustedFile(info) || !sameFile(original, info) || original.size !== info.size) return new Map();
+      const buffer = Buffer.allocUnsafe(info.size + 1);
+      const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
+      if (bytesRead !== info.size) return new Map();
+      const after = await Promise.all(directories.map(path => lstat(path)));
+      const latest = await file.stat();
+      if (!after.every((info, i) => trustedDirectory(info) && sameFile(before[i], info))
+        || !trustedFile(latest) || latest.size !== info.size || latest.mtimeMs !== info.mtimeMs || latest.ctimeMs !== info.ctimeMs) return new Map();
+      const conversations = JSON.parse(buffer.toString('utf8', 0, bytesRead))?.conversations;
+      const titles = new Map();
+      for (const { report } of claims) {
+        const id = report.conversation;
+        if (!conversationId.test(id) || !Object.hasOwn(conversations ?? {}, id)) continue;
+        const summary = conversations[id]?.summary;
+        const title = summary?.ID === id ? safeTitle(summary.Title) : null;
+        if (title) titles.set(id, title);
+      }
+      return titles;
+    } finally { await file.close(); }
+  } catch { return new Map(); }
 }
 
 async function parentPid(pid) {
@@ -273,11 +349,31 @@ async function parentPid(pid) {
   return 0;
 }
 
+export async function isManagedAcp(session, managedPid, bridgePid) {
+  const handle = nativeId.exec(session?.id ?? '');
+  if (session?._nativeSource !== 'acp' || !handle || Number(handle[1]) !== session.pid) return false;
+  const verified = async () => {
+    const row = (await inspectProcesses(session.pid)).find(item => item.pid === session.pid && acp(item));
+    return row && generation(row) === handle[2];
+  };
+  if (!await verified()) return false;
+  let current = session.pid;
+  for (let hop = 0; hop < 32 && current > 1; hop++) {
+    const parent = await parentPid(current);
+    if (current === managedPid) return parent === bridgePid && !!await verified();
+    if (!parent || parent === bridgePid) return false;
+    // 另一个 agy ACP 是独立的嵌套会话，不能因同属托管进程树而隐藏。
+    if (parent !== managedPid && (await inspectProcesses(parent)).some(acp)) return false;
+    current = parent;
+  }
+  return false;
+}
+
 async function inspectHookSourceWith(inspect) {
   let candidate = process.ppid;
   for (let hop = 0; hop < 4 && candidate > 1; hop++) {
     const rows = await inspect(candidate).catch(() => []);
-    const match = rows.find(row => interactive(row) && row.pid === candidate);
+    const match = rows.find(row => supported(row) && row.pid === candidate);
     if (match) return match;
     candidate = await parentPid(candidate);
   }
@@ -344,7 +440,7 @@ async function hookReportFrom(input, row, observedAt) {
   const id = input?.conversationId;
   const transcriptPath = validTranscriptPath(id, input?.transcriptPath);
   const event = input?.hookEventName;
-  const cwdOk = row.cwd && await sameDirectory(input?.cwd, row.cwd);
+  const cwdOk = acp(row) ? typeof input?.cwd === 'string' && isAbsolute(input.cwd) : row.cwd && await sameDirectory(input?.cwd, row.cwd);
   const valid = transcriptPath !== null && hookEvents.has(event) && cwdOk;
   const hasPendingTurn = event === 'SessionStart' && typeof input?.lastUserInput === 'string' && input.lastUserInput.trim().length > 0;
   const status = !valid ? 'unknown'
@@ -358,6 +454,7 @@ async function hookReportFrom(input, row, observedAt) {
     generation: generation(row),
     tty: row.tty,
     observedAt,
+    cwd: valid && acp(row) ? input.cwd : undefined,
     conversation: valid ? id : null,
     transcriptPath: valid ? transcriptPath : null,
     title: valid ? safeTitle(input?.conversationTitle) : null,
@@ -366,9 +463,9 @@ async function hookReportFrom(input, row, observedAt) {
   };
 }
 
-async function readReceipt(directory, pid) {
+async function readReceipt(directory, pid, conversation = null) {
   try {
-    const path = join(directory, `pid-${pid}.json`);
+    const path = join(directory, conversation ? `acp-${pid}-${conversation}.json` : `pid-${pid}.json`);
     const before = await lstat(path);
     if (!privateReceipt(before)) return null;
     const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -383,9 +480,11 @@ async function readReceipt(directory, pid) {
       if (report?.version !== 1 || report.pid !== pid || typeof report.tty !== 'string'
         || !['statusline', 'hook'].includes(source)
         || typeof report.generation !== 'string' || !/^[0-9a-f]{16}$/u.test(report.generation)
-        || !Number.isSafeInteger(report.observedAt) || report.observedAt > Date.now() || report.observedAt > Math.ceil(info.mtimeMs)
+        || !Number.isSafeInteger(report.observedAt) || report.observedAt > Date.now() || report.observedAt > Math.ceil(info.mtimeMs) + receiptMtimeToleranceMs
         || (report.conversation !== null && (typeof report.conversation !== 'string' || !conversationId.test(report.conversation)))
         || !statuses.has(report.status)) return null;
+      if (conversation && (source !== 'hook' || report.conversation !== null && report.conversation !== conversation)) return null;
+      if (conversation && report.conversation !== null && (typeof report.cwd !== 'string' || !isAbsolute(report.cwd))) return null;
       if (source === 'hook') {
         if (report.conversation !== null && !validTranscriptPath(report.conversation, report.transcriptPath)) return null;
         if (report.turnSeq !== undefined && (!Number.isSafeInteger(report.turnSeq) || report.turnSeq < 0)) return null;
@@ -417,19 +516,19 @@ async function lockReceipts(directory) {
   } catch (error) { lock.close(); throw error; }
 }
 
-async function writeReceipt(report) {
+async function writeReceipt(report, conversation = null) {
   const { _event, ...incoming } = report;
   let next = incoming;
   const directory = nativeReceiptDirectory();
   const temporary = join(directory, `.report-${randomUUID()}`);
-  const path = join(directory, `pid-${next.pid}.json`);
+  const path = join(directory, conversation ? `acp-${next.pid}-${conversation}.json` : `pid-${next.pid}.json`);
   try { await mkdir(directory, { mode: 0o700 }); } catch (error) { if (error.code !== 'EEXIST') throw error; }
   const original = await privateReceiptDirectory(directory);
   const lock = await lockReceipts(directory);
   try {
     const existing = await lstat(path).catch(error => { if (error.code !== 'ENOENT') throw error; });
-    if (existing && !privateReceipt(existing)) throw new Error(storageUnavailable);
-    const previous = existing && await readReceipt(directory, next.pid);
+    if (existing && !privateReceipt(existing, false)) throw new Error(storageUnavailable);
+    const previous = existing && await readReceipt(directory, next.pid, conversation);
     if (previous?.observedAt > next.observedAt) return undefined;
     if (previous?.generation === next.generation) {
       if (previous.observedAt === next.observedAt && previous.conversation !== next.conversation) {
@@ -454,10 +553,17 @@ async function writeReceipt(report) {
         status: next.status === 'blocked' ? 'blocked' : previous.status,
       };
     }
+    let serialized = JSON.stringify(next);
+    if (Buffer.byteLength(serialized) >= reportLimit) {
+      // 超限报告写入有界撤销记录，避免旧身份持续有效或产生无法覆盖的收据。
+      next = { ...next, cwd: undefined, conversation: null, transcriptPath: null, title: null, status: 'unknown', turnSeq: 0 };
+      serialized = JSON.stringify(next);
+      if (Buffer.byteLength(serialized) >= reportLimit) throw new Error(storageUnavailable);
+    }
     const file = await open(temporary, 'wx', 0o600);
     try {
       await file.chmod(0o600);
-      await file.writeFile(JSON.stringify(next));
+      await file.writeFile(serialized);
     } finally { await file.close(); }
     if (!sameFile(original, await privateReceiptDirectory(directory))) throw new Error(storageUnavailable);
     await rename(temporary, path);
@@ -490,6 +596,14 @@ async function stageNativePrompt(text) {
 }
 
 function sessionRow(row, report) {
+  if (acp(row)) {
+    return {
+      ...processRow(row), id: `agy:native-${row.pid}.${report.generation}-${report.conversation}`, kind: 'session',
+      _agy: 'native', _nativeSource: 'acp', cwd: report.cwd,
+      title: safeTitle(report.title), status: 'unknown',
+      sendReason: 'AGY ACP hook identity is unverified; session closure is not observable',
+    };
+  }
   if (report.source === 'hook') {
     return {
       ...processRow(row),
@@ -518,13 +632,14 @@ export function createNativeAdapter({
   inspectStatusSource: verifySource = inspectStatusSource,
   inspectHookSource: verifyHookSource,
   sendInput = sendTerminalInput,
+  readAcpMetadataTitles = acpMetadataTitles,
   confirmTurnMs = 500,
 } = {}) {
   const canObserveStatus = process.platform === 'darwin' || verifySource !== inspectStatusSource;
   const resolveHookSource = verifyHookSource ?? (() => inspectHookSourceWith(inspect));
 
   async function currentRows(pid) {
-    const rows = (await inspect(pid)).filter(row => interactive(row) && (pid === undefined || row.pid === pid));
+    const rows = (await inspect(pid)).filter(row => supported(row) && (pid === undefined || row.pid === pid));
     return new Map(rows.map(row => [row.pid, row]));
   }
 
@@ -583,6 +698,76 @@ export function createNativeAdapter({
     } catch { return new Map(); }
   }
 
+  async function acpReports() {
+    const directory = nativeReceiptDirectory();
+    try {
+      const original = await privateReceiptDirectory(directory);
+      const names = await readdir(directory);
+      const watched = names.filter(name => receiptName.test(name) || acpReceiptName.test(name)).sort();
+      if (!watched.some(name => acpReceiptName.test(name))) return { sessions: [], watched: null };
+      const stamps = new Map(await Promise.all(watched.map(async name => {
+        const info = await lstat(join(directory, name));
+        return [name, `${info.dev}:${info.ino}:${info.size}:${info.mtimeMs}:${info.ctimeMs}`];
+      })));
+      const claims = [];
+      const owners = new Map();
+      for (const name of names) {
+        const match = acpReceiptName.exec(name) ?? receiptName.exec(name);
+        const pid = pidFrom(match);
+        if (pid === undefined) continue;
+        const conversation = match[2] ?? null;
+        const report = await readReceipt(directory, pid, conversation);
+        if (!report?.conversation) continue;
+        if (!owners.has(pid)) owners.set(pid, (await currentRows(pid)).get(pid));
+        const owner = owners.get(pid);
+        if (!owner || !ownsReport(report, owner) || (conversation ? !acp(owner) : !interactive(owner))) continue;
+        claims.push({ report, owner, isAcp: !!conversation });
+      }
+      // 收据枚举期间进程可能退出或 PID 被复用，发布前重新核对身份和报告。
+      const fresh = [];
+      for (const claim of claims) {
+        const owner = (await currentRows(claim.owner.pid)).get(claim.owner.pid);
+        const report = await readReceipt(directory, claim.owner.pid, claim.isAcp ? claim.report.conversation : null);
+        if (owner && ownsReport(report, owner) && generation(owner) === generation(claim.owner)
+          && report.conversation === claim.report.conversation && report.observedAt >= claim.report.observedAt
+          && (claim.isAcp ? acp(owner) : interactive(owner))) fresh.push({ ...claim, owner, report });
+      }
+      if (!sameFile(original, await privateReceiptDirectory(directory))) return { sessions: [], watched: null };
+      const tuiCounts = new Map();
+      for (const { report, isAcp } of fresh) if (!isAcp) tuiCounts.set(report.conversation, (tuiCounts.get(report.conversation) ?? 0) + 1);
+      const tui = new Set(tuiCounts.keys());
+      const counts = new Map();
+      for (const { report, isAcp } of fresh) if (isAcp) counts.set(report.conversation, (counts.get(report.conversation) ?? 0) + 1);
+      return { sessions: fresh.filter(claim => claim.isAcp && !tui.has(claim.report.conversation) && counts.get(claim.report.conversation) === 1),
+        tuiConflicts: new Set([...tuiCounts].filter(([, count]) => count > 1).map(([id]) => id)), watched, stamps, original };
+    } catch { return { sessions: [], watched: null }; }
+  }
+
+  async function stableClaims(claims, reports) {
+    if (!claims.watched) return { tui: true, acp: false };
+    const directory = nativeReceiptDirectory();
+    let lock;
+    try {
+      lock = await lockReceipts(directory);
+      if (!sameFile(claims.original, await privateReceiptDirectory(directory))) return { tui: false, acp: false };
+      const now = (await readdir(directory)).filter(name => receiptName.test(name) || acpReceiptName.test(name)).sort();
+      let tui = true, acpStable = true;
+      for (const name of new Set([...claims.watched, ...now])) {
+        const info = await lstat(join(directory, name)).catch(() => null);
+        const stamp = info && `${info.dev}:${info.ino}:${info.size}:${info.mtimeMs}:${info.ctimeMs}`;
+        if (stamp === claims.stamps.get(name)) continue;
+        acpStable = false;
+        if (receiptName.test(name)) tui = false;
+      }
+      for (const [pid, report] of reports) {
+        const latest = await readReceipt(directory, pid);
+        if (JSON.stringify(latest) !== JSON.stringify(report)) { tui = false; break; }
+      }
+      return { tui, acp: tui && acpStable };
+    } catch { return { tui: false, acp: false }; }
+    finally { lock?.close(); }
+  }
+
   async function lookupNative(id) {
     const since = Date.now();
     const native = nativeId.exec(id);
@@ -590,10 +775,20 @@ export function createNativeAdapter({
     if (pid === undefined) return undefined;
     const rows = await currentRows(pid);
     const row = rows.get(pid);
-    if (!row || !native) return row && processRow(row);
+    if (!row || !native) return row && !acp(row) ? processRow(row) : undefined;
     if (native[2] !== generation(row)) return undefined;
-    const report = (await reportsFor(rows, since, pid)).get(pid);
-    if (!report || !rows.has(pid)) return undefined;
+    const reports = acp(row) ? new Map() : await reportsFor(rows, since, pid);
+    const acpClaims = await acpReports();
+    const candidate = acp(row) && acpClaims.sessions.find(item => item.owner.pid === pid && item.report.conversation === native[3]);
+    const titles = candidate ? await readAcpMetadataTitles([candidate]) : new Map();
+    const owner = candidate && (await currentRows(pid)).get(pid);
+    const stable = await stableClaims(acpClaims, reports);
+    if (acp(row)) {
+      if (!stable.acp || !candidate || !owner || !acp(owner) || !ownsReport(candidate.report, owner) || generation(owner) !== native[2]) return undefined;
+      return sessionRow(owner, { ...candidate.report, title: safeTitle(candidate.report.title) ?? titles.get(candidate.report.conversation) ?? null });
+    }
+    const report = reports.get(pid);
+    if (!report || !rows.has(pid) || !stable.tui || acpClaims.tuiConflicts?.has(report.conversation)) return undefined;
     const session = sessionRow(rows.get(pid), report);
     return session.id === id ? session : undefined;
   }
@@ -603,8 +798,21 @@ export function createNativeAdapter({
       const since = Date.now();
       const rows = await currentRows();
       if (!rows.size) return [];
-      const reports = await reportsFor(rows, since);
-      return [...rows.values()].map(row => reports.has(row.pid) ? sessionRow(row, reports.get(row.pid)) : processRow(row));
+      const tuiRows = new Map([...rows].filter(([, row]) => !acp(row)));
+      const reports = await reportsFor(tuiRows, since);
+      const claims = await acpReports();
+      const titles = await readAcpMetadataTitles(claims.sessions);
+      const owners = claims.sessions.length ? await currentRows() : new Map();
+      const stable = await stableClaims(claims, reports);
+      const tui = [...tuiRows.values()].map(row => {
+        const report = reports.get(row.pid);
+        return report && stable.tui && !claims.tuiConflicts?.has(report.conversation) ? sessionRow(row, report) : processRow(row);
+      });
+      const acpSessions = stable.acp ? claims.sessions.filter(({ owner, report }) => {
+        const current = owners.get(owner.pid);
+        return current && acp(current) && ownsReport(report, current) && generation(current) === generation(owner);
+      }).map(claim => ({ ...claim, owner: owners.get(claim.owner.pid) })) : [];
+      return [...tui, ...acpSessions.map(({ owner, report }) => sessionRow(owner, { ...report, title: safeTitle(report.title) ?? titles.get(report.conversation) ?? null }))];
     },
     lookupNative,
     async recordNativeStatus(input) {
@@ -613,7 +821,7 @@ export function createNativeAdapter({
       const pid = typeof source === 'number' ? source : source?.pid;
       if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 2147483647) throw new Error(callbackRefused);
       const row = (await currentRows(pid).catch(() => null))?.get(pid);
-      if (!row || (typeof source === 'object' && (source.birth !== row.birth || source.tty !== row.tty || source.group !== row.group || source.ppid !== row.ppid))) throw new Error(callbackRefused);
+      if (!row || !interactive(row) || (typeof source === 'object' && (source.birth !== row.birth || source.tty !== row.tty || source.group !== row.group || source.ppid !== row.ppid))) throw new Error(callbackRefused);
       const report = reportFrom(input, row, observedAt);
       let conversation;
       try { conversation = await writeReceipt(report); } catch { throw new Error(storageUnavailable); }
@@ -628,8 +836,10 @@ export function createNativeAdapter({
       if (!row || (typeof source === 'object' && (source.birth !== row.birth || source.tty !== row.tty || source.ppid !== row.ppid))) throw new Error(hookCallbackRefused);
       const report = await hookReportFrom(input, row, observedAt);
       let conversation;
-      try { conversation = await writeReceipt(report); } catch { throw new Error(storageUnavailable); }
-      return { conversation: conversation ?? null, status: report.status };
+      const claim = acp(row) && conversationId.test(input?.conversationId ?? '') ? input.conversationId : null;
+      if (acp(row) && !claim) return { conversation: null, status: 'unknown' };
+      try { conversation = await writeReceipt(report, claim); } catch { throw new Error(storageUnavailable); }
+      return { conversation: conversation ?? null, status: conversation ? report.status : 'unknown' };
     },
     async historyNative(session, limit = 20) {
       if (limit !== Infinity && (!Number.isSafeInteger(limit) || limit < 1)) throw new Error('Invalid history limit');
