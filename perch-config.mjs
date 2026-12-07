@@ -1,5 +1,9 @@
+import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { isAbsolute, join, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const MAX_PROMPT_FILE_BYTES = 256 * 1024;
 
 /** @param {string} raw @returns {string} */
 function stripInlineComment(raw) {
@@ -320,4 +324,166 @@ export function parseYaml(source) {
 
   if (!tokenizeYaml(source).length) return {};
   return parseNode(0, 0).value;
+}
+
+/** @param {string} entry @returns {boolean} */
+function isExplicitFilePath(entry) {
+  if (!entry || /[\r\n]/.test(entry)) return false;
+  if (entry.startsWith('~/') || entry.startsWith('./') || entry.startsWith('../') || entry.startsWith('file://')) {
+    return true;
+  }
+  if (entry.startsWith('/') && !/\s/.test(entry)) {
+    return true;
+  }
+  return !/\s/.test(entry) && /\.(?:md|txt|prompt)$/i.test(entry);
+}
+
+/** @param {string} rawPath @param {string} baseDir @param {NodeJS.ProcessEnv} env @returns {string} */
+function expandPath(rawPath, baseDir, env) {
+  if (rawPath.startsWith('file://')) {
+    try { return fileURLToPath(rawPath); } catch { /* fall through */ }
+  }
+  const home = env.HOME ? resolve(env.HOME) : resolve(homedir());
+  if (rawPath === '~') return home;
+  if (rawPath.startsWith('~/')) return join(home, rawPath.slice(2));
+  return isAbsolute(rawPath) ? rawPath : resolve(baseDir, rawPath);
+}
+
+/** @param {string} text @returns {string} */
+function stripMarkdownFrontmatter(text) {
+  const match = /^---\r?\n[\s\S]*?\r?\n---\r?\n?/.exec(text);
+  return match ? text.slice(match[0].length).trim() : text.trim();
+}
+
+/** @param {string} filePath @param {string} baseDir @returns {boolean} */
+function isWithinDir(filePath, baseDir) {
+  try {
+    const realBase = realpathSync(baseDir);
+    const realFile = realpathSync(filePath);
+    return realFile === realBase || realFile.startsWith(`${realBase}${sep}`);
+  } catch {
+    return false;
+  }
+}
+
+/** @param {import('./perch-config.ts').PerchPromptCandidate} candidate @param {NodeJS.ProcessEnv} env @param {string[]} warnings @returns {string[]} */
+function resolvePromptEntries(candidate, env, warnings) {
+  const resolved = [];
+  for (const item of candidate.entries) {
+    const entry = item.value;
+    const treatAsFile = item.kind === 'file' || isExplicitFilePath(entry);
+    if (!treatAsFile) {
+      const text = entry.trim();
+      if (text) resolved.push(text);
+      continue;
+    }
+    const filePath = expandPath(entry, candidate.baseDir, env);
+    try {
+      if (candidate.scope === 'project') {
+        const linfo = lstatSync(filePath);
+        if (linfo.isSymbolicLink() || !linfo.isFile()) {
+          warnings.push(`Perch project prompt path must be a regular non-symlink file inside the project: ${entry}`);
+          continue;
+        }
+        if (!isWithinDir(filePath, candidate.baseDir)) {
+          warnings.push(`Perch project prompt path cannot escape project root: ${entry}`);
+          continue;
+        }
+      }
+      const info = statSync(filePath);
+      if (!info.isFile()) {
+        warnings.push(`Perch prompt path is not a regular file: ${entry}`);
+        continue;
+      }
+      if (info.size > MAX_PROMPT_FILE_BYTES) {
+        warnings.push(`Perch prompt file exceeds 256 KiB limit: ${entry}`);
+        continue;
+      }
+      const body = stripMarkdownFrontmatter(readFileSync(filePath, 'utf8'));
+      if (body) resolved.push(body);
+    } catch {
+      warnings.push(`Perch prompt file not found or unreadable: ${entry}`);
+    }
+  }
+  return resolved;
+}
+
+/** @param {Record<string, import('./perch-config.ts').PerchRoleConfig>} roles @returns {string} */
+export function renderRolesTable(roles) {
+  const entries = Object.values(roles);
+  if (!entries.length) return '';
+  const rows = [
+    '| `role` | 名称 | Provider | Model | 写权限 | 能力与约束 |',
+    '| --- | --- | --- | --- | --- | --- |',
+  ];
+  for (const role of entries) {
+    const label = role.label ?? role.name;
+    const write = role.write === false ? '只读' : role.write === true ? '可写' : '默认';
+    const desc = [role.capabilities, role.constraints, role.reviewMode ? `自动评审（${role.reviewMode}）：其建议会以 [Perch review: ${role.name}] 到达` : undefined].filter(Boolean).join('；') || '—';
+    rows.push(`| \`${role.name}\` | ${label} | \`${role.provider}\` | \`${role.model ?? 'default'}\` | ${write} | ${desc.replaceAll('|', '\\|')} |`);
+  }
+  return rows.join('\n');
+}
+
+/** @param {import('./perch-config.ts').PerchModeConfig} config @param {string} roleTable @returns {string} */
+function buildMinimalDefaultPrompt(config, roleTable) {
+  const sections = [
+    '# Perch Mode\n'
+    + 'You are the orchestrator. Code editing, searching, and shell execution tools are restricted here by default — whenever you need to search code, edit files, run commands, or run tests, dispatch a `perch` worker (`perch({ op: "start", role: "...", name: "<short-name>", prompt: "..." })`).\n'
+    + '- **Reuse workers for continuity**: to follow up on the same task, call `perch({ op: "send", id: "<name or id>", text: "..." })`; if that worker has stopped or been closed, Perch resumes its conversation automatically.\n'
+    + '- **Stay non-blocking**: after dispatching, summarize briefly and end your turn to wait for `[Perch async update]` callbacks.',
+  ];
+  if (roleTable) {
+    sections.push('## Worker Roles (`perch op=start` with `role`)\n\n' + roleTable);
+  }
+  if (config.board.enabled) {
+    sections.push('## Session Board\nUse the `board` tool to track work items, acceptance criteria, handoffs, and decisions (UI via `/board`).');
+  }
+  return sections.join('\n\n');
+}
+
+/**
+ * @param {import('./perch-config.ts').PerchModeConfig} config
+ * @param {{ cwd?: string; env?: NodeJS.ProcessEnv }} options
+ * @returns {{ prompt: string; warnings: string[] }}
+ */
+export function renderPerchSystemPromptWithWarnings(config, options = {}) {
+  const env = options.env ?? process.env;
+  const warnings = [];
+  const roleTable = renderRolesTable(config.roles);
+
+  let overrideParts = [];
+  for (const candidate of config.systemPromptCandidates) {
+    const parts = resolvePromptEntries(candidate, env, warnings);
+    if (parts.length) {
+      overrideParts = parts;
+      break;
+    }
+  }
+
+  const sections = [];
+  if (overrideParts.length) {
+    const hasRolesPlaceholder = overrideParts.some(part => part.includes('{{roles}}'));
+    const expanded = overrideParts.map(part => part.replaceAll('{{roles}}', roleTable));
+    sections.push(...expanded);
+    if (roleTable && !hasRolesPlaceholder) {
+      sections.push('## Worker Roles (`perch op=start` with `role`)\n\n' + roleTable);
+    }
+  } else {
+    sections.push(buildMinimalDefaultPrompt(config, roleTable));
+  }
+
+  for (const layer of config.appendPromptLayers) {
+    const parts = resolvePromptEntries(layer, env, warnings);
+    for (const part of parts) {
+      sections.push(part.replaceAll('{{roles}}', roleTable));
+    }
+  }
+
+  return { prompt: sections.join('\n\n'), warnings };
+}
+
+/** @param {import('./perch-config.ts').PerchModeConfig} config @param {{ cwd?: string; env?: NodeJS.ProcessEnv }} options @returns {string} */
+export function renderPerchSystemPrompt(config, options = {}) {
+  return renderPerchSystemPromptWithWarnings(config, options).prompt;
 }
