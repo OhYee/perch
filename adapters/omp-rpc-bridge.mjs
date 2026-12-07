@@ -20,6 +20,7 @@ let child, server, socketPath, identity, sessionId, sessionFile;
 let ready = false, stopped = false, invalid = false, active = null, latest = null;
 let chunked = null;
 const pending = new Map();
+const pendingSteers = new Set();
 const decoder = new TextDecoder('utf-8', { fatal: true });
 
 function failStartup(message) {
@@ -53,6 +54,7 @@ function rpc(type, fields = {}, id = randomUUID()) {
       if (isDelivery) error.deliveryUnknown = true;
       reject(error);
     }, isDelivery ? 110000 : 15000);
+    if (type === 'steer') pendingSteers.add(id);
     pending.set(id, { type, resolve, reject, timer });
     child.stdin.write(JSON.stringify({ id, type, ...fields }) + '\n', error => {
       if (!error) return;
@@ -117,6 +119,8 @@ function acceptFrame(frame) {
     return;
   }
   if (frame.type === 'response') {
+    // 超时或写失败后仍须等待迟到回执，不能据此认定消息未投递。
+    if (frame.command === 'steer' && typeof frame.success === 'boolean') pendingSteers.delete(frame.id);
     const entry = pending.get(frame.id);
     const turn = active?.id === frame.id ? active : null;
     if (entry && entry.type === frame.command) {
@@ -193,7 +197,7 @@ async function initialize() {
 }
 
 function liveStatus(state) {
-  if (active || state.isSettled === false) return 'running';
+  if (active || pendingSteers.size || state.isSettled === false) return 'running';
   return state.isSettled === true ? 'idle' : 'unknown';
 }
 
@@ -207,7 +211,7 @@ async function waitForIdle(timeoutMs, socket) {
     const state = await checkedState();
     if (socket.destroyed) return null;
     if (active?.result?.status === 'needs_input') return { status: 'needs_input' };
-    if (!active && state.isSettled === true) {
+    if (!active && pendingSteers.size === 0 && state.isSettled === true) {
       if (latest?.result && ['failed', 'interrupted'].includes(latest.result.status)) {
         return { status: latest.result.status, ...(latest.result.error ? { error: latest.result.error } : {}) };
       }
@@ -226,9 +230,10 @@ async function handleRequest(req, socket) {
     if (req.steer !== undefined && typeof req.steer !== 'boolean') throw new Error('Invalid steer option');
     if (req.steer === true) {
       const state = await checkedState();
+      // 首轮尚未获准入回执时不可纠偏，避免消息先于首轮送达或重复投递。
+      if (active && !active.admitted) throw new Error('OMP prompt admission is pending; steer was not delivered');
       if (active || state.isSettled !== true) {
         await rpc('steer', { message: req.text });
-        if (!active && latest?.result && ['failed', 'interrupted'].includes(latest.result.status)) latest = null;
         return { steered: true, ...(active ? { turnId: active.id } : {}) };
       }
     }
@@ -241,7 +246,6 @@ async function handleRequest(req, socket) {
         if (req.steer === true) {
           if (active === turn) active = null;
           await rpc('steer', { message: req.text });
-          if (latest?.result && ['failed', 'interrupted'].includes(latest.result.status)) latest = null;
           return { steered: true };
         }
         throw new Error('OMP session is busy');
@@ -340,6 +344,7 @@ try {
       entry.reject(error);
     }
     pending.clear();
+    pendingSteers.clear();
     if (active) endTurn(active, { turnId: active.id, status: 'interrupted' });
     if (server?.listening) server.close();
     if (!ready) failStartup('OMP RPC process exited during startup');
