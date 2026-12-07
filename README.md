@@ -111,6 +111,23 @@ perch update --beta
 
 独立二进制和 `perch.mjs` 更新自身前会校验发行资产的 SHA256；全局 npm 安装使用已校验的发行 tarball，而非 npm registry。源码检出不会被下载的发行文件覆盖：请保留本地修改，按命令提示在确认来源后手动更新；工作区有未提交改动时不会自动覆盖。更新失败会返回非零状态。
 
+## 在 Neovim 中提问
+
+Neovim 插件随 Perch 的 Git 仓库提供，要求 Neovim 0.11 或更新版本，并能在 `PATH` 中找到已安装的 `perch`。例如使用 lazy.nvim：
+
+```lua
+{
+  "OhYee/perch",
+  keys = {
+    { "<leader>pb", function() require("perch").bind() end, desc = "绑定 Perch 会话" },
+    { "<leader>ps", function() require("perch").ask(false) end, mode = "n", desc = "向 Perch 提问" },
+    { "<leader>ps", function() require("perch").ask(true) end, mode = "x", desc = "向 Perch 发送选区" },
+  },
+}
+```
+
+先按 `<leader>pb` 选择可发送的会话，绑定只保存在当前 Neovim 进程中。普通模式按 `<leader>ps` 打开提问草稿；可视模式选中代码后按同一快捷键，草稿会包含文件、行号和选区。编辑完成后交互式输入 `:wq` 发送并关闭，或执行 `:PerchSend` 发送并保留草稿；内容未变时再次发送不会重复投递。`:w`、`:wall` 和带文件名的写入不会发送；脚本无法通过 `:wq` 发送，请使用 `:PerchSendQuit`。`:hide` 或 `:q!` 隐藏草稿后可通过 `:buffers` 查找并用 `:buffer 编号` 恢复，确定放弃时用 `:bwipeout!` 删除。草稿固定发送给打开时绑定的会话；发送未确认时草稿保留，请先检查目标会话再决定是否手动重试。Perch 仅确认消息已接收，不等待 agent 回复。
+
 ## 快速使用
 
 以下示例假设已配置 `perch` 命令；否则在源码目录使用 `./cli.mjs`，或按所选安装方式替换命令。
