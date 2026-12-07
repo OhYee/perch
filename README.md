@@ -143,6 +143,27 @@ perch history "$id" --limit 10
 
 终端提示支持简体中文和英文。默认按 `LC_ALL`、`LC_MESSAGES`、`LANG` 的优先级选择语言；其他语言及 `C` 环境使用英文。用 `perch list --lang zh` 或 `perch --lang en --help` 可临时覆盖。会话标题、聊天正文、路径和 ID 保留原文；切换语言不改变 `--json` 的输出。
 
+### 使用角色启动会话
+
+角色可配置在全局 `~/.config/perch/config.yml`（可通过 `PERCH_CONFIG_DIR` 更改目录）或项目的 `.perch/config.yml` 中，项目配置优先；已有 OMP 配置中的角色也会参与合并。例如：
+
+```yaml
+roles:
+  reviewer:
+    provider: omp
+    model: your-provider/your-model:high
+    write: false
+    capabilities: Review code
+```
+
+```sh
+perch roles --cwd "$PWD" --json
+perch start --role reviewer --cwd "$PWD" --json
+perch start --role reviewer --prompt '请只审查，不修改文件' --native --pane right
+```
+
+角色选择提供方和默认模型；显式 `--model` 或原生提供方参数中的模型覆盖角色模型。同时指定提供方时必须与角色一致，其余原生、托管及提供方参数规则不变。原生启动可用 `--prompt` 明确传入提示词，例如提示词恰好是提供方名称时。`write: false` 是角色提示词约束的声明，不是权限隔离或强制限制；`perch start --role` 不会自动注入角色提示词，需要调用方自行传达约束。需要强制隔离时使用提供方权限机制或系统隔离。
+
 输出到交互终端时，CLI 会用颜色区分标题、会话 ID、角色和状态。管道、重定向及 `--json` 输出不着色；设置 `NO_COLOR=1` 也可禁用颜色。列表的编号说明与表格之间留一空行。
 交互终端始终使用表格，前三列是标题、完整 ID 和状态。窄窗口也不切换布局或截断字段；超宽行由终端自然换行。
 

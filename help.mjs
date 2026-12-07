@@ -4,11 +4,13 @@ export const sessionStatus = {
 
 const syntax = {
   list: ['perch list [--provider omp|codex|claude|agy] [--json] [--lang zh|en]'],
+  roles: ['perch roles [--cwd dir] [--json] [--lang zh|en]'],
   start: [
     'perch start <omp|codex|claude> [--cwd dir] [--model model] [--executable path] [--pane right|tern|herdr|tmux] [--workspace name] [--tab name] [--json] [--lang zh|en] [-- provider-args...]',
     'perch start <omp|codex|claude> [prompt] --native --pane right|tern|herdr|tmux [--cwd dir] [--model model] [--resume id] [--executable path] [--workspace name] [--tab name] [--json] [--lang zh|en] [-- provider-args...]',
     'perch start agy [--cwd dir] [--model model] [--pane right|tern|herdr|tmux] [--workspace name] [--tab name] [--json] [--lang zh|en]',
     'perch start agy [prompt] --native --pane right|tern|herdr|tmux [--cwd dir] [--model model] [--resume id] [--workspace name] [--tab name] [--json] [--lang zh|en]',
+    'perch start [<omp|codex|claude|agy>] --role name [prompt] [--native --pane right|tern|herdr|tmux] [--prompt text] [--cwd dir] [--model model] [--json] [--lang zh|en] [-- provider-args...]',
   ],
   resume: ['perch resume <id> [--json] [--lang zh|en]'],
   send: [
@@ -91,10 +93,31 @@ macOS 上，启动参数解析不明确时（例如参数值包含空格），�
       examples: 'perch list --provider omp --json\nperch list --provider agy',
     },
   },
+  roles: {
+    en: {
+      purpose: 'List configured roles for a working directory.',
+      details: `--cwd selects the project (default: current directory). --json includes
+configuration sources and roles. WRITE is the configured hint; write: false
+expresses a prompt constraint, not an enforced permission or sandbox. Start does
+not inject role prompts.`,
+      examples: 'perch roles --cwd "$PWD" --json',
+    },
+    zh: {
+      purpose: '列出工作目录中配置的角色。',
+      details: `--cwd 选择项目（默认当前目录）；--json 包含配置来源及角色。
+WRITE 是配置中的提示值；write: false 表示提示词约束，不是强制权限或沙箱；start 不会注入角色提示词。`,
+      examples: 'perch roles --cwd "$PWD" --json',
+    },
+  },
   start: {
     en: {
       purpose: 'Create a managed session or launch a native TUI.',
       details: `--cwd sets the working directory (default: current directory).
+--role selects a configured provider and default model; explicit --model or a
+native provider model option wins. An optional provider must match the role.
+Role prompts are not injected. With --native, --prompt text supplies an initial
+prompt explicitly and cannot be combined with a positional prompt.
+JSON output includes role when --role was used.
 --model selects a model. --executable is only for Claude and is required for
 Claude: provide the absolute path to a trusted native Claude executable.
 OMP (managed and native): --model MODEL[:LEVEL]. Omit :LEVEL to use OMP's default.
@@ -149,6 +172,10 @@ perch start agy 'Hello' --native --pane right`,
     zh: {
       purpose: '新建托管会话，或启动原生 TUI。',
       details: `--cwd 指定工作目录（默认当前目录）。
+--role 选择已配置的提供方和默认模型；显式 --model 或原生提供方模型参数优先。
+如果同时提供提供方，它必须与角色配置一致；角色提示词不会自动注入。
+原生启动时 --prompt text 可显式指定初始提示词，不能与位置提示词同时使用。
+使用 --role 时 JSON 输出包含 role 字段。
 --model 指定模型。--executable 仅用于 Claude，启动 Claude 时必填，
 须提供可信的原生 Claude 可执行文件的绝对路径。
 OMP 托管和原生启动均支持 --model 模型名[:思考等级]。省略后缀时使用 OMP 默认等级。

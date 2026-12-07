@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -526,11 +526,16 @@ function readYamlFile(path, projectRoot, standalone = false) {
       const target = realpathSync(path);
       if (target !== root && !target.startsWith(root.endsWith(sep) ? root : `${root}${sep}`)) return undefined;
     }
-    if (standalone) {
-      const info = statSync(path);
-      if (!info.isFile() || info.size > 256 * 1024) return undefined;
+    const info = statSync(path);
+    if (!info.isFile() || (standalone && info.size > 256 * 1024)) return undefined;
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+    try {
+      const opened = fstatSync(fd);
+      if (!opened.isFile() || (standalone && opened.size > 256 * 1024)) return undefined;
+      return asRecord(parseYaml(readFileSync(fd, 'utf8')));
+    } finally {
+      closeSync(fd);
     }
-    return asRecord(parseYaml(readFileSync(path, 'utf8')));
   } catch {
     return undefined;
   }

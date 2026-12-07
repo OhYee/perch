@@ -14,6 +14,7 @@ import { overview, commandHelp, sessionStatus } from './help.mjs';
 import { followConversation } from './view.mjs';
 import { sendTerminalInput, supportedTerminalKeys } from './terminal-input.mjs';
 import { cliInvocation, embeddedOmpExtension, getVersion, repository, kind, entry } from './portable-runtime.mjs';
+import { loadPerchConfig } from './perch-config.mjs';
 
 const providers = ['omp', 'codex', 'claude', 'agy'];
 const labels = {
@@ -30,7 +31,7 @@ const style = (text, code, stream = process.stdout) =>
   stream.isTTY && !Object.hasOwn(process.env, 'NO_COLOR') && process.env.TERM !== 'dumb' && !process.argv.slice(2).includes('--json')
     ? `\x1b[${code}m${text}\x1b[0m` : text;
 function highlightHelp(help) {
-  const token = /(\bperch\s+)(integration(?:\s+(?:install(?:\s+(?:omp|agy))?|agy-hook|agy-statusline))?|list|start|resume|send|input|wait|history|view|close|version|update|help)\b|(?<![\w-])--[\w-]+|(?<![\w-])-[a-zA-Z](?![\w-])|<[^<>\n]+>|\b(?:idle|running|blocked|failed|stopped|unknown)\b/g;
+  const token = /(\bperch\s+)(integration(?:\s+(?:install(?:\s+(?:omp|agy))?|agy-hook|agy-statusline))?|list|roles|start|resume|send|input|wait|history|view|close|version|update|help)\b|(?<![\w-])--[\w-]+|(?<![\w-])-[a-zA-Z](?![\w-])|<[^<>\n]+>|\b(?:idle|running|blocked|failed|stopped|unknown)\b/g;
   return help.split('\n').map(line => {
     if (/^\s*(?:Usage:|用法：|Examples:|示例：)\s*$/.test(line)) return style(line, 1);
     return line.replace(token, (match, prefix, command) => {
@@ -451,16 +452,33 @@ async function run([command, ...args]) {
   const options = { json: opt() };
   if (command === 'update') Object.assign(options, { check: opt(), beta: opt(), repo: opt('string') });
   if (command === 'list') options.provider = opt('string');
+  else if (command === 'roles') options.cwd = opt('string');
   else if (command === 'history') Object.assign(options, { limit: opt('string'), all: opt() });
   else if (command === 'send') Object.assign(options, { stdin: opt(), steer: opt() });
   else if (command === 'input') Object.assign(options, { key: opt('string'), enter: opt() });
-  else if (command === 'start') Object.assign(options, { cwd: opt('string'), model: opt('string'), resume: opt('string'), executable: opt('string'), native: opt(), pane: opt('string'), split: opt('string'), target: opt('string'), workspace: opt('string'), tab: opt('string') });
+  else if (command === 'start') Object.assign(options, { role: opt('string'), prompt: opt('string'), cwd: opt('string'), model: opt('string'), resume: opt('string'), executable: opt('string'), native: opt(), pane: opt('string'), split: opt('string'), target: opt('string'), workspace: opt('string'), tab: opt('string') });
   else if (command === 'wait') options.timeout = opt('string');
   else if (command === 'board') Object.assign(options, { socket: opt('string'), token: opt('string'), item: opt('string'), text: opt('string'), stdin: opt(), handoff: opt(), title: opt('string'), decision: opt('string'), revision: opt('string'), target: opt('string'), items: opt('string') });
   else if (!['resume', 'close', 'integration', 'view', 'version', 'update'].includes(command)) throw Error(tr(`Unknown command: ${quote(command)}\n${rootHelp}`, `未知命令：${quote(command)}\n${rootHelp}`));
   let values, positionals;
   try { ({ values, positionals } = parseArgs({ args: command === 'start' ? beforeBoundary : args, options, allowPositionals: true })); }
   catch (error) { throw argumentError(error); }
+  if (command === 'roles') {
+    if (positionals.length) throw Error(help);
+    const cwd = await realpath(values.cwd ?? process.cwd());
+    if (!(await stat(cwd)).isDirectory()) throw Error(tr('--cwd must be a directory', '--cwd 必须是目录'));
+    const cfg = loadPerchConfig({ cwd });
+    const roles = Object.values(cfg.roles);
+    if (values.json) return json({ sources: cfg.sources, roles });
+    if (!roles.length) return console.log(tr('No roles configured.', '尚未配置角色。'));
+    const rows = [
+      tr(['ROLE', 'LABEL', 'PROVIDER', 'MODEL', 'WRITE', 'CAPABILITIES'], ['角色', '名称', '提供方', '模型', '写入', '能力']),
+      ...roles.map(role => [role.name, role.label ?? role.name, role.provider, role.model ?? '—', role.write === undefined ? '—' : String(role.write), role.capabilities ?? '—'].map(quote)),
+    ];
+    const widths = rows[0].map((_, i) => Math.max(...rows.map(row => displayWidth(row[i]))));
+    for (const row of rows) console.log(row.map((value, i) => i === row.length - 1 ? value : value + ' '.repeat(widths[i] - displayWidth(value))).join('  '));
+    return;
+  }
   if (command === 'board') {
     const [op, ...extra] = positionals;
     if (!op || extra.length) throw Error(help);
@@ -599,21 +617,48 @@ async function run([command, ...args]) {
     for (const [reason, n] of reasons) console.log(style(`[${n}] ${quote(diagnostic(reason))}`, 33));
     return;
   }
-  const [id, argument] = positionals;
-  if (!id) throw Error(help);
+  let [id, argument] = positionals;
   if (command === 'start') {
     if (positionals.length > (values.native ? 2 : 1)) throw Error(help);
+    const providerArgs = boundary === -1 ? [] : args.slice(boundary + 1);
+    let cwd;
+    let roleCfg;
+    if (values.role !== undefined) {
+      cwd = await realpath(values.cwd ?? process.cwd());
+      if (!(await stat(cwd)).isDirectory()) throw Error(tr('--cwd must be a directory', '--cwd 必须是目录'));
+      const roles = loadPerchConfig({ cwd }).roles;
+      roleCfg = Object.hasOwn(roles, values.role) ? roles[values.role] : undefined;
+      if (!roleCfg) throw Error(tr(`Unknown role: ${quote(values.role)}`, `未知角色：${quote(values.role)}`));
+      if (providers.includes(id)) {
+        if (id !== roleCfg.provider) throw Error(tr(
+          `Provider ${quote(id)} conflicts with role ${quote(roleCfg.name)} provider ${quote(roleCfg.provider)}`,
+          `提供方 ${quote(id)} 与角色 ${quote(roleCfg.name)} 配置的提供方 ${quote(roleCfg.provider)} 冲突`,
+        ));
+      } else {
+        if (id !== undefined && (!values.native || argument !== undefined)) throw Error(help);
+        argument = id;
+        id = roleCfg.provider;
+      }
+      const providerHasModel = values.native && providerArgs.some(arg => arg === '--model' || arg.startsWith('--model=') || /^-m(?:$|[^-])/.test(arg));
+      if (values.model === undefined && roleCfg.model && !providerHasModel) values.model = roleCfg.model;
+    }
+    if (!id) throw Error(help);
+    if (values.prompt !== undefined) {
+      if (!values.native || argument !== undefined) throw Error(tr('--prompt requires --native and cannot be combined with a positional prompt', '--prompt 需要 --native，且不能与位置提示词同时使用'));
+      argument = values.prompt;
+    }
     if (argument !== undefined && !argument.trim()) throw Error(tr('Message must not be empty', '消息不能为空'));
     if (values.executable !== undefined && id !== 'claude') throw Error(tr('--executable is only for Claude', '--executable 仅用于 Claude'));
-    const providerArgs = boundary === -1 ? [] : args.slice(boundary + 1);
     if (id === 'agy' && providerArgs.length) throw Error('Raw arguments are not supported for agy');
     if (id === 'agy' && argument?.includes('\0')) throw Error(tr('AGY native startup prompts must not contain NUL', 'AGY 原生启动提示词不能包含空字符'));
     if (!values.native && providerArgs.length && id !== 'omp') throw Error(tr('Raw arguments for this provider require --native', '此提供方仅在 --native 模式下支持原始参数'));
     if (!values.native && values.resume !== undefined) throw Error(tr('--resume on start requires --native (use perch resume <id> for managed sessions)', 'start 的 --resume 需要 --native（托管会话请使用 perch resume <id>）'));
     validatePaneOptions(values);
     const api = await adapter(id);
-    const cwd = await realpath(values.cwd ?? process.cwd());
-    if (!(await stat(cwd)).isDirectory()) throw Error(tr('--cwd must be a directory', '--cwd 必须是目录'));
+    if (!cwd) {
+      cwd = await realpath(values.cwd ?? process.cwd());
+      if (!(await stat(cwd)).isDirectory()) throw Error(tr('--cwd must be a directory', '--cwd 必须是目录'));
+    }
     if (values.native) {
       if (values.pane === undefined) throw Error(tr('--native requires --pane right, tern, tmux, or herdr', '--native 需要 --pane right、tern、tmux 或 herdr'));
       if (values.model !== undefined && (!values.model.trim() || values.model.startsWith('-') || /[\x00-\x1f\x7f-\x9f]/u.test(values.model))) {
@@ -634,22 +679,23 @@ async function run([command, ...args]) {
       let executable = await resolveExecutable(values.executable ?? id);
       if (id === 'claude') executable = await api.validateNativeExecutable(executable);
       const pane = await launchPane(values, null, id, cwd, executable, argument, providerArgs);
-      return values.json ? json({ provider: id, mode: 'native', pane }) : console.log(`${tr('Native pane created', '已创建原生窗格')}: ${quote(pane.backend)} ${quote(pane.id)}`);
+      return values.json ? json({ provider: id, ...(roleCfg ? { role: roleCfg.name } : {}), mode: 'native', pane }) : console.log(`${tr('Native pane created', '已创建原生窗格')}: ${quote(pane.backend)} ${quote(pane.id)}`);
     }
     const session = await api.start({ cwd, model: values.model, executable: values.executable, providerArgs });
-    if (values.pane === undefined) return values.json ? json({ id: session.id, provider: id }) : console.log(`${style(tr('Started', '已启动'), 32)}: ${style(quote(session.id), 36)}`);
+    if (values.pane === undefined) return values.json ? json({ id: session.id, provider: id, ...(roleCfg ? { role: roleCfg.name } : {}) }) : console.log(`${style(tr('Started', '已启动'), 32)}: ${style(quote(session.id), 36)}`);
     try {
       const pane = await launchPane(values, session, id, cwd);
-      return values.json ? json({ id: session.id, provider: id, pane }) : console.log(`${style(tr('Started', '已启动'), 32)}: ${style(quote(session.id), 36)}\n${tr('Pane', '窗格')}: ${quote(pane.backend)} ${quote(pane.id)}`);
+      return values.json ? json({ id: session.id, provider: id, ...(roleCfg ? { role: roleCfg.name } : {}), pane }) : console.log(`${style(tr('Started', '已启动'), 32)}: ${style(quote(session.id), 36)}\n${tr('Pane', '窗格')}: ${quote(pane.backend)} ${quote(pane.id)}`);
     } catch (error) {
       const message = diagnostic(error.message);
-      if (values.json) json({ id: session.id, provider: id, pane: null, error: message });
+      if (values.json) json({ id: session.id, provider: id, ...(roleCfg ? { role: roleCfg.name } : {}), pane: null, error: message });
       else console.log(`${style(tr('Started', '已启动'), 32)}: ${style(quote(session.id), 36)}`);
       console.error(style(`${tr('Pane launch failed', '窗格启动失败')}: ${multiline(message)}`, 31, process.stderr));
       process.exitCode = 1;
       return;
     }
   }
+  if (!id) throw Error(help);
   if (command === 'input' && values.key !== undefined && (argument !== undefined || values.enter)) {
     throw Error(tr('--key cannot be combined with text or --enter', '--key 不能与文本或 --enter 同时使用'));
   }
