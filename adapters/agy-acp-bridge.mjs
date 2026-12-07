@@ -4,6 +4,7 @@ import { chmod, rmdir, unlink } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { clientVersion } from '../portable-runtime.mjs';
+import { bridgeHandoff } from './launch.mjs';
 import {
   MiB, admissionMs, descriptor, entry, failure, mode, object, opaqueId, ownerRecord, privateSocketDir,
   problems, protocolVersion, publishRecord, readFrames, requestBytes, sessionDirectory, socketPath,
@@ -36,6 +37,7 @@ const admissionErrors = new Set([-32700, -32600, -32601, -32602, -32000, -32002]
 let child, exited, server, bound, directory, lock, ownMarker, ownDescriptor, madeDirectory;
 let providerId, title = null, supportsClose = false, row, replay, active, last = completed;
 let nextId = 0, historyBytes = 0, omitted = false, closing = false, fault, shutdownTask;
+const handoff = bridgeHandoff(() => stopTransport('stopped'));
 
 function failed(reason) { return { status: 'failed', error: problems[reason] }; }
 function usable() {
@@ -360,7 +362,7 @@ function accept(connection) {
   }
   readFrames(connection, requestBytes, message => {
     if (message?.id !== id || message.version !== protocolVersion) { reply(failure('identity')); return false; }
-    if (closing || !row || fault) { reply(failure('starting')); return false; }
+    if (closing || !row || fault || !handoff.claimed) { reply(failure('starting')); return false; }
     if (!greeted) {
       if (message.method !== 'info') { reply(failure('identity')); return false; }
       greeted = true;
@@ -426,10 +428,10 @@ function shutdown(graceful = false, reason, requester) {
         const info = bound && await entry(socket);
         if (info && info.dev === bound.dev && info.ino === bound.ino) await unlink(socket);
         if (childStopped && ownMarker) await unlink(join(directory, 'owner.json'));
-        if (!row && ownDescriptor) await unlink(join(directory, 'session.json'));
+        if (!handoff.claimed && ownDescriptor) await unlink(join(directory, 'session.json'));
       } finally {
         lock?.close();
-        if (!row && madeDirectory && childStopped) {
+        if (!handoff.claimed && madeDirectory && childStopped) {
           await unlink(join(directory, 'owner.sqlite')).catch(error => { if (error.code !== 'ENOENT') throw error; });
           await rmdir(directory);
         }
@@ -491,10 +493,9 @@ function modelOption(configOptions) {
 }
 
 for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => {
-  if (row) void shutdown(true).catch(() => { process.exitCode = 1; });
+  if (row && handoff.claimed) void shutdown(true).catch(() => { process.exitCode = 1; });
   else stopTransport('stopped');
 });
-process.once('disconnect', () => { if (!row) stopTransport('stopped'); });
 process.umask(0o077);
 try {
   if (!process.connected || !['new', 'load'].includes(operation)) throw failure('startup');
@@ -533,7 +534,7 @@ try {
   if (!usable() || !process.connected || !server.listening) throw failure(fault ?? 'stopped');
   row = { id, provider: 'agy', pid: child.pid, cwd, title, status: 'idle', send: true, history: true, wait: true, close: true,
     historyMode: 'live', _agy: 'managed', _socket: socket, _protocolVersion: protocolVersion, _generation: generation };
-  process.send({ ready: true, session: row }, error => { if (error) stopTransport('stopped'); });
+  handoff.ready(row);
 } catch (error) {
   await shutdown().catch(() => {});
   if (process.connected) process.send({ ready: false, error: problems[error.reason] ?? problems.startup });

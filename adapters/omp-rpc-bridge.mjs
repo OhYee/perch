@@ -1,11 +1,12 @@
 import { spawn } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { chmod, lstat, mkdir, mkdtemp, unlink, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, mkdtemp, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
+import { bridgeHandoff } from './launch.mjs';
 
 const uid = process.getuid();
 const socketDir = `/tmp/agent-session-${uid}`;
@@ -21,15 +22,17 @@ let ready = false, stopped = false, invalid = false, active = null, latest = nul
 let chunked = null;
 const pending = new Map();
 const pendingSteers = new Set();
+const unclaimedConnections = new Set();
 let steerGeneration = 0;
 const decoder = new TextDecoder('utf-8', { fatal: true });
+const handoff = bridgeHandoff(() => failStartup('OMP startup disconnected'));
 
 function failStartup(message) {
   if (!ready && process.connected) process.send({ ready: false, error: message });
   stopped = true;
   child?.kill('SIGKILL');
-  server?.close();
-  if (socketPath) void unlink(socketPath).catch(() => {});
+  for (const socket of unclaimedConnections) socket.destroy();
+  if (server?.listening) server.close();
   process.exitCode = 1;
 }
 
@@ -188,12 +191,13 @@ async function initialize() {
     socketPath = join(socketDir, `${child.pid}-${randomBytes(16).toString('hex')}.sock`);
     server = createServer(handleSocket);
     server.on('error', () => { if (!ready) failStartup('OMP local endpoint failed'); else { stopped = true; child.kill('SIGTERM'); } });
-    server.on('close', () => { if (socketPath) void unlink(socketPath).catch(() => {}); });
     await new Promise((resolve, reject) => { server.once('error', reject); server.listen(socketPath, resolve); });
+    if (stopped || handoff.cancelled) { server.close(); throw new Error('OMP startup cancelled'); }
     await chmod(socketPath, 0o600);
     const session = row(state);
     ready = true;
-    if (process.connected) process.send({ ready: true, session });
+    if (stopped || handoff.cancelled) throw new Error('OMP startup cancelled');
+    handoff.ready(session);
   } catch (error) { failStartup(error.message || 'OMP RPC startup failed'); }
 }
 
@@ -228,6 +232,7 @@ async function waitForIdle(timeoutMs, socket) {
 
 async function handleRequest(req, socket) {
   if (!req || typeof req !== 'object' || typeof req.op !== 'string') throw new Error('Invalid request');
+  if (!handoff.claimed) throw new Error('OMP session is starting');
   if (req.op !== 'info' && req.id !== identity) throw new Error('OMP session identity changed');
   if (req.op === 'send') {
     if (typeof req.text !== 'string' || !req.text || Buffer.byteLength(req.text) > 512 * 1024) throw new Error('Invalid message');
@@ -304,6 +309,11 @@ async function handleRequest(req, socket) {
 }
 
 function handleSocket(socket) {
+  if (handoff.cancelled || (stopped && !handoff.claimed)) return socket.destroy();
+  if (!handoff.claimed) {
+    unclaimedConnections.add(socket);
+    socket.once('close', () => unclaimedConnections.delete(socket));
+  }
   let data = '';
   socket.setEncoding('utf8');
   socket.on('error', () => {});
@@ -332,6 +342,7 @@ try {
   const stateStat = await lstat(stateDir);
   if (!stateStat.isDirectory() || stateStat.uid !== uid || (stateStat.mode & 0o077)) throw new Error('OMP state directory is not private');
   sessionDir = resuming ? dirname(savedPath) : await mkdtemp(join(stateDir, 'omp-'));
+  if (stopped || handoff.cancelled) throw new Error('OMP startup cancelled');
   child = spawn('omp', ['--mode', 'rpc', '--session-dir', sessionDir, '--approval-mode', 'yolo', ...startupArgs], {
     stdio: ['pipe', 'pipe', 'ignore'],
     env: { ...process.env, PERCH_MANAGED_WORKER: '1' },

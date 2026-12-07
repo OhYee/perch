@@ -1,13 +1,14 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdir, unlink } from 'node:fs/promises';
+import { mkdir } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import net from 'node:net';
 import { bridgeDir, privateBridgeDir, terminalSafeText, trackPending, validateNativeExecutable } from './claude.mjs';
 import { systemLanguage } from '../locale.mjs';
 import { translateDiagnostic } from '../diagnostics.mjs';
+import { bridgeHandoff } from './launch.mjs';
 
 const lang = systemLanguage();
 
@@ -15,6 +16,12 @@ async function main() {
   const [executable, ...options] = process.argv.slice(2);
   const managed = options[0] === '--managed';
   const model = managed && options[1] === '--model' && options.length === 3 ? options[2] : undefined;
+  let beginClose;
+  const unclaimedConnections = new Set();
+  const handoff = managed ? bridgeHandoff(() => {
+    for (const socket of unclaimedConnections) socket.destroy();
+    if (beginClose) beginClose(); else process.exit(1);
+  }) : null;
   if (!executable || !isAbsolute(executable) ||
       (options.length && !(managed && (options.length === 1 || model)))) {
     throw new Error(translateDiagnostic('Pass the absolute path to the trusted native Claude executable, not a wrapper.', lang));
@@ -26,6 +33,7 @@ async function main() {
   if (!await privateBridgeDir()) throw new Error(translateDiagnostic('Claude bridge directory is not private to the current user', lang));
 
   const id = randomUUID();
+  const generation = randomUUID();
   const socketPath = join(bridgeDir, `${id}.sock`);
   const permissionArgs = managed
     ? ['--permission-mode', 'bypassPermissions', '--dangerously-skip-permissions']
@@ -59,12 +67,12 @@ async function main() {
     }
   };
   const status = () => !running ? 'stopped' : managed ? (active ? 'running' : 'idle') : 'unknown';
-  const row = () => ({ id: `claude:${id}`, provider: 'claude', pid: child.pid, cwd: process.cwd(), status: status(), send: true, history: true, historyMode: 'live', wait: true, close: true, _bridge: true, _managed: true });
+  const row = () => ({ id: `claude:${id}`, provider: 'claude', pid: child.pid, cwd: process.cwd(), status: status(), send: true, history: true, historyMode: 'live', wait: true, close: true, _bridge: true, _managed: true, _generation: generation });
   const reply = (socket, value) => socket.end(JSON.stringify(value) + '\n');
   const reportReady = () => {
     if (managed && spawned && listening && !ready && running) {
       ready = true;
-      process.send?.({ ready: true, session: row() });
+      handoff.ready(row());
     }
   };
   const watchAdmission = () => {
@@ -201,6 +209,11 @@ async function main() {
   });
 
   const server = net.createServer(socket => {
+    if (managed && handoff.cancelled) return socket.destroy();
+    if (managed && !handoff.claimed) {
+      unclaimedConnections.add(socket);
+      socket.once('close', () => unclaimedConnections.delete(socket));
+    }
     socket.setEncoding('utf8');
     socket.setTimeout(65000, () => socket.destroy());
     let input = '';
@@ -214,8 +227,18 @@ async function main() {
       if (end < 0) return;
       handled = true;
       let req; try { req = JSON.parse(input.slice(0, end)); } catch { reply(socket, { error: 'Invalid request' }); return; }
+      if (managed && !handoff.claimed) { reply(socket, { error: 'Claude session is starting' }); return; }
+      if (req?.op === 'guarded') {
+        if (req.generation !== generation || !req.request || typeof req.request !== 'object' ||
+            ['guarded', 'info'].includes(req.request.op)) {
+          reply(socket, { error: 'Claude session generation changed' }); return;
+        }
+        req = req.request;
+      } else if (req && Object.hasOwn(req, 'generation')) {
+        reply(socket, { error: 'Invalid Claude session generation request' }); return;
+      }
       if (req?.op === 'info') {
-        reply(socket, { id, pid: child.pid, bridgePid: process.pid, cwd: process.cwd(), managed, running, status: status(), protocolVersion: 2, ...(managed ? { steerQueue: true } : {}) });
+        reply(socket, { id, pid: child.pid, bridgePid: process.pid, cwd: process.cwd(), managed, running, status: status(), protocolVersion: 2, generation, ...(managed ? { steerQueue: true } : {}) });
       } else if (req?.op === 'history' && (req.limit === null || Number.isSafeInteger(req.limit) && req.limit > 0)) {
         reply(socket, { messages: req.limit === null ? messages : messages.slice(-req.limit) });
       } else if (managed && req?.op === 'waitIdle' && (req.timeoutMs === null || Number.isSafeInteger(req.timeoutMs) && req.timeoutMs >= 0 && req.timeoutMs <= 2147480000)) {
@@ -250,7 +273,7 @@ async function main() {
       }
     });
   });
-  const beginClose = () => {
+  beginClose = () => {
     if (closing) return;
     closing = true;
     running = false;
@@ -263,11 +286,11 @@ async function main() {
   };
   server.on('error', () => {
     stopChild();
-    if (managed && !ready) process.send?.({ ready: false, error: 'Claude bridge could not start' });
+    if (managed && !ready && process.connected) process.send({ ready: false, error: 'Claude bridge could not start' });
     process.stderr.write(translateDiagnostic('Claude bridge could not start.', lang) + '\n');
     process.exitCode = 1;
   });
-  server.on('close', () => { clearTimeout(expiryTimer); unlink(socketPath).catch(() => {}); });
+  server.on('close', () => { clearTimeout(expiryTimer); });
   server.listen(socketPath, () => {
     listening = true;
     if (!running) { server.close(); return; }
@@ -278,7 +301,7 @@ async function main() {
 }
 
 main().catch(error => {
-  if (process.send) process.send({ ready: false, error: error.message });
+  if (process.send && process.connected) process.send({ ready: false, error: error.message });
   else process.stderr.write(error.message + '\n');
   process.exitCode = 1;
 });

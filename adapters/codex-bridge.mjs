@@ -1,14 +1,23 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
-import { chmod, mkdir, unlink } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { chmod, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import net from 'node:net';
 import { managedDir, privateManagedDir } from './codex.mjs';
 import { clientVersion } from '../portable-runtime.mjs';
+import { bridgeHandoff } from './launch.mjs';
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const child = spawn('codex', ['app-server', '--stdio'], { stdio: ['pipe', 'pipe', 'ignore'] });
+const generation = randomUUID();
+let child;
+const handoff = bridgeHandoff(() => {
+  child.stdin.destroy();
+  child.stdout.destroy();
+  void shutdown().catch(() => { process.exitCode = 1; });
+});
+child = spawn('codex', ['app-server', '--stdio'], { stdio: ['pipe', 'pipe', 'ignore'] });
 const requests = new Map();
 const turns = new Map();
 const approvals = new Map();
@@ -335,7 +344,6 @@ async function shutdown(except) {
       await childClosedPromise;
       clearTimeout(timer);
     }
-    if (socketPath) await unlink(socketPath).catch(error => { if (error.code !== 'ENOENT') throw error; });
   })();
   return shutdownPromise;
 }
@@ -412,6 +420,21 @@ function accept(socket) {
     handled = true;
     let message;
     try { message = JSON.parse(input.slice(0, end)); } catch { socket.end(JSON.stringify({ error: 'Invalid Codex managed request' }) + '\n'); return; }
+    if (!handoff.claimed) {
+      socket.end(JSON.stringify({ error: 'Codex managed session is starting', code: 'CODEX_STARTING' }) + '\n');
+      return;
+    }
+    if (message?.method === 'guarded') {
+      if (message.generation !== generation || !message.request || typeof message.request !== 'object' ||
+          ['guarded', 'info'].includes(message.request.method)) {
+        socket.end(JSON.stringify({ error: 'Codex session generation changed' }) + '\n');
+        return;
+      }
+      message = message.request;
+    } else if (message && Object.hasOwn(message, 'generation')) {
+      socket.end(JSON.stringify({ error: 'Invalid Codex session generation request' }) + '\n');
+      return;
+    }
     if (message?.method === 'close') {
       shutdown(socket).then(() => socket.end(JSON.stringify({ result: true }) + '\n'), () => socket.end(JSON.stringify({ error: 'Codex managed shutdown failed' }) + '\n'));
       return;
@@ -425,22 +448,26 @@ for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => { void shut
 try {
   await mkdir(managedDir(), { mode: 0o700 }).catch(error => { if (error.code !== 'EEXIST') throw error; });
   await privateManagedDir();
+  if (closing || handoff.cancelled) throw new Error('Codex startup cancelled');
   await nativeRequest('initialize', { clientInfo: { name: 'agent-session', version: clientVersion }, capabilities: { experimentalApi: true } });
+  if (closing || handoff.cancelled) throw new Error('Codex startup cancelled');
   child.stdin.write(JSON.stringify({ method: 'initialized', params: {} }) + '\n');
   const params = { cwd: process.cwd(), approvalPolicy: 'never', sandbox: 'danger-full-access' };
   if (process.argv[2]) params.model = process.argv[2];
   const started = await nativeRequest('thread/start', params);
+  if (closing || handoff.cancelled) throw new Error('Codex startup cancelled');
   const thread = started?.thread;
   if (!uuid.test(thread?.id ?? '')) throw new Error('Invalid Codex thread identity');
   threadId = thread.id;
   socketPath = join(managedDir(), `${threadId}.sock`);
   row = { id: `codex:${threadId}`, provider: 'codex', pid: child.pid, cwd: thread.cwd ?? process.cwd(), title: typeof thread.name === 'string' ? thread.name : null,
-    send: true, history: true, wait: true, close: true, historyMode: 'live', _threadId: threadId, _managed: true, _socket: socketPath, _protocolVersion: 2, _steerQueue: true };
+    send: true, history: true, wait: true, close: true, historyMode: 'live', _threadId: threadId, _managed: true, _socket: socketPath, _protocolVersion: 2, _steerQueue: true, _generation: generation };
   server = net.createServer(accept);
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(socketPath, resolve); });
+  if (closing || handoff.cancelled) { server.close(); throw new Error('Codex startup cancelled'); }
   await chmod(socketPath, 0o600);
-  if (childClosed) throw new Error('Codex app-server exited during startup');
-  if (process.send) process.send({ ready: true, session: row });
+  if (childClosed || closing || handoff.cancelled) throw new Error('Codex app-server exited during startup');
+  handoff.ready(row);
 } catch {
   await shutdown().catch(() => {});
   if (process.send && process.connected) process.send({ ready: false, error: 'Could not start the private Codex app-server' });
