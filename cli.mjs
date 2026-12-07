@@ -459,7 +459,7 @@ async function run([command, ...args]) {
   else if (command === 'input') Object.assign(options, { key: opt('string'), enter: opt() });
   else if (command === 'start') Object.assign(options, { role: opt('string'), prompt: opt('string'), cwd: opt('string'), model: opt('string'), resume: opt('string'), executable: opt('string'), native: opt(), pane: opt('string'), split: opt('string'), target: opt('string'), workspace: opt('string'), tab: opt('string') });
   else if (command === 'wait') options.timeout = opt('string');
-  else if (command === 'debate') Object.assign(options, { topic: opt('string'), mode: opt('string'), participants: opt('string'), 'no-evidence': opt(), actor: opt('string'), claim: opt('string'), claims: opt('string'), evidence: opt('string'), viewer: opt('string'), stdin: opt() });
+  else if (command === 'debate') Object.assign(options, { topic: opt('string'), mode: opt('string'), participants: opt('string'), 'max-rounds': opt('string'), 'no-evidence': opt(), actor: opt('string'), claim: opt('string'), claims: opt('string'), dispute: opt('string'), stance: opt('string'), summary: opt('string'), evidence: opt('string'), viewer: opt('string'), stdin: opt() });
   else if (command === 'board') Object.assign(options, { socket: opt('string'), token: opt('string'), item: opt('string'), text: opt('string'), stdin: opt(), handoff: opt(), title: opt('string'), decision: opt('string'), revision: opt('string'), target: opt('string'), items: opt('string') });
   else if (!['resume', 'close', 'integration', 'view', 'version', 'update'].includes(command)) throw Error(tr(`Unknown command: ${quote(command)}\n${rootHelp}`, `未知命令：${quote(command)}\n${rootHelp}`));
   let values, positionals;
@@ -481,7 +481,7 @@ async function run([command, ...args]) {
       if (debateId) throw Error(help);
       const result = api.openDebate({ topic: values.topic, mode: values.mode ?? 'blind',
         participants: (values.participants ?? '').split(',').map(s => s.trim()).filter(Boolean),
-        requireEvidence: !values['no-evidence'] });
+        maxRounds: values['max-rounds'], requireEvidence: !values['no-evidence'] });
       return values.json ? json(result) : console.log(`${style(tr('Opened debate', '已创建辩论'), 32)}: ${style(quote(result.id), 36)}`);
     }
     if (!debateId) throw Error(help);
@@ -501,6 +501,21 @@ async function run([command, ...args]) {
         try { claims = JSON.parse(payload); } catch { throw Error(tr('Invalid debate claims JSON', '辩论立场 JSON 格式无效')); }
       }
       return json(api.submitClaims(debateId, { actor: values.actor, claims }));
+    }
+    if (op === 'respond') {
+      if (values.claim !== undefined || values.claims !== undefined || (values.stdin && [values.stance, values.evidence, values.summary].some(value => value !== undefined))) {
+        throw Error(tr('Use --stdin or response options, not both', '请使用 --stdin 或回应选项，不要混用'));
+      }
+      let response = { stance: values.stance, evidence: values.evidence, summary: values.summary };
+      if (values.stdin) {
+        if (process.stdin.isTTY) throw Error(tr('--stdin expects piped or redirected JSON', '--stdin 需要管道或重定向 JSON'));
+        const payload = (await readStdin(1024 * 1024, tr('Debate payload exceeds 1 MiB', '辩论载荷超过 1 MiB'))).toString('utf8');
+        try { response = JSON.parse(payload); } catch { throw Error(tr('Invalid debate response JSON', '辩论回应 JSON 格式无效')); }
+        if (!response || typeof response !== 'object' || Array.isArray(response) || Object.keys(response).some(key => !['stance', 'evidence', 'summary'].includes(key))) {
+          throw Error(tr('Debate response must contain only stance, evidence and summary', '辩论回应只能包含 stance、evidence 和 summary'));
+        }
+      }
+      return json(api.respondDispute(debateId, { ...response, actor: values.actor, disputeId: values.dispute }));
     }
     if (op === 'status') return json(api.getDebateStatus(debateId, { viewer: values.viewer }));
     if (op === 'brief') {

@@ -104,6 +104,8 @@ async function main() {
     run(cli, ['debate', 'submit', debate.id, '--actor', 'bob', '--claim', 'second claim', '--evidence', 'second evidence'], { env });
     const status = JSON.parse(run(cli, ['debate', 'status', debate.id, '--json'], { env }));
     if (status.status !== 'ready' || !JSON.stringify(status).includes('first claim')) throw Error('packaged debate submission smoke failed');
+    const response = JSON.parse(run(cli, ['debate', 'respond', debate.id, '--actor', 'alice', '--dispute', 'D1', '--stance', 'REFUTE', '--evidence', 'package response', '--json'], { env }));
+    if (response.dispute.status !== 'open' || !JSON.stringify(JSON.parse(run(cli, ['debate', 'status', debate.id, '--json'], { env }))).includes('package response')) throw Error('packaged debate response smoke failed');
     const installed = JSON.parse(run(cli, ['integration', 'install', 'omp', '--json', '--lang', 'en'], { env }));
     const extension = join(temp, 'agent', 'extensions', 'agent-session.ts');
     if (installed.status !== 'installed' || installed.path !== extension) throw Error('packaged integration install smoke failed');

@@ -229,13 +229,19 @@ For native OMP terminal input, `input ID TEXT [--enter]` types literal text, whi
 ```sh
 perch debate open --topic '缓存策略' --participants alice,bob --json
 perch debate submit "$id" --actor alice --stdin <<'JSON'
-[{"claim":"需要缓存","evidence":"benchmark.txt"}]
+[{"id":"cache","claim":"需要缓存","evidence":"benchmark.txt"}]
+JSON
+perch debate submit "$id" --actor bob --stdin <<'JSON'
+[{"id":"cache","claim":"需要先测量","evidence":"profile.txt"}]
+JSON
+perch debate respond "$id" --actor bob --dispute cache --stdin <<'JSON'
+{"stance":"REFUTE","evidence":"profile.txt","summary":"当前收益不明显"}
 JSON
 perch debate status "$id" --viewer bob
 perch debate brief "$id"
 ```
 
-将 `open` 返回的 `id` 保存到 `$id`。默认盲写：所有参与方提交后才公开立场；`--mode open` 则立即公开。使用 `--stdin` 提交不超过 1 MiB 的 JSON 立场数组，可用相同 `id` 将立场归入同一主题。详情见 `perch debate --help`。
+将 `open` 返回的 `id` 保存到 `$id`。默认盲写：所有参与方提交后才公开立场并允许回应；`--mode open` 则立即公开。`--stdin` 接收不超过 1 MiB 的 JSON 立场数组或回应对象；相同立场 `id` 会归入同一争议。`respond` 支持 `ACCEPT`、`REFUTE` 和 `TRADEOFF`，前两者默认需要证据，`TRADEOFF` 需要摘要。每人对每个争议的回应上限由 `--max-rounds` 设置，默认 2，最多 10；达到上限仍未收敛时交给人决定。详情见 `perch debate --help`。
 
 **盲写不是安全隔离**：`actor` 和 `viewer` 由调用方自报，没有身份认证；同一系统用户可以冒充参与者或直接读取 `${XDG_STATE_HOME:-$HOME/.local/state}/agent-session/debates` 中的状态。命令行参数可能被其他本机用户通过进程列表读取，具体取决于操作系统及其进程可见性设置；敏感立场和证据应使用 stdin，且应注意 shell 历史或输入文件本身的权限。
 
