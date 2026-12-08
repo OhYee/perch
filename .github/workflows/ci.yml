@@ -194,9 +194,8 @@ jobs:
           bun-version: '1.4.4'
       - name: Install locked dependencies
         run: npm ci --ignore-scripts --no-audit --no-fund
-      - name: Test native input safety on macOS Node
-        if: matrix.os == 'macos-15'
-        run: node --test --test-concurrency=1 test/agy-native-input-safety.test.mjs
+      - name: Test native input safety and CLI routing on Node
+        run: node --test --test-concurrency=1 test/agy-native-input-safety.test.mjs test/cli-input.test.mjs
       - name: Test native input safety on Bun
         run: bun test test/agy-native-input-safety.test.mjs
 

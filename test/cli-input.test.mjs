@@ -46,6 +46,7 @@ function fixture(t) {
   `;
   const agy = `
     import { appendFileSync } from 'node:fs';
+    import { sendTerminalInput } from './terminal-input.mjs';
     const record = value => appendFileSync(process.env.CALL_LOG, JSON.stringify(value) + '\\n');
     const [managed, native, processHint] = ${JSON.stringify([agyManaged, agyNative, agyProcess])};
     function row(id) {
@@ -67,6 +68,12 @@ function fixture(t) {
       record(['agy:confirm', session.id, action]);
       if (session._nativeSource === 'hook') return session;
       throw Error('AGY native input is unavailable: the status line does not prove the editor can accept input safely');
+    }
+    // CLI 夹具只验证路由与身份门禁；跨进程锁由真实适配器回归覆盖。
+    export async function inputNative(session, action, options) {
+      const confirm = () => confirmNativeTui(session, action);
+      await confirm();
+      await sendTerminalInput({ pid: session.pid, ...action, confirm, ...options });
     }
     export async function recordNativeStatus(report) { record(['agy:status', report]); return 'AGY fixture'; }
     export async function recordNativeHook(payload) { record(['agy:hook', payload]); return { conversation: payload?.conversationId ?? null, status: 'idle' }; }
