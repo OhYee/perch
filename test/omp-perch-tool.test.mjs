@@ -270,6 +270,48 @@ test('OMP silent completion releases capacity only on a trusted terminal receipt
   await f.call({ op: 'start', provider: 'omp' });
 }));
 
+for (const closeReply of [{ closed: false }, { closed: true, id: 'omp:wrong' }, {}]) {
+  test(`OMP unconfirmed close remains blocked after a successful wait: ${JSON.stringify(closeReply)}`, () => withRaceFixture(async f => {
+    const id = (await f.call({ op: 'start', provider: 'omp' })).details.id;
+    await f.plan({ close: { reply: closeReply } });
+    await assert.rejects(f.call({ op: 'close', id }), /unknown/i);
+    await f.plan({});
+    await f.call({ op: 'wait', id, timeout: 0 });
+    await assert.rejects(f.call({ op: 'send', id, text: 'no replay' }), /unknown|closing/);
+    await assert.rejects(f.call({ op: 'start', provider: 'omp' }), /maxConcurrent/);
+    await f.call({ op: 'close', id });
+    await f.call({ op: 'start', provider: 'omp' });
+  }));
+}
+
+test('OMP contradictory watcher exit cannot release a running slot', () => withRaceFixture(async f => {
+  await f.plan({ wait: { reply: { status: 'completed' }, code: 1 } });
+  const id = (await f.call({ op: 'start', provider: 'omp', prompt: 'work' })).details.id;
+  await until(() => f.h.sentMessages.length === 1);
+  assert.equal(await f.state(id), 'running');
+  await assert.rejects(f.call({ op: 'start', provider: 'omp' }), /maxConcurrent/);
+  await f.plan({});
+  await f.call({ op: 'wait', id, timeout: 0 });
+  assert.equal(await f.state(id), 'completed');
+  await f.call({ op: 'start', provider: 'omp' });
+}));
+
+for (const delivery of ['steered', 'queued']) {
+  test(`OMP full limit still admits an active ${delivery} message`, () => withRaceFixture(async f => {
+    await f.plan({ wait: { gate: 'active-turn' } });
+    const id = (await f.call({ op: 'start', provider: 'omp', prompt: 'work' })).details.id;
+    await f.entered('active-turn');
+    await f.plan({ send: { reply: { accepted: true, [delivery]: true } }, wait: { gate: 'active-turn' } });
+    const sent = await f.call({ op: 'send', id, text: 'follow up', steer: true });
+    assert.equal(sent.details[delivery], true);
+    await assert.rejects(f.call({ op: 'start', provider: 'omp' }), /maxConcurrent/);
+    await f.release('active-turn');
+    await until(() => f.h.sentMessages.length === 1);
+    assert.equal(await f.state(id), 'completed');
+    await f.call({ op: 'start', provider: 'omp' });
+  }));
+}
+
 function createHarness(dir) {
   const handlers = new Map();
   const tools = new Map();
