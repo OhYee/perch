@@ -234,10 +234,14 @@ test('native discovery binds the launched process and does not claim another con
     closePane: async () => true,
     runCli: async args => {
       calls.push(args.slice());
-      if (args[0] === 'list') return ok([
-        { id: 'omp:foreign', kind: 'session', send: true, cwd: '/work', pid: 99 },
-        { id: 'omp:ours', kind: 'session', send: true, cwd: '/elsewhere', pid: 11 },
-      ]);
+      if (args[0] === 'list') {
+        const seen = calls.filter(item => item[0] === 'list').length;
+        if (seen === 1) return ok([]);
+        return ok([
+          { id: 'omp:foreign', kind: 'session', send: true, cwd: '/work', pid: 99 },
+          { id: 'omp:ours', kind: 'session', send: true, cwd: '/elsewhere', pid: 11 },
+        ]);
+      }
       if (args[0] === 'start') return ok({ provider: 'omp', mode: 'native', pane: { backend: 'tern', id: 'pane-ours' }, pid: 11 });
       if (args[0] === 'input' || args[0] === 'close') return ok({ accepted: true, id: args[1], closed: true });
       throw new Error(args.join(' '));
@@ -251,6 +255,7 @@ test('native discovery binds the launched process and does not claim another con
 });
 
 test('a foreign session is not claimed when the launched process never appears', async () => {
+  let lists = 0;
   const rt = createMcpRuntime({
     cwd: '/work',
     discoverTimeoutMs: 25,
@@ -258,7 +263,11 @@ test('a foreign session is not claimed when the launched process never appears',
     isTernLive: async () => false,
     closePane: async () => true,
     runCli: async args => {
-      if (args[0] === 'list') return ok([{ id: 'omp:foreign', kind: 'session', send: true, cwd: '/work', pid: 99 }]);
+      if (args[0] === 'list') {
+        lists += 1;
+        if (lists === 1) return ok([]);
+        return ok([{ id: 'omp:foreign', kind: 'session', send: true, cwd: '/work', pid: 99 }]);
+      }
       if (args[0] === 'start') return ok({ provider: 'omp', mode: 'native', pane: { backend: 'tern', id: 'pane-ours' }, pid: 11 });
       if (args[0] === 'input') return ok({ accepted: true });
       throw new Error(args.join(' '));
