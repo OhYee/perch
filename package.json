@@ -1,6 +1,6 @@
 {
   "name": "perch",
-  "version": "0.4.4",
+  "version": "0.5.0",
   "perchReleaseChannel": "stable",
   "private": true,
   "description": "Inspect and message live local coding-agent sessions",
