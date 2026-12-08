@@ -29,8 +29,9 @@ export function runPerchCli(args, { timeoutMs, env, signal, cwd, input, invocati
     if (input !== undefined && typeof input !== 'string') return reject(new Error('input must be a string'));
     const [command, ...prefix] = invocation;
     const isolated = process.platform !== 'win32';
-    // 组长等待查询及其输出结束，防止 CLI 先退出后组号被复用。
-    const guardian = 'trap ":" TERM; (trap "" TERM; IFS= read -r _ <&4 || kill -KILL "-$$") 1>&- 2>&- 3>&- & monitor=$!; "$@" 3>&- 4<&- & query=$!; exec 1>&- 2>&- 4<&-; wait "$query"; status=$?; if [ "$status" -eq 143 ]; then wait "$query" 2>/dev/null || :; fi; printf "%s\\n" "$status" >&3; while :; do wait "$monitor"; status=$?; [ "$status" -ge 128 ] || break; done; kill -KILL "-$$"';
+    // 1. 组长等待查询结束，避免 CLI 先退出后组号被复用；2. 非交互 shell 会把后台 stdin 接到 /dev/null，只有传入 input 时才用 fd 5 交回。
+    const handoff = input === undefined ? '"$@" 3>&- 4<&- & query=$!; exec 1>&- 2>&- 4<&-' : 'exec 5<&0; "$@" 0<&5 3>&- 4<&- 5<&- & query=$!; exec 1>&- 2>&- 4<&- 5<&-';
+    const guardian = `trap ":" TERM; (trap "" TERM; IFS= read -r _ <&4 || kill -KILL "-$$") 1>&- 2>&- 3>&- & monitor=$!; ${handoff}; wait "$query"; status=$?; if [ "$status" -eq 143 ]; then wait "$query" 2>/dev/null || :; fi; printf "%s\\n" "$status" >&3; while :; do wait "$monitor"; status=$?; [ "$status" -ge 128 ] || break; done; kill -KILL "-$$"`;
     const stdin = input === undefined ? 'ignore' : 'pipe';
     const child = spawn(isolated ? '/bin/sh' : command, isolated ? ['-c', guardian, 'perch-query', command, ...prefix, ...args] : [...prefix, ...args], {
       stdio: isolated ? [stdin, 'pipe', 'pipe', 'pipe', 'pipe'] : [stdin, 'pipe', 'pipe'], env, cwd, detached: isolated,
