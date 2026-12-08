@@ -628,6 +628,7 @@ export default function (pi: ExtensionAPI) {
   const retiredWorkers = new Map<string, RetiredWorker>();
   const boardBridge = createBoardBridge(uid);
   const ownedBoardRoots = new Set<string>();
+  const unidentifiedBoardGrants = new Map<string, string>();
   const roleReviewers = new Map<string, string>();
   const reviewsInFlight = new Set<string>();
   const reviewControllers = new Set<AbortController>();
@@ -1666,6 +1667,10 @@ export default function (pi: ExtensionAPI) {
         if (closedTask?.boardRoot) {
           try { withBoard(closedTask.boardRoot, store => store.releaseWorker(target, 'Perch worker closed.', name), false); } catch {}
         }
+        // 未识别任务无法恢复原生身份；显式关闭后同时撤销其临时授权。
+        const grant = unidentifiedBoardGrants.get(target);
+        if (grant) boardBridge.revoke(grant);
+        unidentifiedBoardGrants.delete(target);
       }
       updatePerchUi();
       return { id, closed: true, ...(paneClosed !== undefined ? { paneClosed } : {}) };
@@ -2273,6 +2278,7 @@ export default function (pi: ExtensionAPI) {
             const pendingId = `perch-pending:${boardToken ?? newSpawnToken()}`;
             const boundItem = commitBoardReservation(pendingId);
             retainedUnidentifiedBoard = true;
+            if (boardGrantToken) unidentifiedBoardGrants.set(pendingId, boardGrantToken);
             if (operation) { operation.id = pendingId; operation.pane = paneRef; }
             uncertainWorkers.add(pendingId);
             ensureTask(pendingId, {
@@ -3258,6 +3264,7 @@ export default function (pi: ExtensionAPI) {
       await Promise.allSettled(toClose.map(id => runPerchCli(['close', id, '--json'], { timeoutMs: 3000 }).catch(() => {})));
     }
     boardBridge.close();
+    unidentifiedBoardGrants.clear();
     server?.close();
     try { unlinkSync(path); } catch {}
   });
