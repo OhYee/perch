@@ -2,6 +2,31 @@ import { execFile, spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { promisify } from 'node:util';
 
+// 仅采样当前桥的身份；调用者仍须确保启动尚未被接管并已关闭监听。
+export function privateStartupGroup() {
+  // PID 1 取负值会广播信号，不能用作进程组目标。
+  if (!Number.isSafeInteger(process.pid) || process.pid <= 1) return false;
+  try {
+    const pid = String(process.pid);
+    if (process.platform === 'linux') {
+      const raw = readFileSync('/proc/self/stat', 'utf8');
+      const end = raw.lastIndexOf(')');
+      if (end < 0 || raw[end + 1] !== ' ' || raw.slice(0, raw.indexOf(' ')) !== pid) return false;
+      const fields = raw.slice(end + 2).split(' ', 4);
+      return fields[2] === pid && fields[3] === pid;
+    }
+    if (process.platform === 'darwin') {
+      const probe = spawnSync('/bin/ps', ['-p', pid, '-o', 'pid=,pgid=,stat='], {
+        encoding: 'utf8', timeout: 1000, killSignal: 'SIGKILL',
+      });
+      if (probe.error || probe.status !== 0 || typeof probe.stdout !== 'string') return false;
+      const match = /^\s*(\d+)\s+(\d+)\s+([A-Za-z+<>]+)\s*$/.exec(probe.stdout);
+      return match !== null && match[1] === pid && match[2] === pid && match[3].includes('s');
+    }
+  } catch { return false; }
+  return false;
+}
+
 // Linux 上未回收的僵尸仍能通过 signal 0；确认父进程及内核状态后再接管。
 export function startupChildAvailable(child) {
   if (!Number.isSafeInteger(child?.pid) || child.pid <= 0 || child.exitCode !== null || child.signalCode !== null) return false;

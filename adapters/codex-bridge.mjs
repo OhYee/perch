@@ -8,15 +8,23 @@ import net from 'node:net';
 import { managedDir, privateManagedDir } from './codex.mjs';
 import { clientVersion } from '../portable-runtime.mjs';
 import { bridgeHandoff } from './launch.mjs';
-import { startupChildAvailable } from './processes.mjs';
+import { privateStartupGroup, startupChildAvailable } from './processes.mjs';
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const generation = randomUUID();
+const startupGroupOwned = privateStartupGroup();
+if ((process.platform === 'linux' || process.platform === 'darwin') && !startupGroupOwned) {
+  if (process.connected) await new Promise(resolve => {
+    try { process.send({ ready: false, error: 'Cannot confirm private Codex startup process group' }, resolve); }
+    catch { resolve(); }
+  });
+  process.exit(1);
+}
 let child;
 const handoff = bridgeHandoff(() => {
   child.stdin.destroy();
   child.stdout.destroy();
-  void shutdown().catch(() => { process.exitCode = 1; });
+  void cancelStartup();
 }, { canAccept: () => !closing && !childClosed && startupChildAvailable(child) && server?.listening === true });
 child = spawn('codex', ['app-server', '--stdio'], { stdio: ['pipe', 'pipe', 'ignore'] });
 const requests = new Map();
@@ -37,6 +45,8 @@ let admission = null;
 let followUpFailure = null;
 let row;
 let server;
+let serverReady;
+let serverStopped;
 let socketPath;
 let closing = false;
 let shutdownPromise;
@@ -331,13 +341,29 @@ async function drainFollowUp() {
   }
 }
 
+async function cancelStartup() {
+  const shutdownResult = shutdown().catch(() => { process.exitCode = 1; });
+  try {
+    await serverStopped;
+    if (handoff.cancelled && !handoff.claimed && startupGroupOwned && privateStartupGroup()) {
+      try { process.kill(-process.pid, 'SIGKILL'); }
+      catch { process.stderr.write('Could not terminate Codex startup process group\n'); }
+    }
+    await shutdownResult;
+  } catch { process.exitCode = 1; }
+}
+
 async function shutdown(except) {
   if (shutdownPromise) return shutdownPromise;
   closing = true;
   followUpQueue.length = 0;
-  shutdownPromise = (async () => {
-    if (server?.listening) server.close();
+  serverStopped = (async () => {
+    if (serverReady) await serverReady.catch(() => {});
     for (const connection of connections) if (connection !== except) connection.destroy();
+    if (server?.listening) await new Promise(resolve => server.close(resolve));
+  })();
+  shutdownPromise = (async () => {
+    if (!except) await serverStopped;
     if (!childClosed) {
       child.kill('SIGTERM');
       const timer = setTimeout(() => child.kill('SIGKILL'), 2000);
@@ -405,6 +431,7 @@ async function handleClient(message) {
 }
 
 function accept(socket) {
+  if (closing || handoff.cancelled) return socket.destroy();
   connections.add(socket);
   socket.on('close', () => connections.delete(socket));
   socket.on('error', () => {});
@@ -468,8 +495,9 @@ try {
   row = { id: `codex:${threadId}`, provider: 'codex', pid: child.pid, cwd: thread.cwd ?? process.cwd(), title: typeof thread.name === 'string' ? thread.name : null,
     send: true, history: true, wait: true, close: true, historyMode: 'live', _threadId: threadId, _managed: true, _socket: socketPath, _protocolVersion: 2, _steerQueue: true, _generation: generation };
   server = net.createServer(accept);
-  await new Promise((resolve, reject) => { server.once('error', reject); server.listen(socketPath, resolve); });
-  if (closing || handoff.cancelled) { server.close(); throw new Error('Codex startup cancelled'); }
+  serverReady = new Promise((resolve, reject) => { server.once('error', reject); server.listen(socketPath, resolve); });
+  await serverReady;
+  if (closing || handoff.cancelled) throw new Error('Codex startup cancelled');
   await chmod(socketPath, 0o600);
   if (childClosed || closing || handoff.cancelled) throw new Error('Codex app-server exited during startup');
   handoff.ready(row);

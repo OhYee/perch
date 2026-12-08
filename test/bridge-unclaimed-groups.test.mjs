@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { lstat, mkdir, mkdtemp, readFile, rm, rmdir, unlink, writeFile } from 'node:fs/promises';
+import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -54,6 +55,46 @@ async function marker(path) {
 async function gone(path) {
   try { await lstat(path); return false; }
   catch (error) { if (error.code === 'ENOENT') return true; throw error; }
+}
+
+function socketInfo(path, provider, session) {
+  const request = provider === 'agy' ? { id: session.id, version: session._protocolVersion, method: 'info' }
+    : provider === 'codex' ? { method: 'info' } : { op: 'info' };
+  return new Promise((resolve, reject) => {
+    const socket = createConnection(path);
+    let data = '', finished = false;
+    const finish = (error, value) => {
+      if (finished) return;
+      finished = true;
+      socket.destroy();
+      if (error) reject(error); else resolve(value);
+    };
+    socket.setTimeout(3000, () => finish(new Error('Timed out reading session info')));
+    socket.on('connect', () => socket.write(JSON.stringify(request) + '\n'));
+    socket.on('error', error => finish(error));
+    socket.on('end', () => finish(new Error('Session socket closed without an info response')));
+    socket.on('data', chunk => {
+      data += chunk;
+      const end = data.indexOf('\n');
+      if (end < 0) return;
+      try { finish(null, JSON.parse(data.slice(0, end))); } catch (error) { finish(error); }
+    });
+  });
+}
+
+function assertSessionInfo(provider, session, info) {
+  if (provider === 'omp') {
+    assert.equal(info.ok, true);
+    assert.equal(info.id, session._runtimeId);
+    assert.equal(info.pid, session.pid);
+  } else if (provider === 'claude') {
+    assert.equal(info.id, session.id.slice('claude:'.length));
+    assert.equal(info.pid, session.pid);
+    assert.equal(info.running, true);
+  } else {
+    assert.equal(info.result?.id, session.id);
+    assert.equal(info.result?.pid, session.pid);
+  }
 }
 
 function signal(pid, name) {
@@ -145,8 +186,8 @@ int main(void) {
 }`;
 
 for (const provider of ['omp', 'codex', 'agy', 'claude']) {
-  for (const mode of provider === 'agy' || provider === 'claude' ? ['disconnect'] : ['disconnect', 'rejected accept']) {
-    test(`${provider}: ${mode} cleans the unclaimed process group only`, { skip: !supported, timeout: 45000 }, async () => {
+  for (const mode of [...(provider === 'agy' || provider === 'claude' ? ['disconnect'] : ['disconnect', 'rejected accept']), 'acknowledged', 'legacy']) {
+    test(`${provider}: ${mode} ${mode === 'acknowledged' || mode === 'legacy' ? 'keeps the claimed session alive' : 'cleans the unclaimed process group only'}`, { skip: !supported, timeout: 45000 }, async () => {
       const home = await mkdtemp(join(tmpdir(), 'perch-unclaimed-'));
       const bin = join(home, 'bin');
       const markerPath = join(home, 'provider.json');
@@ -183,7 +224,7 @@ for (const provider of ['omp', 'codex', 'agy', 'claude']) {
         bridge = spawn(process.execPath, ['-e', entry, home], {
           cwd: home, detached: true, stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
           env: { HOME: home, PATH: bin, TMPDIR: home, XDG_STATE_HOME: join(home, 'state'), CODEX_HOME: join(home, 'codex'),
-            PERCH_LAUNCH_ACK: '1', PROVIDER: provider, MARKER: markerPath, THREAD: randomUUID(),
+            ...(mode === 'legacy' ? {} : { PERCH_LAUNCH_ACK: '1' }), PROVIDER: provider, MARKER: markerPath, THREAD: randomUUID(),
             FIXTURE_RUNTIME: process.execPath, FIXTURE_HELPER: helperSource, FIXTURE_TRACE: tracePath, AGY_FIXTURE_LOG: agyLog },
         });
         const messages = [];
@@ -209,7 +250,8 @@ for (const provider of ['omp', 'codex', 'agy', 'claude']) {
           const agyMethods = agyRows.split('\n').filter(Boolean).map(line => { try { return JSON.parse(line).method; } catch { return null; } }).filter(method => ['initialize', 'session/new', 'session/set_config_option'].includes(method));
           assert.fail(`${error.message}; phases=${JSON.stringify(trace.trim().split('\n').filter(Boolean))}; agyMethods=${JSON.stringify(agyMethods)}; bridgeExit=${bridge.exitCode}; bridgeSignal=${bridge.signalCode}; ipc=${bridge.connected}; stderrKinds=${JSON.stringify([...stderrKinds])}`);
         }
-        assert.ok(offer.startupToken);
+        if (mode === 'legacy') assert.equal(offer.startupToken, undefined);
+        else assert.ok(offer.startupToken);
         if (provider === 'claude') {
           assert.match(offer.session.id, /^claude:[0-9a-f-]{36}$/i);
           socket = join('/tmp', `agent-session-claude-${process.getuid()}`, `${offer.session.id.slice('claude:'.length)}.sock`);
@@ -229,6 +271,27 @@ for (const provider of ['omp', 'codex', 'agy', 'claude']) {
         for (const state of [providerState, helperState]) {
           assert.equal(state.group, bridge.pid);
           if (process.platform === 'linux') assert.equal(state.session, bridge.pid);
+        }
+        if (mode === 'acknowledged' || mode === 'legacy') {
+          if (mode === 'acknowledged') {
+            await new Promise((resolve, reject) => bridge.send({ accept: offer.startupToken }, error => error ? reject(error) : resolve()));
+            await until(() => messages.some(message => message.accepted === offer.startupToken), 'startup acknowledgment');
+          }
+          // 回执可能先于桥内写入回调到达；info 成功证明桥已完成认领。
+          const confirmed = await until(async () => {
+            const response = await socketInfo(socket, provider, offer.session);
+            return typeof response.error === 'string' && /starting/i.test(response.error) ? false : response;
+          }, 'claimed session info');
+          assertSessionInfo(provider, offer.session, confirmed);
+          bridge.disconnect();
+          await sleep(200);
+          assert.ok(matches(await status(bridge.pid, home), bridgeIdentity), 'claimed bridge must remain alive');
+          assert.ok(matches(await status(owned.provider.pid, home), owned.provider), 'claimed provider must remain alive');
+          assert.ok(matches(await status(owned.helper.pid, home), owned.helper), 'claimed helper must remain alive');
+          assert.ok(matches(await status(sibling.pid, home), siblingIdentity), 'unrelated sibling must remain alive');
+          assertSessionInfo(provider, offer.session, await socketInfo(socket, provider, offer.session));
+          if (mode === 'legacy') assert.equal(messages.some(message => message.accepted !== undefined), false);
+          return;
         }
         if (mode === 'disconnect') {
           bridge.disconnect();

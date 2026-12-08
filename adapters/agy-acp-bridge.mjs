@@ -5,7 +5,7 @@ import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { clientVersion } from '../portable-runtime.mjs';
 import { bridgeHandoff } from './launch.mjs';
-import { startupChildAvailable } from './processes.mjs';
+import { privateStartupGroup, startupChildAvailable } from './processes.mjs';
 import {
   MiB, admissionMs, descriptor, entry, failure, mode, object, opaqueId, ownerRecord, privateSocketDir,
   problems, protocolVersion, publishRecord, readFrames, requestBytes, sessionDirectory, socketPath,
@@ -38,9 +38,18 @@ const admissionErrors = new Set([-32700, -32600, -32601, -32602, -32000, -32002]
 let child, exited, server, bound, directory, lock, ownMarker, ownDescriptor, madeDirectory;
 let providerId, title = null, supportsClose = false, row, replay, active, last = completed;
 let nextId = 0, historyBytes = 0, omitted = false, closing = false, fault, shutdownTask;
-const handoff = bridgeHandoff(() => stopTransport('stopped'), {
+const handoff = bridgeHandoff(() => {
+  stopTransport('stopped');
+  if (row || closing) void shutdown().then(terminateUnclaimedGroup).catch(() => { process.exitCode = 1; });
+}, {
   canAccept: () => !closing && usable() && startupChildAvailable(child) && server?.listening === true,
 });
+
+function terminateUnclaimedGroup() {
+  if (!handoff.cancelled || handoff.claimed || !child?.pid || !privateStartupGroup()) return;
+  try { process.kill(-process.pid, 'SIGKILL'); }
+  catch { process.stderr.write('Could not terminate AGY startup process group\n'); }
+}
 
 function failed(reason) { return { status: 'failed', error: problems[reason] }; }
 function usable() {
@@ -413,7 +422,7 @@ function shutdown(graceful = false, reason, requester) {
   closing = true;
   if (!active) followUpQueue.length = 0;
   shutdownTask = (async () => {
-    if (server?.listening) server.close();
+    const serverClosed = server?.listening ? new Promise(resolve => server.close(resolve)) : null;
     if (active) {
       if (graceful) writeAcp({ method: 'session/cancel', params: { sessionId: providerId } });
       const result = reason === 'protocol' ? failed(reason) : { status: 'interrupted', ...(reason ? { error: problems[reason] } : {}) };
@@ -427,6 +436,8 @@ function shutdown(graceful = false, reason, requester) {
       await stopChild(graceful);
       childStopped = true;
     } finally {
+      // 先关闭监听并完成持久化身份清理，再结束未接管的进程组。
+      if (serverClosed && !requester) await serverClosed;
       try {
         const info = bound && await entry(socket);
         if (info && info.dev === bound.dev && info.ino === bound.ino) await unlink(socket);
@@ -502,6 +513,7 @@ for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => {
 process.umask(0o077);
 try {
   if (!process.connected || !['new', 'load'].includes(operation)) throw failure('startup');
+  if ((process.platform === 'linux' || process.platform === 'darwin') && !privateStartupGroup()) throw failure('startup');
   await takeOwnership();
   if (fault) throw failure(fault);
   const cwd = process.cwd();
@@ -539,7 +551,7 @@ try {
     historyMode: 'live', _agy: 'managed', _socket: socket, _protocolVersion: protocolVersion, _generation: generation };
   handoff.ready(row);
 } catch (error) {
-  await shutdown().catch(() => {});
+  await shutdown().then(terminateUnclaimedGroup).catch(() => {});
   if (process.connected) process.send({ ready: false, error: problems[error.reason] ?? problems.startup }, () => {});
   process.exitCode = 1;
 }

@@ -1,6 +1,5 @@
 import { spawn } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
 import { chmod, lstat, mkdir, mkdtemp, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { homedir } from 'node:os';
@@ -8,7 +7,7 @@ import { dirname, isAbsolute, join, relative } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { bridgeHandoff } from './launch.mjs';
-import { startupChildAvailable } from './processes.mjs';
+import { privateStartupGroup, startupChildAvailable } from './processes.mjs';
 
 const uid = process.getuid();
 const socketDir = `/tmp/agent-session-${uid}`;
@@ -21,7 +20,7 @@ const savedPath = resuming ? startupArgs[1] : undefined;
 const savedId = resuming ? startupArgs.pop() : undefined;
 let child, server, socketPath, identity, sessionId, sessionFile;
 let ready = false, stopped = false, invalid = false, active = null, latest = null;
-let startupGroupOwned = false, startupFailed = false, serverBound = false, serverClosed = false;
+let startupGroupOwned = false, startupFailed = false, serverBound = false, serverListening = false, serverClosed = false;
 let chunked = null;
 const pending = new Map();
 const pendingSteers = new Set();
@@ -31,20 +30,8 @@ const decoder = new TextDecoder('utf-8', { fatal: true });
 const handoff = bridgeHandoff(() => failStartup('OMP startup disconnected'), {
   canAccept: () => !stopped && startupChildAvailable(child) && server?.listening === true,
 });
-// 仅当本桥是新会话的组长时，才能在未接管取消时结束整个进程组。
-function privateStartupGroup() {
-  try {
-    const raw = readFileSync('/proc/self/stat', 'utf8');
-    const end = raw.lastIndexOf(')');
-    if (end < 0 || raw[end + 1] !== ' ') return false;
-    const fields = raw.slice(end + 2).split(' ', 4);
-    return fields[2] === String(process.pid) && fields[3] === String(process.pid);
-  } catch { return false; }
-}
-
-
 function terminateUnclaimedGroup() {
-  if (!handoff.cancelled || !startupGroupOwned || !child?.pid || (serverBound && !serverClosed)) return;
+  if (!handoff.cancelled || handoff.claimed || !startupGroupOwned || !child?.pid || (serverBound && !serverClosed) || !privateStartupGroup()) return;
   try { process.kill(-process.pid, 'SIGKILL'); }
   catch { process.stderr.write('Could not terminate OMP startup process group\n'); }
 }
@@ -217,11 +204,26 @@ async function initialize() {
     identity = `omp:${child.pid}:${randomBytes(16).toString('hex')}`;
     socketPath = join(socketDir, `${child.pid}-${randomBytes(16).toString('hex')}.sock`);
     server = createServer(handleSocket);
-    server.on('error', () => { if (!ready) failStartup('OMP local endpoint failed'); else { stopped = true; child.kill('SIGTERM'); } });
+    server.on('error', () => {
+      if (!serverListening && !server.listening) serverBound = false;
+      if (!ready) failStartup('OMP local endpoint failed'); else { stopped = true; child.kill('SIGTERM'); }
+    });
     server.on('close', () => { serverClosed = true; if (startupFailed) terminateUnclaimedGroup(); });
-    await new Promise((resolve, reject) => { server.once('error', reject); server.listen(socketPath, resolve); });
-    serverBound = true;
-    if (stopped || handoff.cancelled) { server.close(); throw new Error('OMP startup cancelled'); }
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      serverBound = true;
+      try {
+        server.listen(socketPath, () => {
+          serverListening = true;
+          if ((stopped || handoff.cancelled) && server.listening) server.close();
+          resolve();
+        });
+      } catch (error) {
+        serverBound = false;
+        reject(error);
+      }
+    });
+    if (stopped || handoff.cancelled) { if (server.listening) server.close(); throw new Error('OMP startup cancelled'); }
     await chmod(socketPath, 0o600);
     const session = row(state);
     ready = true;
@@ -372,7 +374,7 @@ try {
   if (!stateStat.isDirectory() || stateStat.uid !== uid || (stateStat.mode & 0o077)) throw new Error('OMP state directory is not private');
   sessionDir = resuming ? dirname(savedPath) : await mkdtemp(join(stateDir, 'omp-'));
   if (stopped || handoff.cancelled) throw new Error('OMP startup cancelled');
-  if (process.platform === 'linux') {
+  if (process.platform === 'linux' || process.platform === 'darwin') {
     startupGroupOwned = privateStartupGroup();
     if (!startupGroupOwned) throw new Error('Cannot confirm private OMP startup process group');
   }

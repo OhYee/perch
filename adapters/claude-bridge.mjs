@@ -9,7 +9,7 @@ import { bridgeDir, privateBridgeDir, terminalSafeText, trackPending, validateNa
 import { systemLanguage } from '../locale.mjs';
 import { translateDiagnostic } from '../diagnostics.mjs';
 import { bridgeHandoff } from './launch.mjs';
-import { startupChildAvailable } from './processes.mjs';
+import { privateStartupGroup, startupChildAvailable } from './processes.mjs';
 
 const lang = systemLanguage();
 
@@ -17,15 +17,21 @@ async function main() {
   const [executable, ...options] = process.argv.slice(2);
   const managed = options[0] === '--managed';
   const model = managed && options[1] === '--model' && options.length === 3 ? options[2] : undefined;
-  let beginClose;
+  let beginClose, terminateUnclaimedGroup;
   const unclaimedConnections = new Set();
   const handoff = managed ? bridgeHandoff(() => {
     for (const socket of unclaimedConnections) socket.destroy();
-    if (beginClose) beginClose(); else process.exit(1);
+    if (beginClose) {
+      beginClose();
+      terminateUnclaimedGroup();
+    } else process.exit(1);
   }, { canAccept: () => running && !closing && server.listening && startupChildAvailable(child) }) : null;
   if (!executable || !isAbsolute(executable) ||
       (options.length && !(managed && (options.length === 1 || model)))) {
     throw new Error(translateDiagnostic('Pass the absolute path to the trusted native Claude executable, not a wrapper.', lang));
+  }
+  if (managed && (process.platform === 'linux' || process.platform === 'darwin') && !privateStartupGroup()) {
+    throw new Error('Cannot confirm private Claude startup process group');
   }
   const binary = await validateNativeExecutable(executable).catch(error => {
     throw new Error(translateDiagnostic(error.message, lang));
@@ -56,6 +62,8 @@ async function main() {
   let listening = false;
   let ready = false;
   let closing = false;
+  let serverClosed = false;
+  let listenFailed = false;
   let killTimer;
   let expiryTimer;
   let admissionTimer;
@@ -285,13 +293,25 @@ async function main() {
     stopChild();
     if (server.listening) server.close();
   };
+  terminateUnclaimedGroup = () => {
+    // 监听器关闭后才结束进程组，避免遗留 socket 或影响已接管的会话。
+    if (!handoff?.cancelled || handoff.claimed || !child.pid || !(serverClosed || listenFailed) || !privateStartupGroup()) return;
+    try { process.kill(-process.pid, 'SIGKILL'); }
+    catch { process.stderr.write('Could not terminate Claude startup process group\n'); }
+  };
   server.on('error', () => {
+    listenFailed = !listening && !server.listening;
     stopChild();
     if (managed && !ready && process.connected) process.send({ ready: false, error: 'Claude bridge could not start' }, () => {});
     process.stderr.write(translateDiagnostic('Claude bridge could not start.', lang) + '\n');
     process.exitCode = 1;
+    terminateUnclaimedGroup();
   });
-  server.on('close', () => { clearTimeout(expiryTimer); });
+  server.on('close', () => {
+    clearTimeout(expiryTimer);
+    serverClosed = true;
+    terminateUnclaimedGroup();
+  });
   server.listen(socketPath, () => {
     listening = true;
     if (!running) { server.close(); return; }
