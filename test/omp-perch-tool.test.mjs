@@ -241,6 +241,28 @@ test('OMP stale wait cannot overwrite a newer turn or same-turn confirmed comple
   assert.equal(await f.state(id), 'completed', 'a timeout cannot revoke same-turn completion');
 }));
 
+for (const event of ['session_switch', 'session_shutdown']) {
+  for (const retired of [false, true]) {
+    test(`OMP cleans confirmed late managed recovery after ${event} (${retired ? 'retired' : 'unowned'})`, () => withRaceFixture(async f => {
+      const id = retired ? (await f.call({ op: 'start', provider: 'omp' })).details.id : 'omp:persisted';
+      if (retired) await f.call({ op: 'close', id });
+      const initialCloses = (await f.calls()).filter(c => c.args[0] === 'close').length;
+      await f.plan({ resume: { gate: 'recovery' } });
+      const pending = f.call(retired ? { op: 'send', id, text: 'must not send' } : { op: 'resume', id }).catch(error => error);
+      await f.entered('recovery');
+      if (event === 'session_switch') await f.h.handlers.get('session_before_switch')({}, f.h.ctx);
+      await f.h.handlers.get(event)({}, f.h.ctx);
+      await f.release('recovery');
+      assert.match((await pending).message ?? '', /session|shutdown|changed/i);
+      const calls = await f.calls();
+      assert.equal(calls.filter(c => c.args[0] === 'close' && c.args[1] === id).length, initialCloses + 1, 'confirmed recovery must be closed by its original generation');
+      assert.equal(calls.filter(c => ['send', 'wait'].includes(c.args[0])).length, 0);
+      await f.h.handlers.get('session_shutdown')({}, f.h.ctx);
+      assert.equal((await f.calls()).filter(c => c.args[0] === 'close').length, initialCloses + 1, 'cleanup must not close the same recovery twice');
+    }));
+  }
+}
+
 for (const event of ['session_before_switch', 'session_shutdown']) {
   for (const operation of ['send', 'resume', 'start']) {
     test(`OMP isolates late ${operation} receipt after ${event}`, () => withRaceFixture(async f => {
