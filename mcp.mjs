@@ -97,10 +97,10 @@ function waitSeconds(value = 30) {
   return value;
 }
 // 错误标记保留结构化发送回执和每项等待状态，不丢弃失败条目。
-function toolFailed(data) {
-  if (Array.isArray(data)) return data.some(toolFailed);
+function toolFailed(name, data) {
+  if (name === 'perch_wait_all' && Array.isArray(data)) return data.some(row => toolFailed('perch_wait', row));
   return data?.incomplete === true || (isObject(data) && Object.hasOwn(data, 'accepted') && data.accepted !== true) ||
-    ['failed', 'interrupted', 'needs_input'].includes(data?.status);
+    (name === 'perch_wait' && ['failed', 'interrupted', 'needs_input'].includes(data?.status));
 }
 
 export function createMcpRuntime({ env = process.env, cwd = process.cwd(), runCli = runPerchCli } = {}) {
@@ -279,7 +279,7 @@ export function createMcpRuntime({ env = process.env, cwd = process.cwd(), runCl
         return tracked(id, async signal => {
           try {
             const data = await callTool(msg.params.name, msg.params.arguments ?? {}, signal);
-            return { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }], isError: toolFailed(data) } };
+            return { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }], isError: toolFailed(msg.params.name, data) } };
           } catch (error) {
             return { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: error instanceof Error ? error.message : String(error) }], isError: true } };
           }
