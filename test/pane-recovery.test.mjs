@@ -2,11 +2,127 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
 import { once } from 'node:events';
-import { chmod, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { createConnection } from 'node:net';
+import extension from '../omp-extension.ts';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { BoardStore } from '../board/store.ts';
-import { directorHasExited } from '../board/runtime.ts';
+import { boardPath, directorHasExited } from '../board/runtime.ts';
+
+// 使用假 CLI、假终端和临时看板复现内联任务发现失败，不接触真实提供方。
+async function inlineFixture(t, maxConcurrent = 0) {
+  const dir = await mkdtemp(join(tmpdir(), 'perch-inline-'));
+  const bin = join(dir, 'perch-fixture'), closed = join(dir, 'closed');
+  const promptPath = join(dir, 'prompt'), fail = join(dir, 'fail');
+  const root = join(dir, 'main.jsonl');
+  await mkdir(join(dir, '.perch'));
+  await writeFile(join(dir, '.perch/config.yml'), `maxConcurrent: ${maxConcurrent}\n`);
+  await writeFile(bin, `#!${process.execPath}
+const fs = require('node:fs');
+const a = process.argv.slice(2);
+if (a[0] === 'list') console.log('[]');
+else if (a[0] === 'send') { console.log(JSON.stringify({accepted:false})); console.error('Session is closed'); process.exit(1); }
+else if (a[0] === 'start') {
+  if (a[2] && !a[2].startsWith('--')) fs.writeFileSync(${JSON.stringify(promptPath)}, fs.readFileSync(a[2].split(':').pop()));
+  if (fs.existsSync(${JSON.stringify(fail)})) { console.error('start failed'); process.exit(1); }
+  console.log(JSON.stringify({pane:{backend:'tern',id:'pane-1'}}));
+} else console.log('{}');
+`, { mode: 0o700 });
+  await writeFile(join(dir, 'tern'), `#!${process.execPath}\nrequire('node:fs').appendFileSync(${JSON.stringify(closed)}, 'closed\\n');\n`, { mode: 0o700 });
+  const previous = { ...process.env };
+  Object.assign(process.env, { HOME: dir, PERCH_CONFIG_DIR: join(dir, 'config'), PI_CODING_AGENT_DIR: join(dir, 'agent'),
+    PERCH_BIN: bin, PERCH_NATIVE_DISCOVER_MS: '100', PERCH_HEARTBEAT_MS: '0', PATH: `${dir}:${process.env.PATH}` });
+  const handlers = new Map(), tools = new Map();
+  const ctx = { mode: 'rpc', cwd: dir, agent: { kind: 'main', id: 'main' }, isIdle: () => true,
+    hasPendingMessages: () => false, hasUI: false, ui: {}, sessionManager: {
+      getSessionId: () => 'test', getSessionFile: () => root, getBranch: () => [], getEntries: () => [] } };
+  extension({ arktype: x => x, on: (name, fn) => handlers.set(name, fn), registerCommand() {},
+    registerTool: tool => tools.set(tool.name, tool), getSessionName: () => 'test' });
+  await mkdir(dirname(boardPath(root)), { recursive: true });
+  const store = new BoardStore(boardPath(root));
+  const shutdown = () => handlers.get('session_shutdown')({}, ctx);
+  t.after(async () => { await shutdown(); store.close(); process.env = previous; await rm(dir, { recursive: true, force: true }); });
+  const call = params => tools.get('perch').execute('test', params, undefined, undefined, ctx);
+  const item = title => store.apply({ kind: 'main', id: 'main' }, { op: 'create', title, criteria: 'done' }).items.find(i => i.title === title).id;
+  const snapshotGrant = async () => {
+    const prompt = await readFile(promptPath, 'utf8');
+    const socketPath = /--socket ['"]?(\S+?\.sock)['"]?/.exec(prompt)?.[1];
+    const token = /--token ['"]?([0-9a-f]{48})/.exec(prompt)?.[1];
+    assert.ok(socketPath && token);
+    return new Promise((resolve, reject) => {
+      const socket = createConnection(socketPath);
+      let data = '';
+      socket.on('connect', () => socket.write(JSON.stringify({ token, op: 'snapshot' }) + '\n'));
+      socket.on('data', chunk => { data += chunk; });
+      socket.on('end', () => resolve(JSON.parse(data)));
+      socket.on('error', reject);
+    });
+  };
+  return { call, item, store, fail, shutdown, snapshotGrant, promptPath,
+    wasClosed: () => readFile(closed, 'utf8').then(() => true, () => false),
+    start: item => call({ op: 'start', provider: 'agy', native: true, prompt: 'work', name: 'inline', notify: false,
+      ...(item ? { item, boardRole: 'execute' } : {}) }) };
+}
+
+test('OMP extension discovery timeout preserves native AGY pane already given work', async t => {
+  const f = await inlineFixture(t);
+  await assert.rejects(f.start(), /pane|session/i);
+  assert.equal(await f.wasClosed(), false, 'discovery timeout must not close an inline task');
+});
+
+test('unregistered native AGY keeps its board grant while failed launch revokes it', async t => {
+  const f = await inlineFixture(t);
+  const first = f.item('first');
+  await assert.rejects(f.start(first), /pane|session/i);
+  assert.equal((await f.snapshotGrant()).ok, true);
+  assert.equal(f.store.snapshot().items.find(i => i.id === first).state, 'working');
+  const second = f.item('second');
+  await writeFile(f.fail, 'fail');
+  await assert.rejects(f.start(second), /start failed/);
+  const revoked = await f.snapshotGrant();
+  assert.equal(revoked.ok, false);
+  assert.match(revoked.error, /invalid or expired/);
+  assert.equal(f.store.snapshot().items.find(i => i.id === second).state, 'unassigned');
+});
+
+test('native AGY auto-resume timeout keeps pane given inline work', async t => {
+  const f = await inlineFixture(t, 1);
+  const id = 'agy:native-123.0123456789abcdef-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  await assert.rejects(f.call({ op: 'send', id, text: 'work' }), /pane|session/i);
+  assert.match(await readFile(f.promptPath, 'utf8'), /work/);
+  assert.equal(await f.wasClosed(), false);
+  await assert.rejects(f.call({ op: 'send', id, text: 'retry' }), /unknown/);
+  await assert.rejects(f.call({ op: 'start', provider: 'omp', native: false }), /maxConcurrent/);
+  await f.call({ op: 'close', id });
+  assert.equal(await f.wasClosed(), true);
+});
+
+test('perch-pending inline worker occupies maxConcurrent until manually closed', async t => {
+  const f = await inlineFixture(t, 1);
+  await assert.rejects(f.start(f.item('pending')), /pane|session/i);
+  const pending = (await f.call({ op: 'list', owned: true })).details[0];
+  assert.match(pending.id, /^perch-pending:/);
+  assert.equal(pending.state, 'running');
+  await assert.rejects(f.call({ op: 'start', provider: 'omp', native: false }), /maxConcurrent/);
+  await f.call({ op: 'close', id: pending.id });
+  assert.equal(await f.wasClosed(), true);
+  assert.equal((await f.snapshotGrant()).ok, false);
+  await writeFile(f.fail, 'fail');
+  await assert.rejects(f.call({ op: 'start', provider: 'omp', native: false }), /start failed/);
+});
+
+test('session_shutdown recovers pending binding only for its director', async t => {
+  const f = await inlineFixture(t);
+  const own = f.item('own'), other = f.item('other');
+  f.store.beginSpawn('other-token', other, 'execute', 'other-director');
+  f.store.commitSpawn('other-token', 'perch-pending:other-token');
+  await assert.rejects(f.start(own), /pane|session/i);
+  assert.equal(f.store.snapshot().items.find(i => i.id === own).state, 'working');
+  await f.shutdown();
+  assert.equal(f.store.snapshot().items.find(i => i.id === own).state, 'unassigned');
+  assert.equal(f.store.snapshot().items.find(i => i.id === other).owner, 'perch-pending:other-token');
+});
 
 // 每个主控在独立进程加载真实扩展；所有提供方、窗格和会话都是临时合成资源。
 const director = `
