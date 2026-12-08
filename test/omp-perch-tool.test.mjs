@@ -241,6 +241,68 @@ test('OMP stale wait cannot overwrite a newer turn or same-turn confirmed comple
   assert.equal(await f.state(id), 'completed', 'a timeout cannot revoke same-turn completion');
 }));
 
+test('OMP previous-generation recovery blocks a new holder until cleanup finishes', () => withRaceFixture(async f => {
+  const id = 'omp:persisted';
+  await f.plan({ resume: { gate: 'recovering' }, close: { gate: 'cleaning' } });
+  const pending = f.call({ op: 'resume', id }).catch(error => error);
+  await f.entered('recovering');
+  await f.h.handlers.get('session_before_switch')({}, f.h.ctx);
+  await f.h.handlers.get('session_switch')({}, f.h.ctx);
+  await assert.rejects(f.call({ op: 'resume', id }), /previous session|closing|unknown/);
+  await f.release('recovering');
+  await f.entered('cleaning');
+  await assert.rejects(f.call({ op: 'resume', id }), /previous session|closing|unknown/);
+  await f.release('cleaning');
+  await pending;
+  await f.plan({});
+  await f.call({ op: 'resume', id });
+  assert.equal((await f.calls()).filter(c => c.args[0] === 'resume').length, 2);
+  assert.equal((await f.calls()).filter(c => c.args[0] === 'close').length, 1);
+  assert.equal(await f.state(id), 'idle');
+}));
+
+test('OMP shutdown waits for late recovery cleanup before returning', () => withRaceFixture(async f => {
+  await f.plan({ resume: { gate: 'recovering' }, close: { gate: 'cleaning' } });
+  const pending = f.call({ op: 'resume', id: 'omp:persisted' }).catch(error => error);
+  await f.entered('recovering');
+  let stopped = false;
+  const shutdown = f.h.handlers.get('session_shutdown')({}, f.h.ctx).then(() => { stopped = true; });
+  await f.release('recovering');
+  await f.entered('cleaning');
+  assert.equal(stopped, false);
+  await f.release('cleaning');
+  await pending;
+  await shutdown;
+  assert.equal(stopped, true);
+  assert.equal((await f.calls()).filter(c => c.args[0] === 'close').length, 1);
+}));
+
+test('OMP unknown late-recovery cleanup keeps capacity reserved until explicit close', () => withRaceFixture(async f => {
+  const id = 'omp:persisted';
+  await f.plan({ resume: { gate: 'recovering' }, close: { reply: { id, closed: null } } });
+  const pending = f.call({ op: 'resume', id }).catch(error => error);
+  await f.entered('recovering');
+  await f.h.handlers.get('session_before_switch')({}, f.h.ctx);
+  await f.release('recovering');
+  await pending;
+  await assert.rejects(f.call({ op: 'resume', id }), /closing|unknown/);
+  await assert.rejects(f.call({ op: 'start', provider: 'omp' }), /maxConcurrent/);
+  await f.plan({});
+  await f.call({ op: 'close', id });
+  await f.call({ op: 'resume', id });
+}));
+
+test('OMP mismatched late recovery receipt never authorizes closing another identity', () => withRaceFixture(async f => {
+  await f.plan({ resume: { gate: 'recovering', reply: { id: 'omp:replacement' } } });
+  const pending = f.call({ op: 'resume', id: 'omp:persisted' }).catch(error => error);
+  await f.entered('recovering');
+  await f.h.handlers.get('session_before_switch')({}, f.h.ctx);
+  await f.release('recovering');
+  assert.match((await pending).message, /unknown/);
+  await f.h.handlers.get('session_shutdown')({}, f.h.ctx);
+  assert.equal((await f.calls()).filter(c => c.args[0] === 'close').length, 0);
+}));
+
 for (const event of ['session_switch', 'session_shutdown']) {
   for (const retired of [false, true]) {
     test(`OMP cleans confirmed late managed recovery after ${event} (${retired ? 'retired' : 'unowned'})`, () => withRaceFixture(async f => {
@@ -251,9 +313,11 @@ for (const event of ['session_switch', 'session_shutdown']) {
       const pending = f.call(retired ? { op: 'send', id, text: 'must not send' } : { op: 'resume', id }).catch(error => error);
       await f.entered('recovery');
       if (event === 'session_switch') await f.h.handlers.get('session_before_switch')({}, f.h.ctx);
-      await f.h.handlers.get(event)({}, f.h.ctx);
+      const lifecycle = f.h.handlers.get(event)({}, f.h.ctx);
+      if (event === 'session_switch') await lifecycle;
       await f.release('recovery');
       assert.match((await pending).message ?? '', /session|shutdown|changed/i);
+      await lifecycle;
       const calls = await f.calls();
       assert.equal(calls.filter(c => c.args[0] === 'close' && c.args[1] === id).length, initialCloses + 1, 'confirmed recovery must be closed by its original generation');
       assert.equal(calls.filter(c => ['send', 'wait'].includes(c.args[0])).length, 0);
@@ -271,9 +335,11 @@ for (const event of ['session_before_switch', 'session_shutdown']) {
       const pending = f.call(operation === 'start' ? { op: operation, provider: 'omp', prompt: 'late' }
         : { op: operation, id, text: 'late', notify: true }).catch(error => error);
       await f.entered('late');
-      await f.h.handlers.get(event)({}, f.h.ctx);
+      const lifecycle = f.h.handlers.get(event)({}, f.h.ctx);
+      if (event !== 'session_shutdown') await lifecycle;
       await f.release('late');
       const result = await pending;
+      await lifecycle;
       assert.match(result.message ?? '', /session|shutdown|stale|changed/i);
       assert.equal(f.h.sentMessages.length, 0);
       assert.equal((await f.calls()).filter(c => c.args[0] === 'wait').length, 0, 'late receipt must not start a watcher');

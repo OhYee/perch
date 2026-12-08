@@ -876,6 +876,9 @@ export default function (pi: ExtensionAPI) {
   function reserveWorker(id: string | undefined, maxConcurrent: number): WorkerOperation {
     if (stopping) throw new Error('Perch session is shutting down.');
     const key = id ? workerKey(id) : undefined;
+    if (key && [...workerOperations].some(op => op.epoch !== sessionEpoch && workerKey(op.id ?? '') === key)) {
+      throw new Error(`Worker ${id} is still settling in a previous session; retry after cleanup.`);
+    }
     if (key && [...closingWorkers, ...uncertainWorkers, ...uncertainCloses].some(target => workerKey(target) === key)) {
       throw new Error(`Worker ${id} is closing or its outcome is unknown; inspect it before retrying.`);
     }
@@ -912,15 +915,32 @@ export default function (pi: ExtensionAPI) {
   // 恢复结果必须携带明确身份；未知结果保留名额并禁止再次自动恢复。
   async function resumeManagedWorker(id: string, signal?: AbortSignal, operation?: WorkerOperation) {
     checkOperation(operation);
+    let confirmed = false;
     try {
       const result = await runPerchCli(['resume', id, '--json'], { signal, timeoutMs: 45000 });
       if (result.code !== 0) throw new Error(cliErrorMessage(result, 'perch resume failed'));
       const resumed = parseJson(result.stdout) as { id?: string; provider?: string } | undefined;
       if (!resumed || resumed.id !== id) throw new Error(`Resume outcome for ${id} is unknown; inspect the session before retrying.`);
+      // 1. 身份确认后先承担归属责任，不能因代际已变而遗失实际恢复的进程。
+      confirmed = true;
+      ownedSessions.add(id);
+      if (stopping || (operation && operation.epoch !== sessionEpoch)) {
+        // 2. 原操作保留屏障直到清理完成；新代际不能在此期间接管相同 ID。
+        uncertainCloses.add(id);
+        try {
+          const cleanup = await runPerchCli(['close', id, '--json'], { timeoutMs: 3000 });
+          const receipt = parseJson(cleanup.stdout) as { id?: string; closed?: boolean } | undefined;
+          if (cleanup.code === 0 && receipt?.id === id && receipt.closed === true) {
+            ownedSessions.delete(id);
+            uncertainCloses.delete(id);
+            uncertainWorkers.delete(id);
+          }
+        } catch { /* 未确认清理时保留归属与名额，供显式关闭或 shutdown 重试。 */ }
+      }
       checkOperation(operation);
       return resumed as { id: string; provider?: string };
     } catch (error) {
-      uncertainWorkers.add(id);
+      if (!confirmed) uncertainWorkers.add(id);
       throw error;
     }
   }
@@ -3186,6 +3206,8 @@ export default function (pi: ExtensionAPI) {
     for (const root of ownedBoardRoots) recoverBoard(root, 'Director session shut down.', 'all', ctx);
     ownedBoardRoots.clear();
 
+    // 等待在途启动/恢复处理迟到回执及清理，再关闭仍归属本扩展的资源。
+    await Promise.allSettled([...workerOperations].map(operation => operation.done));
     const toClose = [...ownedSessions];
     ownedSessions.clear();
     roleReviewers.clear();
