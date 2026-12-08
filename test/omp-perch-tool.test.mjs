@@ -311,6 +311,7 @@ test('OMP late-start cleanup with unknown close outcome retains its reserved slo
 }));
 
 test('OMP cannot bypass unknown native close through a new process handle for the same conversation', () => withRaceFixture(async f => {
+  await writeFile(join(f.dir, '.perch/config.yml'), 'maxConcurrent: 2\n');
   const conversation = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
   const oldId = `agy:native-111.0123456789abcdef-${conversation}`;
   const newId = `agy:native-222.0123456789abcdef-${conversation}`;
