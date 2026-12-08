@@ -76,9 +76,13 @@ async function cleanupGroup(group, identities, token) {
 
 const providerSource = String.raw`
 const { spawn, execFileSync } = require('node:child_process');
-const { readFileSync, writeFileSync } = require('node:fs');
+const { appendFileSync, readFileSync, writeFileSync } = require('node:fs');
 const { createInterface } = require('node:readline');
 const { join } = require('node:path');
+const trace = value => appendFileSync(process.env.FIXTURE_TRACE, value + '\n');
+process.on('uncaughtException', error => { trace('provider-error:' + (typeof error.code === 'string' && /^[A-Z0-9_]{1,32}$/.test(error.code) ? error.code : error.name)); process.exit(1); });
+process.on('exit', code => trace('provider-exit:' + code));
+trace('provider-started');
 function identity(pid) {
   if (process.platform === 'linux') {
     const raw = readFileSync('/proc/' + pid + '/stat', 'utf8');
@@ -89,7 +93,9 @@ function identity(pid) {
   return { pid, start: row };
 }
 const helper = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000); setTimeout(() => process.exit(0), 60000)', process.env.HOME], { stdio: 'ignore' });
+trace('helper-spawned');
 writeFileSync(process.env.MARKER, JSON.stringify({ provider: identity(process.pid), helper: identity(helper.pid) }));
+trace('marker-written');
 const send = value => console.log(JSON.stringify(value));
 if (process.env.PROVIDER === 'omp') {
   const sessionId = process.env.THREAD;
@@ -97,6 +103,7 @@ if (process.env.PROVIDER === 'omp') {
   send({ type: 'ready', supportedProtocolVersions: [1, 2] });
   createInterface({ input: process.stdin }).on('line', line => {
     const req = JSON.parse(line);
+    if (['negotiate_protocol', 'get_state'].includes(req.type)) trace('request:' + req.type);
     const data = req.type === 'negotiate_protocol' ? { protocolVersion: 2 }
       : req.type === 'get_state' ? { sessionId, sessionFile: join(dir, 'session.jsonl'), messageCount: 0, isSettled: true } : {};
     send({ type: 'response', id: req.id, command: req.type, success: true, data });
@@ -104,22 +111,63 @@ if (process.env.PROVIDER === 'omp') {
 } else {
   createInterface({ input: process.stdin }).on('line', line => {
     const req = JSON.parse(line); if (!req.id) return;
+    if (['initialize', 'thread/start'].includes(req.method)) trace('request:' + req.method);
     if (req.method === 'initialize') send({ id: req.id, result: {} });
     if (req.method === 'thread/start') send({ id: req.id, result: { thread: { id: process.env.THREAD, cwd: process.cwd() } } });
   });
 }
 `;
 
-for (const provider of ['omp', 'codex']) {
-  for (const mode of ['disconnect', 'rejected accept']) {
-    test(`${provider}: ${mode} cleans the unclaimed process group only`, { skip: !supported, timeout: 30000 }, async () => {
+// 辅助进程自行记录自身及其父进程的启动身份；它不会持有桥的标准流。
+const helperSource = String.raw`const {appendFileSync,readFileSync,writeFileSync,renameSync}=require('node:fs');const {execFileSync}=require('node:child_process');const trace=x=>appendFileSync(process.env.FIXTURE_TRACE,x+'\n');process.on('uncaughtException',e=>{trace('helper-error:'+(typeof e.code==='string'&&/^[A-Z0-9_]{1,32}$/.test(e.code)?e.code:e.name));process.exit(1)});process.on('exit',code=>trace('helper-exit:'+code));trace('helper-started');function identity(pid){if(process.platform==='linux'){const raw=readFileSync('/proc/'+pid+'/stat','utf8');return {pid,start:raw.slice(raw.lastIndexOf(')')+2).trim().split(/\s+/)[19]};}return {pid,start:execFileSync('/bin/ps',['-p',String(pid),'-o','lstart='],{encoding:'utf8',env:{LC_ALL:'C'}}).trim()};}const marker=process.env.MARKER;writeFileSync(marker+'.tmp',JSON.stringify({provider:identity(process.ppid),helper:identity(process.pid)}));renameSync(marker+'.tmp',marker);trace('marker-written');setInterval(()=>{},1000);setTimeout(()=>process.exit(0),60000);`;
+
+const claudeSource = String.raw`
+#include <fcntl.h>
+#include <sys/types.h>
+#include <stdlib.h>
+#include <unistd.h>
+int main(void) {
+  pid_t child = fork();
+  if (child < 0) return 1;
+  if (child == 0) {
+    int fd = open("/dev/null", O_RDWR);
+    if (fd < 0) _exit(1);
+    if (dup2(fd, 0) < 0 || dup2(fd, 1) < 0 || dup2(fd, 2) < 0) _exit(1);
+    if (fd > 2) close(fd);
+    const char *runtime = getenv("FIXTURE_RUNTIME");
+    if (!runtime) _exit(1);
+    execl(runtime, runtime, "-e", getenv("FIXTURE_HELPER"), getenv("HOME"), (char *)NULL);
+    _exit(1);
+  }
+  char buffer[256];
+  while (read(0, buffer, sizeof(buffer)) > 0) {}
+  return 0;
+}`;
+
+for (const provider of ['omp', 'codex', 'agy', 'claude']) {
+  for (const mode of provider === 'agy' || provider === 'claude' ? ['disconnect'] : ['disconnect', 'rejected accept']) {
+    test(`${provider}: ${mode} cleans the unclaimed process group only`, { skip: !supported, timeout: 45000 }, async () => {
       const home = await mkdtemp(join(tmpdir(), 'perch-unclaimed-'));
       const bin = join(home, 'bin');
       const markerPath = join(home, 'provider.json');
+      const tracePath = join(home, 'fixture.trace');
+      const agyLog = join(home, 'agy.log');
       let bridge, sibling, bridgeIdentity, siblingIdentity, bridgeGroupOwned = false, siblingGroupOwned = false, owned, socket, socketIdentity, socketDirIdentity, stopped = false;
       try {
         await mkdir(bin);
-        await writeFile(join(bin, provider), `#!${process.execPath}\n${providerSource}`, { mode: 0o700 });
+        const native = join(bin, 'claude');
+        if (provider === 'claude') {
+          const source = join(home, 'provider.c');
+          await writeFile(source, claudeSource);
+          await exec('/usr/bin/cc', [source, '-o', native], { env: { HOME: home, PATH: '/usr/bin:/bin' }, timeout: 15000 });
+        } else if (provider === 'agy') {
+          const fixture = await readFile(join(root, 'fixtures/agy.mjs'), 'utf8');
+          const setup = `#!${process.execPath}\nimport { spawn } from 'node:child_process';\nimport { appendFileSync as fixtureTrace } from 'node:fs';\nfixtureTrace(process.env.FIXTURE_TRACE, 'provider-started\\n');\nprocess.on('exit', code => fixtureTrace(process.env.FIXTURE_TRACE, 'provider-exit:' + code + '\\n'));\nspawn(process.execPath, ['-e', ${JSON.stringify(helperSource)}, process.env.HOME], { stdio: 'ignore' });`;
+          await writeFile(join(bin, 'package.json'), '{"type":"module"}');
+          await writeFile(join(bin, 'agy'), fixture.replace('#!/usr/bin/env node', setup), { mode: 0o700 });
+        } else {
+          await writeFile(join(bin, provider), `#!${process.execPath}\n${providerSource}`, { mode: 0o700 });
+        }
         sibling = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000); setTimeout(() => process.exit(0), 60000)', home], { detached: true, stdio: 'ignore' });
         siblingIdentity = await until(() => status(sibling.pid, home), 'sibling identity');
         siblingGroupOwned = privateLeader(siblingIdentity, sibling.pid);
@@ -127,14 +175,22 @@ for (const provider of ['omp', 'codex']) {
         assert.equal(siblingIdentity.group, sibling.pid);
         if (process.platform === 'linux') assert.equal(siblingIdentity.session, sibling.pid);
         else assert.ok(siblingIdentity.state.includes('s'), 'sibling must be a session leader');
-        const module = join(root, 'adapters', provider === 'omp' ? 'omp-rpc-bridge.mjs' : 'codex-bridge.mjs');
-        // 标记仅保留在操作系统命令行，导入桥之前从 Node 的参数中移除。
-        bridge = spawn(process.execPath, ['-e', 'process.argv.splice(2, 1); import(process.argv[1]);', module, home], {
-          cwd: home, detached: true, stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+        const bridgeName = { omp: 'omp-rpc', codex: 'codex', agy: 'agy-acp', claude: 'claude' }[provider];
+        const module = join(root, 'adapters', `${bridgeName}-bridge.mjs`);
+        const args = provider === 'agy' ? ['new', `agy:${randomUUID()}`] : provider === 'claude' ? [native, '--managed'] : [];
+        // 标记只出现在操作系统命令行，桥仍收到正常的入口及启动参数。
+        const entry = `process.argv = [process.execPath, ${JSON.stringify(module)}, ...${JSON.stringify(args)}]; import(${JSON.stringify(module)});`;
+        bridge = spawn(process.execPath, ['-e', entry, home], {
+          cwd: home, detached: true, stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
           env: { HOME: home, PATH: bin, TMPDIR: home, XDG_STATE_HOME: join(home, 'state'), CODEX_HOME: join(home, 'codex'),
-            PERCH_LAUNCH_ACK: '1', PROVIDER: provider, MARKER: markerPath, THREAD: randomUUID() },
+            PERCH_LAUNCH_ACK: '1', PROVIDER: provider, MARKER: markerPath, THREAD: randomUUID(),
+            FIXTURE_RUNTIME: process.execPath, FIXTURE_HELPER: helperSource, FIXTURE_TRACE: tracePath, AGY_FIXTURE_LOG: agyLog },
         });
         const messages = [];
+        const stderrKinds = new Set();
+        bridge.stderr.on('data', chunk => {
+          for (const code of String(chunk).match(/\b(?:[A-Za-z]*Error|ERR_[A-Z0-9_]+|EACCES|EADDRINUSE|ENOENT|ENAMETOOLONG|EPIPE)\b/g) ?? []) stderrKinds.add(code);
+        });
         bridge.on('message', message => messages.push(message));
         bridgeIdentity = await until(() => status(bridge.pid, home), 'bridge identity');
         bridgeGroupOwned = privateLeader(bridgeIdentity, bridge.pid);
@@ -143,14 +199,25 @@ for (const provider of ['omp', 'codex']) {
         if (process.platform === 'linux') assert.equal(bridgeIdentity.session, bridge.pid);
         else assert.ok(bridgeIdentity.state.includes('s'), 'bridge must be a session leader');
         assert.notEqual(siblingIdentity.group, bridgeIdentity.group);
-        const offer = await until(() => messages.find(message => message.ready !== undefined), 'bridge startup proposal');
-        assert.equal(offer.ready, true, `bridge startup failed: ${offer.error}`);
+        let offer;
+        try {
+          offer = await until(() => messages.find(message => message.ready !== undefined), 'bridge startup proposal', 10000);
+          assert.equal(offer.ready, true, `bridge startup failed: ${offer.error}`);
+        } catch (error) {
+          const trace = await readFile(tracePath, 'utf8').catch(e => e.code === 'ENOENT' ? '' : Promise.reject(e));
+          const agyRows = await readFile(agyLog, 'utf8').catch(e => e.code === 'ENOENT' ? '' : Promise.reject(e));
+          const agyMethods = agyRows.split('\n').filter(Boolean).map(line => { try { return JSON.parse(line).method; } catch { return null; } }).filter(method => ['initialize', 'session/new', 'session/set_config_option'].includes(method));
+          assert.fail(`${error.message}; phases=${JSON.stringify(trace.trim().split('\n').filter(Boolean))}; agyMethods=${JSON.stringify(agyMethods)}; bridgeExit=${bridge.exitCode}; bridgeSignal=${bridge.signalCode}; ipc=${bridge.connected}; stderrKinds=${JSON.stringify([...stderrKinds])}`);
+        }
         assert.ok(offer.startupToken);
-        socket = provider === 'omp' ? offer.session._path : offer.session._socket;
+        if (provider === 'claude') {
+          assert.match(offer.session.id, /^claude:[0-9a-f-]{36}$/i);
+          socket = join('/tmp', `agent-session-claude-${process.getuid()}`, `${offer.session.id.slice('claude:'.length)}.sock`);
+        } else socket = provider === 'omp' ? offer.session._path : offer.session._socket;
         assert.ok(socket);
         socketIdentity = await lstat(socket);
         assert.ok(socketIdentity.isSocket(), 'proposed endpoint must be a socket');
-        if (provider === 'codex') socketDirIdentity = await lstat(dirname(socket));
+        if (provider === 'codex' || provider === 'agy') socketDirIdentity = await lstat(dirname(socket));
         owned = await until(() => marker(markerPath), 'provider and helper marker');
         assert.equal(owned.provider.pid, offer.session.pid);
         const providerState = await status(owned.provider.pid, home);
