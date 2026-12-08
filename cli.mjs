@@ -14,7 +14,7 @@ import { overview, commandHelp, sessionStatus } from './help.mjs';
 import { followConversation } from './view.mjs';
 import { sendTerminalInput, supportedTerminalKeys } from './terminal-input.mjs';
 import { cliInvocation, embeddedOmpExtension, getVersion, repository, kind, entry } from './portable-runtime.mjs';
-import { loadPerchConfig } from './perch-config.mjs';
+import { loadPerchConfig, renderPerchSystemPromptWithWarnings } from './perch-config.mjs';
 
 const providers = ['omp', 'codex', 'claude', 'agy'];
 const labels = {
@@ -461,7 +461,7 @@ async function run([command, ...args]) {
   const options = { json: opt() };
   if (command === 'update') Object.assign(options, { check: opt(), beta: opt(), repo: opt('string') });
   if (command === 'list') options.provider = opt('string');
-  else if (command === 'mcp') options.stdio = opt();
+  else if (command === 'mcp') Object.assign(options, { stdio: opt(), cwd: opt('string') });
   else if (command === 'roles') options.cwd = opt('string');
   else if (command === 'history') Object.assign(options, { limit: opt('string'), all: opt() });
   else if (command === 'send') Object.assign(options, { stdin: opt(), steer: opt() });
@@ -476,9 +476,11 @@ async function run([command, ...args]) {
   catch (error) { throw argumentError(error); }
   if (command === 'mcp') {
     if (!values.stdio || values.json || positionals.length) throw Error(help);
+    const cwd = await realpath(values.cwd ?? process.cwd());
+    if (!(await stat(cwd)).isDirectory()) throw Error('--cwd must be a directory');
     mcpActive = true;
     const { runMcpStdio } = await import('./mcp.mjs');
-    const result = await runMcpStdio();
+    const result = await runMcpStdio({ cwd });
     if (result.closed) process.exit(process.exitCode ?? 0);
     return;
   }
@@ -539,7 +541,7 @@ async function run([command, ...args]) {
     if (!(await stat(cwd)).isDirectory()) throw Error(tr('--cwd must be a directory', '--cwd 必须是目录'));
     const cfg = loadPerchConfig({ cwd });
     const roles = Object.values(cfg.roles);
-    if (values.json) return json({ sources: cfg.sources, idleCloseSeconds: cfg.idleCloseSeconds, roles });
+    if (values.json) return json({ sources: cfg.sources, idleCloseSeconds: cfg.idleCloseSeconds, maxConcurrent: cfg.maxConcurrent, roles });
     if (!roles.length) return console.log(tr('No roles configured.', '尚未配置角色。'));
     const rows = [
       tr(['ROLE', 'LABEL', 'PROVIDER', 'MODEL', 'WRITE', 'CAPABILITIES'], ['角色', '名称', '提供方', '模型', '写入', '能力']),
@@ -905,6 +907,12 @@ async function main() {
   const rawArgs = process.argv.slice(2);
   let parsed;
   try {
+    // 复用配置模块的 256 KiB 与项目路径约束；同步渲染仅在查询子进程运行。
+    if (rawArgs[0] === '--perch-internal-system') {
+      if (rawArgs.length !== 1) throw Error('Invalid internal system request');
+      const cwd = process.cwd();
+      return json(renderPerchSystemPromptWithWarnings(loadPerchConfig({ cwd }), { cwd }));
+    }
     if (rawArgs[0] === '--perch-internal-managed') {
       rawArgs.shift();
       heldIdentity = JSON.parse(rawArgs.shift());

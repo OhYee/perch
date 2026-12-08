@@ -5,7 +5,7 @@ export const sessionStatus = {
 const syntax = {
   list: ['perch list [--provider omp|codex|claude|agy] [--json] [--lang zh|en]'],
   roles: ['perch roles [--cwd dir] [--json] [--lang zh|en]'],
-  mcp: ['perch mcp --stdio [--lang zh|en]'],
+  mcp: ['perch mcp --stdio [--cwd <dir>] [--lang zh|en]'],
   start: [
     'perch start <omp|codex|claude> [--cwd dir] [--model model] [--executable path] [--pane right|tern|herdr|tmux] [--workspace name] [--tab name] [--json] [--lang zh|en] [-- provider-args...]',
     'perch start <omp|codex|claude> [prompt] --native --pane right|tern|herdr|tmux [--prompt text] [--cwd dir] [--model model] [--resume id] [--executable path] [--workspace name] [--tab name] [--json] [--lang zh|en] [-- provider-args...]',
@@ -49,12 +49,12 @@ const pages = {
   mcp: {
     en: {
       purpose: 'Serve MCP queries and managed session operations over standard input and output.',
-      details: 'Provides roles, list, history, start, send, wait, wait_all, close and perch://roles. Clients can read local sessions and start full-access providers. Only this connection owns its started sessions; close them explicitly.',
+      details: 'Provides roles, list, history, start, send, wait, wait_all, close, perch://roles and the read-only perch://system Markdown resource. --cwd selects an existing working directory (resolved to its real path) for configuration and queries. Clients can read local sessions and start full-access providers. Only this connection owns its started sessions; close them explicitly.',
       examples: 'perch mcp --stdio',
     },
     zh: {
       purpose: '通过标准输入和输出提供 MCP 查询与托管会话操作。',
-      details: '提供角色、列表、历史、start、send、wait、wait_all、close 和 perch://roles。客户端可读取本机会话并启动全权限提供方；托管操作只针对本连接创建的会话，结束后请显式关闭。',
+      details: '提供角色、列表、历史、start、send、wait、wait_all、close、perch://roles 和只读 Markdown 资源 perch://system。--cwd 选择已有工作目录并解析为真实路径，用于配置和查询。客户端可读取本机会话并启动全权限提供方；托管操作只针对本连接创建的会话，结束后请显式关闭。',
       examples: 'perch mcp --stdio',
     },
   },

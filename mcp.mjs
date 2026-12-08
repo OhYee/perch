@@ -239,6 +239,21 @@ export function createMcpRuntime({ env = process.env, cwd = process.cwd(), runCl
     } finally { queryCount--; }
   }
 
+  // 通过原有有界查询通道读取渲染结果，共享并发、取消及进程回收约束。
+  async function readSystem(signal) {
+    if (shuttingDown || signal?.aborted) throw Object.assign(new Error('Query cancelled'), { name: 'AbortError' });
+    if (queryCount >= MAX_QUERIES) throw new Error('Perch query concurrency limit reached');
+    queryCount++;
+    try {
+      const result = await runCli(['--perch-internal-system'], { timeoutMs: 15000, env, signal, cwd: runtimeCwd });
+      if (signal?.aborted) throw Object.assign(new Error('Query cancelled'), { name: 'AbortError' });
+      if (result.code !== 0 || result.signal) throw new Error(result.stderr.trim() || 'Perch system query failed');
+      const data = JSON.parse(result.stdout);
+      if (!isObject(data) || typeof data.prompt !== 'string') throw new Error('Invalid Perch system response');
+      return data.prompt;
+    } finally { queryCount--; }
+  }
+
   async function tracked(id, fn) {
     if (active.has(id)) return rpcError(id, -32600, 'Request ID is already active');
     if (shuttingDown) return rpcError(id, -32000, 'MCP connection is closing');
@@ -269,9 +284,10 @@ export function createMcpRuntime({ env = process.env, cwd = process.cwd(), runCl
       }
       if (msg.method === 'ping') return { jsonrpc: '2.0', id, result: {} };
       if (msg.method === 'tools/list') return { jsonrpc: '2.0', id, result: { tools } };
-      if (msg.method === 'resources/list') return { jsonrpc: '2.0', id, result: { resources: [{ uri: 'perch://roles', name: 'Perch Roles', description: 'Configured Perch worker roles', mimeType: 'application/json' }] } };
+      if (msg.method === 'resources/list') return { jsonrpc: '2.0', id, result: { resources: [{ uri: 'perch://roles', name: 'Perch Roles', description: 'Configured Perch worker roles', mimeType: 'application/json' }, { uri: 'perch://system', name: 'Perch System', description: 'Rendered Perch system instructions for the working directory', mimeType: 'text/markdown' }] } };
       if (msg.method === 'resources/templates/list') return { jsonrpc: '2.0', id, result: { resourceTemplates: [] } };
       if (msg.method === 'resources/read') {
+        if (msg.params?.uri === 'perch://system') return tracked(id, async signal => ({ jsonrpc: '2.0', id, result: { contents: [{ uri: 'perch://system', mimeType: 'text/markdown', text: await readSystem(signal) }] } }));
         if (msg.params?.uri !== 'perch://roles') return rpcError(id, -32002, `Unknown resource: ${msg.params?.uri}`);
         return tracked(id, async signal => ({ jsonrpc: '2.0', id, result: { contents: [{ uri: 'perch://roles', mimeType: 'application/json', text: JSON.stringify(await callTool('perch_roles', {}, signal), null, 2) }] } }));
       }
