@@ -1,5 +1,7 @@
 import { spawn } from 'node:child_process';
+import { isAbsolute, resolve } from 'node:path';
 import { cliInvocation, getVersion } from './portable-runtime.mjs';
+import { buildWorkerPrompt, loadPerchConfig } from './perch-config.mjs';
 
 const MAX_REQUEST = 1024 * 1024;
 const MAX_HEADER = 8192;
@@ -15,10 +17,10 @@ const tools = [
   { name: 'perch_roles', description: 'List configured roles. write=false is advisory, not an enforced security boundary.', inputSchema: { type: 'object', additionalProperties: false, properties: { cwd: { type: 'string' } } } },
   { name: 'perch_list', description: 'List active local agent sessions. Partial discovery is reported as an incomplete result.', inputSchema: { type: 'object', additionalProperties: false, properties: { provider: { type: 'string', enum: [...providers] } } } },
   { name: 'perch_history', description: 'Read conversation history from a session.', inputSchema: { type: 'object', additionalProperties: false, properties: { id: { type: 'string' }, limit: { type: 'integer', minimum: 1, maximum: 500 }, all: { type: 'boolean' } }, required: ['id'] } },
-  { name: 'perch_start', description: 'Start a managed session owned by this MCP connection, without sending a prompt. Providers run with full access; use a trusted working directory. Close explicitly when finished.', inputSchema: { type: 'object', additionalProperties: false, properties: { provider: { type: 'string', enum: [...providers] }, role: { type: 'string' }, cwd: { type: 'string' }, model: { type: 'string' }, executable: { type: 'string' } } } },
+  { name: 'perch_start', description: 'Start a managed session owned by this MCP connection. An optional prompt injects the role prompt around the original user text, plus any configured worker prefix, and sends it after creation. Without prompt, no text is sent. Providers run with full access; use a trusted working directory. Close explicitly when finished.', inputSchema: { type: 'object', additionalProperties: false, properties: { provider: { type: 'string', enum: [...providers] }, role: { type: 'string' }, cwd: { type: 'string' }, model: { type: 'string' }, executable: { type: 'string' }, prompt: { type: 'string' } } } },
   { name: 'perch_send', description: 'Send to an owned session. accepted=null means delivery is unknown: inspect history and never automatically resend.', inputSchema: { type: 'object', additionalProperties: false, properties: { id: idSchema, text: { type: 'string', minLength: 1 }, steer: { type: 'boolean' } }, required: ['id', 'text'] } },
   { name: 'perch_wait', description: 'Wait for an owned session. Timeout does not cancel provider work; needs_input requires human action.', inputSchema: { type: 'object', additionalProperties: false, properties: { id: idSchema, timeout: timeoutSchema }, required: ['id'] } },
-  { name: 'perch_wait_all', description: 'Wait concurrently for up to eight owned sessions, preserving each status or error. timeout applies to each session.', inputSchema: { type: 'object', additionalProperties: false, properties: { ids: { type: 'array', items: idSchema, minItems: 1, maxItems: MAX_QUERIES, uniqueItems: true }, timeout: timeoutSchema }, required: ['ids'] } },
+  { name: 'perch_wait_all', description: 'Wait concurrently for up to eight owned sessions. One failure does not stop the others. Each success, failure, or interruption is returned. Cancelling does not close sessions that are still running.', inputSchema: { type: 'object', additionalProperties: false, properties: { ids: { type: 'array', items: idSchema, minItems: 1, maxItems: MAX_QUERIES, uniqueItems: true }, timeout: timeoutSchema }, required: ['ids'] } },
   { name: 'perch_close', description: 'Close an owned session, interrupting any remaining work. The ID cannot be rebound in this MCP connection.', inputSchema: { type: 'object', additionalProperties: false, properties: { id: idSchema }, required: ['id'] } },
   { name: 'perch_debate', description: 'Run a local perch debate operation. submit and respond send their JSON spec on stdin, not in process arguments. Actor and viewer names are self-reported, not authenticated identities.', inputSchema: { type: 'object', additionalProperties: false, required: ['op'], properties: { op: { type: 'string', enum: ['open', 'submit', 'respond', 'status', 'brief'] }, id: { type: 'string', minLength: 1, maxLength: 64 }, topic: { type: 'string', minLength: 1, maxLength: 500 }, mode: { type: 'string', enum: ['blind', 'open'] }, participants: { type: 'string', minLength: 1, description: 'Comma-separated actor names, matching perch debate open --participants.' }, maxRounds: { type: 'integer', minimum: 1, maximum: 10 }, noEvidence: { type: 'boolean' }, actor: { type: 'string', minLength: 1, maxLength: 64 }, dispute: { type: 'string', minLength: 1, maxLength: 64 }, viewer: { type: 'string', minLength: 1, maxLength: 64 }, stdin: { description: 'JSON claims array for submit, or a response object with only stance, evidence, and summary for respond.', anyOf: [{ type: 'string', minLength: 1 }, { type: 'array', minItems: 1, maxItems: 30, items: { type: 'object' } }, { type: 'object', additionalProperties: false, properties: { stance: { type: 'string' }, evidence: { type: 'string' }, summary: { type: 'string' } } }] } } } },
 ];
@@ -208,6 +210,7 @@ export function createMcpRuntime({ env = process.env, cwd = process.cwd(), runCl
   const owned = new Map();
   let starting = 0;
   let queryCount = 0, shuttingDown = false;
+  // 关闭连接只中止尚未结束的查询，不关闭仍在运行的托管会话。
   const shutdown = () => { shuttingDown = true; for (const controller of active.values()) controller.abort(); };
 
   // 不删除已关闭的身份，避免同 ID 新会话被旧持有者重新绑定。
@@ -216,6 +219,24 @@ export function createMcpRuntime({ env = process.env, cwd = process.cwd(), runCl
     const session = owned.get(id);
     if (!session || session.closed) throw new Error('Session is not owned by this MCP connection or is closed');
     return session.identity;
+  }
+
+  // 1. 按启动目录加载角色配置并组装提示词；2. 用既有 send 参数投递；3. 取消、超限或传输不确定时只返回回执，不关闭已启动会话。
+  async function deliverStartPrompt(identity, args, signal) {
+    const cwd = typeof args.cwd !== 'string' ? runtimeCwd : isAbsolute(args.cwd) ? args.cwd : resolve(runtimeCwd, args.cwd);
+    const config = loadPerchConfig({ cwd, env });
+    const roleCfg = typeof args.role === 'string' ? config.roles[args.role] : undefined;
+    const text = buildWorkerPrompt(args.prompt, config, roleCfg, undefined);
+    if (!text.trim() || text.includes('\0') || Buffer.byteLength(text) > 65536) return false;
+    if (shuttingDown || signal?.aborted) return null;
+    let result;
+    try {
+      result = await runCli(['--perch-internal-managed', JSON.stringify(identity), 'send', identity.id, '--json', '--', text], { timeoutMs: 45000, env, signal, cwd: runtimeCwd });
+    } catch { return null; }
+    let payload;
+    try { payload = JSON.parse(result.stdout); } catch {}
+    if (!result.signal && isObject(payload) && [true, false, null].includes(payload.accepted) && (payload.accepted === true ? result.code === 0 : result.code === 1)) return payload.accepted;
+    return null;
   }
 
   // 1. 只用启动回执中的代际；2. 通过 CLI 私有入口传递；3. 保留投递不确定性。
@@ -227,6 +248,7 @@ export function createMcpRuntime({ env = process.env, cwd = process.cwd(), runCl
       for (const key of ['role', 'cwd', 'model', 'executable']) {
         if (args[key] !== undefined && (typeof args[key] !== 'string' || !args[key].trim() || args[key].includes('\0'))) throw new Error(`${key} must be a non-empty string`);
       }
+      if (args.prompt !== undefined && (typeof args.prompt !== 'string' || !args.prompt.trim() || args.prompt.includes('\0') || Buffer.byteLength(args.prompt) > 65536)) throw new Error('prompt must be non-empty and at most 64 KiB without NUL');
       if (owned.size + starting >= 128) throw new Error('Managed session ownership limit reached');
       identity = null;
       cliArgs = ['start', ...(args.provider ? [args.provider] : []), '--json'];
@@ -274,7 +296,8 @@ export function createMcpRuntime({ env = process.env, cwd = process.cwd(), runCl
         }
         owned.set(data.id, { identity: data._identity, closed: false });
         const { _identity, ...publicResult } = data;
-        return publicResult;
+        if (args.prompt === undefined) return publicResult;
+        return { ...publicResult, accepted: await deliverStartPrompt(_identity, args, signal) };
       }
       if (name === 'perch_close') {
         if (data?.id !== args.id || data.closed !== true) throw new Error('Invalid managed close response');
@@ -284,14 +307,17 @@ export function createMcpRuntime({ env = process.env, cwd = process.cwd(), runCl
     } finally { queryCount--; if (name === 'perch_start') starting--; }
   }
 
-  // 批量等待先验证全部持有关系，再并行收集；失败保留在对应 ID 上。
+  // 1. 先确认每个 ID 都属于本连接；2. 并行等到各项自己结束；3. 失败或取消只记录该 ID，不关闭仍在运行的会话。
   async function waitAll(args, signal) {
     const seconds = waitSeconds(args.timeout);
     if (!Array.isArray(args.ids) || !args.ids.length || args.ids.length > MAX_QUERIES || new Set(args.ids).size !== args.ids.length) throw new Error('ids must contain 1 to 8 unique owned session IDs');
     args.ids.forEach(held);
     return Promise.all(args.ids.map(async id => {
       try { return await managedTool('perch_wait', { id, timeout: seconds }, signal); }
-      catch (error) { return { id, status: 'failed', error: error.message }; }
+      catch (error) {
+        const aborted = signal?.aborted || shuttingDown || error?.name === 'AbortError';
+        return { id, status: aborted ? 'interrupted' : 'failed', error: error instanceof Error ? error.message : String(error) };
+      }
     }));
   }
 
@@ -378,7 +404,10 @@ export function createMcpRuntime({ env = process.env, cwd = process.cwd(), runCl
     active.set(id, controller);
     try {
       const response = await fn(controller.signal);
-      return controller.signal.aborted ? null : response;
+      const keep = isObject(response) && response.keepCancelled === true;
+      if (isObject(response)) delete response.keepCancelled;
+      if (controller.signal.aborted && !keep) return null;
+      return response;
     } catch (error) {
       return controller.signal.aborted ? null : rpcError(id, -32000, error instanceof Error ? error.message : String(error));
     } finally { if (active.get(id) === controller) active.delete(id); }
@@ -413,7 +442,8 @@ export function createMcpRuntime({ env = process.env, cwd = process.cwd(), runCl
         return tracked(id, async signal => {
           try {
             const data = await callTool(msg.params.name, msg.params.arguments ?? {}, signal);
-            return { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }], isError: toolFailed(msg.params.name, data) } };
+            const keepCancelled = signal.aborted && (msg.params.name === 'perch_wait_all' || (msg.params.name === 'perch_start' && isObject(data) && typeof data.id === 'string'));
+            return { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }], isError: toolFailed(msg.params.name, data) }, ...(keepCancelled ? { keepCancelled: true } : {}) };
           } catch (error) {
             return { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: error instanceof Error ? error.message : String(error) }], isError: true } };
           }

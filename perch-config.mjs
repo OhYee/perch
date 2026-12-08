@@ -752,3 +752,19 @@ export function loadPerchConfig(options = {}) {
     sources,
   };
 }
+
+// 1. 避免重复前置 worker 提示词；2. 追加角色提示与只读约束；3. 保留看板上下文和用户原文。
+export function buildWorkerPrompt(rawPrompt, config, roleCfg, boardContext) {
+  const parts = [];
+  if (config.workerPromptPrefix && !rawPrompt.includes(config.workerPromptPrefix.slice(0, 24))) parts.push(config.workerPromptPrefix);
+  if (roleCfg) {
+    const roleHints = [];
+    if (roleCfg.promptPrefix) roleHints.push(roleCfg.promptPrefix);
+    if (roleCfg.write === false) roleHints.push('只读边界：本轮禁止修改源码、配置文件或执行提交/推送。');
+    if (roleCfg.constraints) roleHints.push(`角色约束：${roleCfg.constraints}`);
+    if (roleHints.length) parts.push(`[Role: ${roleCfg.name}${roleCfg.label ? ` / ${roleCfg.label}` : ''}]\n${roleHints.join('\n')}`);
+  }
+  if (boardContext) parts.push(boardContext);
+  parts.push(rawPrompt);
+  return parts.join('\n\n');
+}

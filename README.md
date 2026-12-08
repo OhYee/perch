@@ -147,7 +147,7 @@ perch history "$id" --limit 10
 
 在 MCP 客户端中配置命令 `perch`、参数 `mcp --stdio`。服务提供 `perch_roles`、`perch_list`、`perch_history`、`perch_start`、`perch_send`、`perch_wait`、`perch_wait_all`、`perch_close`、`perch_debate` 和 `perch://roles`，支持换行分隔 JSON 和 Content-Length 帧。`perch_debate` 调用本地 `perch debate`；submit 和 respond 的 JSON 规格经 stdin 传入，不放进进程参数。客户端可以读取当前系统用户可访问的本机会话内容，并创建全权限托管会话；仅向可信客户端开放，在可信工作目录启动。`write: false` 是角色提示词约束，不提供权限隔离。
 
-`perch_start` 接受 `provider` 或 `role`，以及可选的 `cwd`、`model`、`executable`（仅 Claude），只创建会话，不发送提示词。保存返回的 `id`，用 `perch_send({id, text, steer?})` 发送，用 `perch_wait({id, timeout?})` 等待，用 `perch_history({id, limit?})` 读取回复，最后显式 `perch_close({id})`。发送文本最多 64 KiB，支持多行；`accepted: null` 表示投递未知，必须先检查历史，不能自动重发。等待默认 30 秒，范围 0–86400 秒；`perch_wait_all({ids, timeout?})` 并行等待最多 8 个不同 ID，逐项返回状态或错误，超时按每个会话计算。`timeout` 不取消提供方工作，`needs_input` 需要人工处理。
+`perch_start` 接受 `provider` 或 `role`，以及可选的 `cwd`、`model`、`executable`（仅 Claude）和 `prompt`。不传 `prompt` 时只创建会话，不发送提示词。传入 `prompt` 时，创建成功后发送这段文字：已配置的 worker 前缀和角色提示词会包在用户原文之外，原文保持不变；返回里的 `accepted` 与 `perch_send` 相同，`null` 表示投递未知，不能自动重发。保存返回的 `id`，后续仍可用 `perch_send({id, text, steer?})` 发送，用 `perch_wait({id, timeout?})` 等待，用 `perch_history({id, limit?})` 读取回复，最后显式 `perch_close({id})`。发送文本最多 64 KiB，支持多行。等待默认 30 秒，范围 0–86400 秒；`perch_wait_all({ids, timeout?})` 并行等待最多 8 个不同 ID，直到每一项自己结束，逐项返回成功、失败或中断，某项失败不会停掉其它仍在运行的会话。取消 `perch_wait_all` 或 MCP 连接异常退出时，已结束的结果仍会返回，未完成的等待记为中断，并且不会关闭仍在运行的会话。`timeout` 不取消提供方工作，`needs_input` 需要人工处理。
 
 发送、等待和关闭仅支持本 MCP 连接创建的会话。服务保存启动时的代际，后续 CLI 和桥接请求都核对该代际；同一 ID 被另一个实例替换时，旧持有者的发送、等待、历史和关闭均失败。连接内不会重新绑定曾持有的 ID（包括已关闭的 ID），最多保留 128 个身份；未持有会话的历史仍沿用只读查询。关闭 MCP 连接不会自动关闭已创建的托管会话，请先显式关闭。取消启动或丢失启动回执时，创建结果可能未知，应检查 `perch list`，不要自动重复创建。普通 CLI 的 JSON 输出与旧桥调用方式保持兼容。
 
@@ -174,7 +174,7 @@ perch start --role reviewer --cwd "$PWD" --json
 perch start --role reviewer --prompt '请只审查，不修改文件' --native --pane right
 ```
 
-角色选择提供方和默认模型；显式 `--model` 或原生提供方参数中的模型覆盖角色模型。同时指定提供方时必须与角色一致，其余原生、托管及提供方参数规则不变。原生启动可用 `--prompt` 明确传入提示词，例如提示词恰好是提供方名称时。`write: false` 是角色提示词约束的声明，不是权限隔离或强制限制；`perch start --role` 不会自动注入角色提示词，需要调用方自行传达约束。需要强制隔离时使用提供方权限机制或系统隔离。
+角色选择提供方和默认模型；显式 `--model` 或原生提供方参数中的模型覆盖角色模型。同时指定提供方时必须与角色一致，其余原生、托管及提供方参数规则不变。原生启动可用 `--prompt` 明确传入提示词，例如提示词恰好是提供方名称时。`write: false` 是角色提示词约束的声明，不是权限隔离或强制限制；CLI 的 `perch start --role` 不会自动注入角色提示词。MCP 的 `perch_start` 只有在传入 `prompt` 时，才会把角色提示词和 worker 前缀包在用户原文之外。需要强制隔离时使用提供方权限机制或系统隔离。
 
 输出到交互终端时，CLI 会用颜色区分标题、会话 ID、角色和状态。管道、重定向及 `--json` 输出不着色；设置 `NO_COLOR=1` 也可禁用颜色。列表的编号说明与表格之间留一空行。
 交互终端始终使用表格，前三列是标题、完整 ID 和状态。窄窗口也不切换布局或截断字段；超宽行由终端自然换行。

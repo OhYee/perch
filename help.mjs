@@ -49,12 +49,12 @@ const pages = {
   mcp: {
     en: {
       purpose: 'Serve MCP queries and managed session operations over standard input and output.',
-      details: 'Provides roles, list, history, start, send, wait, wait_all, close, debate (perch_debate), perch://roles and the read-only perch://system Markdown resource. perch_debate runs perch debate; submit and respond send the JSON spec on stdin. --cwd selects an existing working directory (resolved to its real path) for configuration and queries. Clients can read local sessions and start full-access providers. Only this connection owns its started sessions; close them explicitly.',
+      details: 'Provides roles, list, history, start, send, wait, wait_all, close, debate (perch_debate), perch://roles and the read-only perch://system Markdown resource. perch_debate runs perch debate; submit and respond send the JSON spec on stdin. --cwd selects an existing working directory (resolved to its real path) for configuration and queries. Clients can read local sessions and start full-access providers. Only this connection owns its started sessions; close them explicitly. When prompt is set, perch_start injects the role prompt around the original user text and any configured worker prefix, then sends it. Cancelling wait_all still returns each finished or interrupted result and does not close sessions that are still running.',
       examples: 'perch mcp --stdio',
     },
     zh: {
       purpose: '通过标准输入和输出提供 MCP 查询与托管会话操作。',
-      details: '提供角色、列表、历史、start、send、wait、wait_all、close、辩论（perch_debate）、perch://roles 和只读 Markdown 资源 perch://system。perch_debate 调用 perch debate；submit 和 respond 经 stdin 传递 JSON 规格。--cwd 选择已有工作目录并解析为真实路径，用于配置和查询。客户端可读取本机会话并启动全权限提供方；托管操作只针对本连接创建的会话，结束后请显式关闭。',
+      details: '提供角色、列表、历史、start、send、wait、wait_all、close、辩论（perch_debate）、perch://roles 和只读 Markdown 资源 perch://system。perch_debate 调用 perch debate；submit 和 respond 经 stdin 传递 JSON 规格。--cwd 选择已有工作目录并解析为真实路径，用于配置和查询。客户端可读取本机会话并启动全权限提供方；托管操作只针对本连接创建的会话，结束后请显式关闭。提供 prompt 时，角色提示词会包在用户原文之外，并带上已配置的 worker 前缀后发送。取消 wait_all 仍返回每一项已结束或已中断的结果，且不会关闭仍在运行的会话。',
       examples: 'perch mcp --stdio',
     },
   },
@@ -149,14 +149,14 @@ macOS 上，启动参数解析不明确时（例如参数值包含空格），�
       purpose: 'List configured roles for a working directory.',
       details: `--cwd selects the project (default: current directory). --json includes
 configuration sources and roles. WRITE is the configured hint; write: false
-expresses a prompt constraint, not an enforced permission or sandbox. Start does
-not inject role prompts.`,
+expresses a prompt constraint, not an enforced permission or sandbox. The CLI
+start command does not inject role prompts. MCP perch_start injects the role prompt around the original user text when prompt is set.`,
       examples: 'perch roles --cwd "$PWD" --json',
     },
     zh: {
       purpose: '列出工作目录中配置的角色。',
       details: `--cwd 选择项目（默认当前目录）；--json 包含配置来源及角色。
-WRITE 是配置中的提示值；write: false 表示提示词约束，不是强制权限或沙箱；start 不会注入角色提示词。`,
+WRITE 是配置中的提示值；write: false 表示提示词约束，不是强制权限或沙箱。CLI 的 start 不会注入角色提示词。MCP 的 perch_start 在提供 prompt 时，角色提示词会包在用户原文之外。`,
       examples: 'perch roles --cwd "$PWD" --json',
     },
   },
