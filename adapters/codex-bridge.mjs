@@ -338,7 +338,8 @@ async function cancelStartup() {
   const shutdownResult = shutdown().catch(() => { process.exitCode = 1; });
   try {
     await serverStopped;
-    if (handoff.requiresAck && handoff.proposed && handoff.cancelled && !handoff.claimed && startupGroupOwned && privateStartupGroup()) {
+    // 提议前仅实际 IPC 断连可触发组清理，普通启动失败仍保留原有诊断。
+    if (handoff.requiresAck && (handoff.proposed || handoff.disconnected) && handoff.cancelled && !handoff.claimed && startupGroupOwned && privateStartupGroup()) {
       try { process.kill(-process.pid, 'SIGKILL'); }
       catch { process.stderr.write('Could not terminate Codex startup process group\n'); }
     }

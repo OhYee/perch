@@ -7,7 +7,7 @@ export function bridgeHandoff(cancel, { canAccept = () => true } = {}) {
   const requiresAck = process.env.PERCH_LAUNCH_ACK === '1';
   delete process.env.PERCH_LAUNCH_ACK;
   const token = randomUUID();
-  let proposed = false, claimed = false, cancelled = false, accepting = false;
+  let proposed = false, claimed = false, cancelled = false, accepting = false, disconnected = false;
   const rollback = () => {
     if (claimed || cancelled) return;
     cancelled = true;
@@ -20,7 +20,7 @@ export function bridgeHandoff(cancel, { canAccept = () => true } = {}) {
     if (process.connected) process.disconnect();
   };
   // 回执写入期间的断连不能抢在写入结果之前撤销交接。
-  process.once('disconnect', () => { if (!accepting) rollback(); });
+  process.once('disconnect', () => { disconnected = true; if (!accepting) rollback(); });
   process.on('message', message => {
     if (!requiresAck || !proposed || accepting || claimed || cancelled || message?.accept !== token) return;
     let acceptable;
@@ -47,6 +47,7 @@ export function bridgeHandoff(cancel, { canAccept = () => true } = {}) {
     get proposed() { return proposed; },
     get claimed() { return claimed; },
     get cancelled() { return cancelled; },
+    get disconnected() { return disconnected; },
     ready(session) {
       if (cancelled || !process.connected) { rollback(); return; }
       proposed = true;
