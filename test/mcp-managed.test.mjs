@@ -1,11 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { chmod, mkdir, mkdtemp, rm, symlink } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createMcpRuntime, runPerchCli } from '../mcp.mjs';
+import { spawnSync } from 'node:child_process';
+
+const cli = fileURLToPath(new URL('../cli.mjs', import.meta.url));
 
 // 只创建合成提供方与临时配置；整份测试只在隔离 CI 用户中运行。
 async function fixture(t) {
@@ -134,4 +137,171 @@ test('MCP wait_all retains mixed results and send forwards literal option-like t
   }
   await assert.rejects(rt.callTool('perch_wait', { id: a.id, timeout: 0.5 }));
   assert.equal(invocations.length, before);
+});
+
+// 合成托管 CLI：启动回执、发送回执和可替换的等待行为，不接触真实会话。
+function syntheticRuntime(onWait) {
+  const invocations = [];
+  let next = 0;
+  const rt = createMcpRuntime({ runCli: async (args, { signal }) => {
+    invocations.push(args.slice());
+    if (args[2] === 'start') {
+      const id = `codex:synthetic-${++next}`;
+      return { code: 0, stdout: JSON.stringify({ id, provider: 'codex', ...(args.includes('--role=reviewer') ? { role: 'reviewer' } : {}), _identity: { id, generation: `generation-${next}` } }), stderr: '' };
+    }
+    if (args[2] === 'send') return { code: 0, stdout: '{"accepted":true}', stderr: '' };
+    if (args[2] === 'wait') return onWait(args, signal, invocations);
+    throw new Error(`unexpected CLI ${args.slice(2).join(' ')}`);
+  } });
+  return { rt, invocations };
+}
+
+function toolText(response) {
+  return JSON.parse(response.result.content[0].text);
+}
+
+test('MCP wait_all returns every result without stopping a sibling that is still running', { timeout: 5000 }, async () => {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  let slowEntered;
+  const entered = new Promise(resolve => { slowEntered = resolve; });
+  const { rt, invocations } = syntheticRuntime(async (args, signal) => {
+    if (args[3] === 'codex:synthetic-1') return { code: 1, stdout: '', stderr: 'first worker failed' };
+    slowEntered();
+    await gate;
+    assert.equal(signal.aborted, false);
+    return { code: 0, stdout: JSON.stringify({ id: args[3], status: 'completed' }), stderr: '' };
+  });
+  const a = await rt.callTool('perch_start', { provider: 'codex' });
+  const b = await rt.callTool('perch_start', { provider: 'codex' });
+  const pending = rt.callTool('perch_wait_all', { ids: [a.id, b.id], timeout: 5 });
+  await entered;
+  assert.equal(invocations.some(args => args[2] === 'close'), false);
+  release();
+  assert.deepEqual(await pending, [
+    { id: a.id, status: 'failed', error: 'first worker failed' },
+    { id: b.id, status: 'completed' },
+  ]);
+  assert.equal(invocations.some(args => args[2] === 'close'), false);
+});
+
+test('MCP wait_all cancel keeps finished results and does not close live sessions', { timeout: 5000 }, async () => {
+  let enteredCount = 0;
+  let markEntered;
+  const bothEntered = new Promise(resolve => { markEntered = resolve; });
+  const { rt, invocations } = syntheticRuntime((args, signal) => {
+    enteredCount += 1;
+    if (enteredCount === 2) markEntered();
+    if (args[3] === 'codex:synthetic-1') return Promise.resolve({ code: 0, stdout: JSON.stringify({ id: args[3], status: 'completed' }), stderr: '' });
+    return new Promise((_resolve, reject) => {
+      signal.addEventListener('abort', () => reject(Object.assign(new Error('Query cancelled'), { name: 'AbortError' })), { once: true });
+    });
+  });
+  const a = await rt.callTool('perch_start', { provider: 'codex' });
+  const b = await rt.callTool('perch_start', { provider: 'codex' });
+  const pending = rt.handleMessage({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'perch_wait_all', arguments: { ids: [a.id, b.id], timeout: 30 } } });
+  await bothEntered;
+  await rt.handleMessage({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 7 } });
+  const response = await pending;
+  assert.ok(response, 'cancelled wait_all must return each finished or interrupted result');
+  const rows = toolText(response);
+  assert.deepEqual(rows[0], { id: a.id, status: 'completed' });
+  assert.equal(rows[1].id, b.id);
+  assert.equal(rows[1].status, 'interrupted');
+  assert.equal(invocations.some(args => args[2] === 'close'), false);
+  assert.deepEqual(await rt.callTool('perch_send', { id: b.id, text: 'still live' }), { accepted: true });
+});
+
+test('MCP shutdown during wait_all keeps finished results and does not close live sessions', { timeout: 5000 }, async () => {
+  let enteredCount = 0;
+  let markEntered;
+  const bothEntered = new Promise(resolve => { markEntered = resolve; });
+  const { rt, invocations } = syntheticRuntime((args, signal) => {
+    enteredCount += 1;
+    if (enteredCount === 2) markEntered();
+    if (args[3] === 'codex:synthetic-1') return Promise.resolve({ code: 0, stdout: JSON.stringify({ id: args[3], status: 'completed' }), stderr: '' });
+    return new Promise((_resolve, reject) => {
+      signal.addEventListener('abort', () => reject(Object.assign(new Error('Query cancelled'), { name: 'AbortError' })), { once: true });
+    });
+  });
+  const a = await rt.callTool('perch_start', { provider: 'codex' });
+  const b = await rt.callTool('perch_start', { provider: 'codex' });
+  const pending = rt.handleMessage({ jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'perch_wait_all', arguments: { ids: [a.id, b.id], timeout: 30 } } });
+  await bothEntered;
+  rt.shutdown();
+  const response = await pending;
+  assert.ok(response, 'shutdown must still return each finished or interrupted wait_all result');
+  const rows = toolText(response);
+  assert.deepEqual(rows[0], { id: a.id, status: 'completed' });
+  assert.equal(rows[1].status, 'interrupted');
+  assert.equal(invocations.some(args => args[2] === 'close'), false);
+});
+
+test('MCP start injects role and worker prompts while preserving the user text', { timeout: 5000 }, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'mcp-role-prompt-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(join(root, '.perch'));
+  await mkdir(join(root, 'no-global'));
+  await mkdir(join(root, 'no-agent'));
+  await writeFile(join(root, '.perch', 'config.yml'), [
+    'workerPromptPrefix: "[Worker] Do not recurse."',
+    'roles:',
+    '  reviewer:',
+    '    provider: codex',
+    '    label: 评审',
+    '    write: false',
+    '    promptPrefix: Read the diff',
+    '    constraints: 不要改文件',
+    '',
+  ].join('\n'));
+  const env = { HOME: root, PERCH_CONFIG_DIR: join(root, 'no-global'), PI_CODING_AGENT_DIR: join(root, 'no-agent'), OMP_PROFILE: '', PI_PROFILE: '', PATH: process.env.PATH };
+  const invocations = [];
+  let next = 0;
+  const rt = createMcpRuntime({ cwd: root, env, runCli: async args => {
+    invocations.push(args.slice());
+    if (args[2] === 'start') {
+      const id = `codex:synthetic-${++next}`;
+      return { code: 0, stdout: JSON.stringify({ id, provider: 'codex', ...(args.includes('--role=reviewer') ? { role: 'reviewer' } : {}), _identity: { id, generation: `generation-${next}` } }), stderr: '' };
+    }
+    if (args[2] === 'send') return { code: 0, stdout: '{"accepted":true}', stderr: '' };
+    throw new Error(`unexpected CLI ${args.slice(2).join(' ')}`);
+  } });
+  const listed = await rt.handleMessage({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
+  const startTool = listed.result.tools.find(tool => tool.name === 'perch_start');
+  assert.equal(startTool.inputSchema.properties.prompt.type, 'string');
+  assert.match(startTool.description, /role prompt/i);
+  const user = '请只审查用户原文';
+  const started = await rt.callTool('perch_start', { role: 'reviewer', prompt: user });
+  assert.equal(started.role, 'reviewer');
+  assert.equal(started.accepted, true);
+  const send = invocations.find(args => args[2] === 'send');
+  const text = send.at(-1);
+  assert.equal(send.at(-2), '--');
+  assert.ok(text.startsWith('[Worker] Do not recurse.'));
+  assert.ok(text.includes('[Role: reviewer / 评审]\nRead the diff\n只读边界：本轮禁止修改源码、配置文件或执行提交/推送。\n角色约束：不要改文件'));
+  assert.ok(text.endsWith(user));
+  assert.equal(text.indexOf(user), text.lastIndexOf(user));
+  const before = invocations.length;
+  const plain = await rt.callTool('perch_start', { provider: 'codex' });
+  assert.equal(plain.accepted, undefined);
+  assert.equal(invocations.length, before + 1);
+  assert.equal(invocations.at(-1)[2], 'start');
+  const duplicate = '请只审查用户原文 [Worker] Do not recurse. tail';
+  const again = await rt.callTool('perch_start', { provider: 'codex', prompt: duplicate });
+  assert.equal(again.accepted, true);
+  const wrapped = invocations.at(-1).at(-1);
+  assert.equal(wrapped.match(/\[Worker\] Do not recurse\./g).length, 1);
+  assert.ok(wrapped.endsWith(duplicate));
+});
+
+test('MCP help documents managed prompt injection without changing CLI start', () => {
+  for (const [lang, pattern] of [['en', /injects the role prompt around the original user text/], ['zh', /角色提示词会包在用户原文之外/]]) {
+    const help = spawnSync(process.execPath, [cli, 'mcp', '--help', '--lang', lang], { encoding: 'utf8', timeout: 5000 });
+    assert.equal(help.status, 0, help.stderr);
+    assert.match(help.stdout, pattern);
+  }
+  const start = spawnSync(process.execPath, [cli, 'start', '--help', '--lang', 'en'], { encoding: 'utf8', timeout: 5000 });
+  assert.equal(start.status, 0, start.stderr);
+  assert.match(start.stdout, /Role prompts are not injected/);
+  assert.match(start.stdout, /without sending a prompt/);
 });
