@@ -329,3 +329,44 @@ test('a failed pane close is not reported as closed and an AGY prompt timeout st
   assert.deepEqual(closed.at(-1), { backend: 'tern', id: 'agy-kept' });
 });
 
+test('discovery keeps polling when the startup receipt has no process id', async () => {
+  let lookups = 0;
+  const rt = createMcpRuntime({
+    cwd: '/work',
+    discoverTimeoutMs: 80,
+    pollIntervalMs: 5,
+    isTernLive: async () => false,
+    closePane: async () => true,
+    paneProcess: async () => {
+      lookups += 1;
+      return lookups < 3 ? undefined : { pid: 11 };
+    },
+    runCli: async args => {
+      if (args[0] === 'list') return ok([{ id: 'omp:late', kind: 'session', send: true, pid: 11 }]);
+      if (args[0] === 'start') return ok({ provider: 'omp', mode: 'native', pane: { backend: 'tern', id: 'pane-late' } });
+      throw new Error(args.join(' '));
+    },
+  });
+  const started = await rt.callTool('perch_start', { provider: 'omp', native: true, pane: 'right' });
+  assert.equal(started.id, 'omp:late');
+  assert.ok(lookups >= 3);
+});
+
+test('codex and claude native panes are rejected before a pane is opened', async () => {
+  const calls = [];
+  const rt = createMcpRuntime({ runCli: async args => { calls.push(args.slice()); return ok({}); } });
+  for (const provider of ['codex', 'claude']) {
+    await assert.rejects(rt.callTool('perch_start', { provider, native: true, pane: 'right' }), /only omp and agy/);
+  }
+  assert.equal(calls.length, 0);
+});
+
+test('prototype role names are rejected before native launch', async () => {
+  const calls = [];
+  const rt = createMcpRuntime({ cwd: '/work', runCli: async args => { calls.push(args.slice()); return ok({}); } });
+  await assert.rejects(rt.callTool('perch_start', { role: 'toString', native: true, pane: 'right' }), /Unknown role/);
+  await assert.rejects(rt.callTool('perch_start', { role: '__proto__', native: true, pane: 'right' }), /Unknown role/);
+  assert.equal(calls.length, 0);
+});
+
+
