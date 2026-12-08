@@ -36,7 +36,7 @@ test('query MCP exposes only implemented reads and validates arguments', async t
   const init = await rt.handleMessage({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
   assert.equal(init.result.serverInfo.name, 'perch');
   const tools = await rt.handleMessage({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
-  assert.deepEqual(tools.result.tools.map(tool => tool.name), ['perch_roles', 'perch_list', 'perch_history']);
+  assert.deepEqual(tools.result.tools.map(tool => tool.name), ['perch_roles', 'perch_list', 'perch_history', 'perch_start', 'perch_send', 'perch_wait', 'perch_wait_all', 'perch_close']);
   assert.equal(text(await rt.handleMessage(call(3, 'perch_roles'))).roles[0].name, 'reviewer');
   assert.equal(text(await rt.handleMessage(call(4, 'perch_list', { provider: 'omp' })))[0].id, 'omp:test');
   assert.equal(text(await rt.handleMessage(call(5, 'perch_history', { id: 'omp:test', limit: 3 })))[0].text, '合成消息');
@@ -46,7 +46,7 @@ test('query MCP exposes only implemented reads and validates arguments', async t
     assert.equal((await rt.handleMessage(call(6, 'perch_history', args))).result.isError, true);
   }
   assert.equal((await rt.handleMessage(call(6, 'perch_list', { provider: 'untrusted' }))).result.isError, true);
-  assert.equal((await rt.handleMessage(call(6, 'perch_start', { provider: 'omp' }))).error.code, -32602);
+  assert.equal((await rt.handleMessage(call(6, 'perch_resume', { id: 'omp:test' }))).error.code, -32602);
   assert.equal((await rt.handleMessage(call(6, 'perch_list', { owned: true }))).result.isError, true);
   assert.equal((await rt.handleMessage(call(6, 'perch_history', { id: 'omp:test', unknown: true }))).result.isError, true);
   assert.equal(calls.length, 3);
@@ -135,7 +135,7 @@ test('query MCP CLI starts over stdio and publishes only query tools', async t =
   assert.equal(child.status, 0, child.stderr);
   const responses = child.stdout.trim().split('\n').map(line => JSON.parse(line));
   assert.equal(responses.find(row => row.id === 1).result.serverInfo.name, 'perch');
-  assert.deepEqual(responses.find(row => row.id === 2).result.tools.map(tool => tool.name), ['perch_roles', 'perch_list', 'perch_history']);
+  assert.deepEqual(responses.find(row => row.id === 2).result.tools.map(tool => tool.name), ['perch_roles', 'perch_list', 'perch_history', 'perch_start', 'perch_send', 'perch_wait', 'perch_wait_all', 'perch_close']);
 });
 
 test('query MCP help is available in both languages', async t => {

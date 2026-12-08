@@ -143,9 +143,13 @@ perch history "$id" --limit 10
 
 终端提示支持简体中文和英文。默认按 `LC_ALL`、`LC_MESSAGES`、`LANG` 的优先级选择语言；其他语言及 `C` 环境使用英文。用 `perch list --lang zh` 或 `perch --lang en --help` 可临时覆盖。会话标题、聊天正文、路径和 ID 保留原文；切换语言不改变 `--json` 的输出。
 
-### MCP 查询服务
+### MCP 会话服务
 
-在 MCP 客户端中配置命令 `perch`、参数 `mcp --stdio`。服务提供 `perch_roles`、`perch_list`、`perch_history` 和 `perch://roles`，支持换行分隔 JSON 和 Content-Length 帧。客户端可以读取当前系统用户可访问的本机会话内容；仅向可信客户端开放。`write: false` 是角色提示词约束，不提供权限隔离。
+在 MCP 客户端中配置命令 `perch`、参数 `mcp --stdio`。服务提供 `perch_roles`、`perch_list`、`perch_history`、`perch_start`、`perch_send`、`perch_wait`、`perch_wait_all`、`perch_close` 和 `perch://roles`，支持换行分隔 JSON 和 Content-Length 帧。客户端可以读取当前系统用户可访问的本机会话内容，并创建全权限托管会话；仅向可信客户端开放，在可信工作目录启动。`write: false` 是角色提示词约束，不提供权限隔离。
+
+`perch_start` 接受 `provider` 或 `role`，以及可选的 `cwd`、`model`、`executable`（仅 Claude），只创建会话，不发送提示词。保存返回的 `id`，用 `perch_send({id, text, steer?})` 发送，用 `perch_wait({id, timeout?})` 等待，用 `perch_history({id, limit?})` 读取回复，最后显式 `perch_close({id})`。发送文本最多 64 KiB，支持多行；`accepted: null` 表示投递未知，必须先检查历史，不能自动重发。等待默认 30 秒，范围 0–86400 秒；`perch_wait_all({ids, timeout?})` 并行等待最多 8 个不同 ID，逐项返回状态或错误，超时按每个会话计算。`timeout` 不取消提供方工作，`needs_input` 需要人工处理。
+
+发送、等待和关闭仅支持本 MCP 连接创建的会话。服务保存启动时的代际，后续 CLI 和桥接请求都核对该代际；同一 ID 被另一个实例替换时，旧持有者的发送、等待、历史和关闭均失败。连接内不会重新绑定曾持有的 ID（包括已关闭的 ID），最多保留 128 个身份；未持有会话的历史仍沿用只读查询。关闭 MCP 连接不会自动关闭已创建的托管会话，请先显式关闭。取消启动或丢失启动回执时，创建结果可能未知，应检查 `perch list`，不要自动重复创建。普通 CLI 的 JSON 输出与旧桥调用方式保持兼容。
 
 `perch_roles` 和 `perch://roles` 通过独立的只读 CLI 查询加载配置。`perch roles --json` 在原有 `sources`、`roles` 之外增加 `idleCloseSeconds` 字段，现有字段保持兼容。发现部分提供方失败时，`perch_list` 返回已发现的会话、`incomplete: true` 和错误标记；调用方可据此区分完整列表。查询并发上限为 8，超过时返回错误；取消或关闭输入会终止尚未完成的查询。
 

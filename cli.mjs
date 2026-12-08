@@ -72,6 +72,15 @@ const quote = s => String(s ?? '').replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u20
 const multiline = s => String(s).split('\n').map(quote).join('\n');
 const json = value => console.log(JSON.stringify(value, null, 2));
 const opt = (type = 'boolean') => ({ type });
+let heldIdentity;
+// 内部回执只携带桥已有的代际；普通 CLI 输出和旧桥调用不受影响。
+function managedIdentity(session) {
+  const generation = session.provider === 'omp' ? session._runtimeId : session._generation;
+  if (!session.close || typeof generation !== 'string' || !generation || session._legacyBridge) {
+    throw Error('Managed session generation is unavailable');
+  }
+  return { id: session.id, generation };
+}
 async function adapter(name) {
   if (!providers.includes(name)) throw Error(tr(`Unknown provider: ${quote(name)}`, `未知提供方：${quote(name)}`));
   if (name === 'omp') return import('./adapters/omp.mjs');
@@ -744,6 +753,7 @@ async function run([command, ...args]) {
       return values.json ? json({ provider: id, ...(roleCfg ? { role: roleCfg.name } : {}), mode: 'native', pane }) : console.log(`${tr('Native pane created', '已创建原生窗格')}: ${quote(pane.backend)} ${quote(pane.id)}`);
     }
     const session = await api.start({ cwd, model: values.model, executable: values.executable, providerArgs });
+    if (heldIdentity === null) return json({ id: session.id, provider: id, ...(roleCfg ? { role: roleCfg.name } : {}), _identity: managedIdentity(session) });
     if (values.pane === undefined) return values.json ? json({ id: session.id, provider: id, ...(roleCfg ? { role: roleCfg.name } : {}) }) : console.log(`${style(tr('Started', '已启动'), 32)}: ${style(quote(session.id), 36)}`);
     try {
       const pane = await launchPane(values, session, id, cwd);
@@ -814,6 +824,11 @@ async function run([command, ...args]) {
   }
   if (matches.length !== 1) throw Error(matches.length ? tr(`Ambiguous session: ${quote(id)}`, `会话不唯一：${quote(id)}`) : tr(`Session no longer listed: ${quote(id)}`, `会话已不在列表中：${quote(id)}`));
   const [session] = matches;
+  if (heldIdentity !== undefined) {
+    const current = managedIdentity(session);
+    if (heldIdentity.id !== id || current.generation !== heldIdentity.generation) throw Error('Managed session generation changed');
+    // 后续请求仍使用这一代的 session，桥接执行端再次检查代际，封闭查询后的竞争窗口。
+  }
   if (command === 'send' && values.steer && provider === 'agy' && session._agy !== 'managed') {
     throw Error(tr('--steer is currently supported only for OMP and managed AGY', '--steer 目前仅支持 OMP 和托管 AGY'));
   }
@@ -890,6 +905,18 @@ async function main() {
   const rawArgs = process.argv.slice(2);
   let parsed;
   try {
+    if (rawArgs[0] === '--perch-internal-managed') {
+      rawArgs.shift();
+      heldIdentity = JSON.parse(rawArgs.shift());
+      const command = rawArgs[0];
+      const boundary = rawArgs.indexOf('--');
+      const flags = boundary < 0 ? rawArgs : rawArgs.slice(0, boundary);
+      if (!flags.includes('--json') || flags.includes('--native') || flags.some(arg => /^--pane(?:=|$)/.test(arg)) ||
+          (command === 'start' ? heldIdentity !== null : !['send', 'wait', 'history', 'close'].includes(command) ||
+            !heldIdentity || typeof heldIdentity.id !== 'string' || typeof heldIdentity.generation !== 'string' || !heldIdentity.generation)) {
+        throw Error('Invalid internal managed request');
+      }
+    }
     parsed = parseLanguage(rawArgs);
     lang = parsed.lang;
     await run(parsed.args);
