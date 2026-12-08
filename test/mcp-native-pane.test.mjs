@@ -183,6 +183,7 @@ test('unowned native commands are rejected and a closed pane id cannot be reboun
   assert.deepEqual(closed.at(-1), started.pane);
   await assert.rejects(rt.callTool('perch_send', { id: started.id, text: 'again' }), /not owned/);
   await assert.rejects(rt.callTool('perch_input', { id: started.id, text: 'again' }), /not owned/);
+  await assert.rejects(rt.callTool('perch_history', { id: started.id }), /not owned/);
   sessions.length = 0;
   await assert.rejects(
     rt.callTool('perch_start', { provider: 'omp', native: true, pane: 'right', target: 'pane-new' }),
@@ -190,6 +191,25 @@ test('unowned native commands are rejected and a closed pane id cannot be reboun
   );
   assert.deepEqual(closed.at(-1), { backend: 'tern', id: 'pane-new' });
 });
+
+test('a closed managed id cannot fall back to public history', async () => {
+  const calls = [];
+  const rt = createMcpRuntime({ runCli: async args => {
+    calls.push(args.slice());
+    if (args[2] === 'start') {
+      const id = 'codex:managed-1';
+      return ok({ id, provider: 'codex', _identity: { id, generation: 'generation-1' } });
+    }
+    if (args[2] === 'close') return ok({ id: args[3], closed: true });
+    if (args[0] === 'history') return ok([{ role: 'assistant', text: 'leaked' }]);
+    throw new Error(args.join(' '));
+  } });
+  const started = await rt.callTool('perch_start', { provider: 'codex' });
+  assert.deepEqual(await rt.callTool('perch_close', { id: started.id }), { id: started.id, closed: true });
+  await assert.rejects(rt.callTool('perch_history', { id: started.id }), /not owned/);
+  assert.equal(calls.some(args => args[0] === 'history'), false);
+});
+
 
 test('native AGY steer is rejected without a follow-up queue and input reaches the owned pane', async () => {
   let agy = true;
