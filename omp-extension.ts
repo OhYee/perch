@@ -110,7 +110,18 @@ type RetiredWorker = {
 type WatcherEntry = {
   controller: AbortController;
   generation: number;
+  notify: boolean;
   timer?: ReturnType<typeof setInterval>;
+};
+
+type WorkerOperation = {
+  id?: string;
+  originId?: string;
+  pane?: PaneRef;
+  closed: boolean;
+  epoch: number;
+  done: Promise<void>;
+  finish: () => void;
 };
 
 type LiveOwner = {
@@ -626,7 +637,11 @@ export default function (pi: ExtensionAPI) {
   let reviewSkipNext = false;
   const warnedPromptMessages = new Set<string>();
   const watchers = new Map<string, WatcherEntry>();
-  const inFlightSends = new Set<string>();
+  const inFlightSends = new Map<string, number>();
+  const workerOperations = new Set<WorkerOperation>();
+  const closingWorkers = new Set<string>();
+  const uncertainWorkers = new Set<string>();
+  const uncertainCloses = new Set<string>();
   const nativeLaunchChains = new Map<string, Promise<void>>();
   const rightPaneStack: Array<{ id: string; sessionId: string }> = [];
   let idleReaperTimer: ReturnType<typeof setInterval> | undefined;
@@ -851,18 +866,72 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
+  // 在首次异步前预留名额；同一运行任务的 steer/queued 共享已有名额。
+  function reserveWorker(id: string | undefined, maxConcurrent: number): WorkerOperation {
+    if (stopping) throw new Error('Perch session is shutting down.');
+    if (id && (closingWorkers.has(id) || uncertainWorkers.has(id) || uncertainCloses.has(id))) {
+      throw new Error(`Worker ${id} is closing or its outcome is unknown; inspect it before retrying.`);
+    }
+    const active = new Set<string | WorkerOperation>([...uncertainWorkers, ...uncertainCloses]);
+    for (const task of tasks.values()) if (task.state === 'running') active.add(task.id);
+    for (const pending of workerOperations) active.add(pending.id ?? pending);
+    for (const closing of closingWorkers) active.add(closing);
+    if ((!id || !active.has(id)) && maxConcurrent > 0 && active.size >= maxConcurrent) {
+      throw new Error(`Perch maxConcurrent limit reached (${active.size}/${maxConcurrent}). Wait for or close a worker.`);
+    }
+    const { promise, resolve } = Promise.withResolvers<void>();
+    const operation = { id, originId: id, closed: false, epoch: sessionEpoch, done: promise, finish: resolve };
+    workerOperations.add(operation);
+    return operation;
+  }
+
+  // 回执仅能写入发起它的主控代次；关闭一旦开始就禁止后续补发。
+  function checkOperation(operation?: WorkerOperation) {
+    if (stopping || (operation && operation.epoch !== sessionEpoch)) throw new Error('Perch session changed; late receipt ignored. Inspect the worker before retrying.');
+    if (operation?.closed) throw new Error('Worker is closing; no further message was sent.');
+  }
+
+  // 只有匹配身份、状态与退出码的回执才证明本轮已经结束。
+  function terminalReceipt(result: CliRunResult, id: string): boolean {
+    try {
+      const receipt = parseJson(result.stdout) as { id?: string; status?: string } | undefined;
+      if (!receipt || (receipt.id !== undefined && receipt.id !== id)) return false;
+      return (receipt.status === 'completed' && result.code === 0)
+        || (receipt.status === 'needs_input' && result.code === 3)
+        || (['failed', 'interrupted'].includes(receipt.status ?? '') && result.code === 1);
+    } catch { return false; }
+  }
+
+  // 恢复结果必须携带明确身份；未知结果保留名额并禁止再次自动恢复。
+  async function resumeManagedWorker(id: string, signal?: AbortSignal, operation?: WorkerOperation) {
+    checkOperation(operation);
+    try {
+      const result = await runPerchCli(['resume', id, '--json'], { signal, timeoutMs: 45000 });
+      if (result.code !== 0) throw new Error(cliErrorMessage(result, 'perch resume failed'));
+      const resumed = parseJson(result.stdout) as { id?: string; provider?: string } | undefined;
+      if (!resumed || resumed.id !== id) throw new Error(`Resume outcome for ${id} is unknown; inspect the session before retrying.`);
+      checkOperation(operation);
+      return resumed as { id: string; provider?: string };
+    } catch (error) {
+      uncertainWorkers.add(id);
+      throw error;
+    }
+  }
+
   async function deliverPrompt(
     id: string,
     message: string,
-    options: { signal?: AbortSignal; notify: boolean; heartbeatMs: number; name?: string; steer?: boolean },
+    options: { signal?: AbortSignal; notify: boolean; heartbeatMs: number; name?: string; steer?: boolean; operation?: WorkerOperation; monitor?: boolean },
   ): Promise<{ accepted: boolean | null; running?: boolean; notify: boolean; warning?: string }> {
-    inFlightSends.add(id);
+    checkOperation(options.operation);
+    inFlightSends.set(id, (inFlightSends.get(id) ?? 0) + 1);
     try {
       const result = await runPerchCli(['send', id, '--stdin', '--json', ...(options.steer ? ['--steer'] : [])], {
         input: message,
         signal: options.signal,
         timeoutMs: 120000,
       });
+      checkOperation(options.operation);
       let receipt: Record<string, unknown> | undefined;
       try {
         const parsed = parseJson(result.stdout);
@@ -876,9 +945,9 @@ export default function (pi: ExtensionAPI) {
         const currentTask = tasks.get(id);
         if (receipt.steered === true && currentTask?.state === 'running') {
           if (options.name) currentTask.name = options.name;
-          if (options.notify && !watchers.has(id)) startWatcher(id, options.heartbeatMs);
+          if (options.notify && !watchers.get(id)?.notify) startWatcher(id, options.heartbeatMs);
           updatePerchUi();
-          return { ...receipt, accepted: true, notify: watchers.has(id) };
+          return { ...receipt, accepted: true, notify: watchers.get(id)?.notify === true };
         }
         const prevTurn = tasks.get(id)?.turnSeq ?? 0;
         ensureTask(id, {
@@ -892,7 +961,7 @@ export default function (pi: ExtensionAPI) {
           error: undefined,
           heartbeatCount: 0,
         });
-        if (options.notify) startWatcher(id, options.heartbeatMs);
+        if (options.notify || options.monitor) startWatcher(id, options.heartbeatMs, options.notify);
         else cancelWatcher(id);
         updatePerchUi();
         return { ...receipt, accepted: true, notify: options.notify };
@@ -902,18 +971,19 @@ export default function (pi: ExtensionAPI) {
           signal: options.signal,
           timeoutMs: 5000,
         }).catch(() => undefined);
+        checkOperation(options.operation);
         let probeJson: { status?: string } | undefined;
         try { probeJson = probe ? parseJson(probe.stdout) as { status?: string } | undefined : undefined; } catch {}
         if (probeJson?.status === 'timeout') {
           const currentTask = tasks.get(id);
           if (options.steer === true && currentTask?.state === 'running') {
             if (options.name) currentTask.name = options.name;
-            if (options.notify && !watchers.has(id)) startWatcher(id, options.heartbeatMs);
+            if (options.notify && !watchers.get(id)?.notify) startWatcher(id, options.heartbeatMs);
             updatePerchUi();
             return {
               accepted: null,
               running: true,
-              notify: watchers.has(id),
+              notify: watchers.get(id)?.notify === true,
               warning: 'Steer delivery is unknown; the worker is running. Do not resend.',
             };
           }
@@ -929,7 +999,7 @@ export default function (pi: ExtensionAPI) {
             error: undefined,
             heartbeatCount: 0,
           });
-          if (options.notify) startWatcher(id, options.heartbeatMs);
+          if (options.notify || options.monitor) startWatcher(id, options.heartbeatMs, options.notify);
           else cancelWatcher(id);
           updatePerchUi();
           return {
@@ -939,6 +1009,7 @@ export default function (pi: ExtensionAPI) {
             warning: 'Delivery confirmation timed out, but the worker is running; async watcher attached. Do not resend.',
           };
         }
+        if (options.monitor) uncertainWorkers.add(id);
         return {
           accepted: null,
           notify: false,
@@ -950,8 +1021,13 @@ export default function (pi: ExtensionAPI) {
         Object.assign(error, { deliveryRejected: true });
       }
       throw error;
+    } catch (error) {
+      if (options.monitor && !(error instanceof Error && 'deliveryRejected' in error)) uncertainWorkers.add(id);
+      throw error;
     } finally {
-      inFlightSends.delete(id);
+      const remaining = (inFlightSends.get(id) ?? 1) - 1;
+      if (remaining) inFlightSends.set(id, remaining);
+      else inFlightSends.delete(id);
     }
   }
 
@@ -1099,14 +1175,15 @@ export default function (pi: ExtensionAPI) {
     });
   }
 
-  function startWatcher(id: string, heartbeatMs: number) {
+  function startWatcher(id: string, heartbeatMs: number, notify = true) {
     cancelWatcher(id);
     const controller = new AbortController();
     const generation = ++watcherGeneration;
     const epoch = sessionEpoch;
     const expectedTurnSeq = tasks.get(id)?.turnSeq ?? 0;
-    const entry: WatcherEntry = { controller, generation };
-    if (heartbeatMs > 0) {
+    const expectedFinishSeq = tasks.get(id)?.finishSeq;
+    const entry: WatcherEntry = { controller, generation, notify };
+    if (notify && heartbeatMs > 0) {
       let ticking = false;
       entry.timer = setInterval(() => {
         if (ticking || stopping || controller.signal.aborted || epoch !== sessionEpoch) return;
@@ -1144,6 +1221,7 @@ export default function (pi: ExtensionAPI) {
       try {
         const result = await runPerchCli(['wait', id, '--json'], { signal: controller.signal });
         if (stopping || controller.signal.aborted || epoch !== sessionEpoch) return;
+        if (!terminalReceipt(result, id)) throw new Error('Perch wait did not confirm a terminal state; inspect the worker before retrying.');
         let parsed: { status?: string; error?: string; queuedNotDelivered?: number; reason?: string } | undefined;
         try { parsed = parseJson(result.stdout) as typeof parsed; } catch {}
         const status: TaskState = parsed?.status && ['completed', 'failed', 'needs_input', 'interrupted'].includes(parsed.status)
@@ -1159,7 +1237,7 @@ export default function (pi: ExtensionAPI) {
         const errorText = queueFailure
           ? `${baseError ? `${baseError}; ` : ''}${queueFailure.queuedNotDelivered} queued follow-up(s) not delivered; do not resend automatically${queueFailure.reason ? ` (${queueFailure.reason})` : ''}`
           : baseError;
-        const replyText = !queueFailure && ['completed', 'failed', 'needs_input'].includes(status)
+        const replyText = notify && !queueFailure && ['completed', 'failed', 'needs_input'].includes(status)
           ? await readLatestAssistantReply(id, controller.signal, 5000)
           : undefined;
         if (watchers.get(id)?.generation === generation) {
@@ -1168,23 +1246,26 @@ export default function (pi: ExtensionAPI) {
         }
         if (stopping || controller.signal.aborted || epoch !== sessionEpoch) return;
         if ((tasks.get(id)?.turnSeq ?? 0) !== expectedTurnSeq) return;
+        if (tasks.get(id)?.finishSeq !== expectedFinishSeq && tasks.get(id)?.state !== 'running') return;
+        if (closingWorkers.has(id)) return;
+        uncertainWorkers.delete(id);
         const task = ensureTask(id, {
           state: status,
-          unhandled: true,
+          unhandled: notify,
           finishSeq: ++finishCounter,
           finishedAt: Date.now(),
           acknowledgedAt: undefined,
           error: errorText,
         });
         let receiptRecorded = false;
-        if (task.boardRoot && task.boardItem) {
+        if (notify && task.boardRoot && task.boardItem) {
           const receiptBody = replyText || (errorText ? `Worker ${status}: ${errorText}` : `Worker ${status}.`);
           try {
             receiptRecorded = recordPerchWorkerReceipt(task.boardRoot, id, `perch:${task.finishSeq}`, receiptBody);
           } catch {}
         }
         updatePerchUi();
-        deliverAsyncNotification(id, status, task, errorText, replyText, receiptRecorded, queueFailure);
+        if (notify) deliverAsyncNotification(id, status, task, errorText, replyText, receiptRecorded, queueFailure);
       } catch (error) {
         if (watchers.get(id)?.generation === generation) {
           if (entry.timer) clearInterval(entry.timer);
@@ -1192,22 +1273,22 @@ export default function (pi: ExtensionAPI) {
         }
         if (stopping || controller.signal.aborted || epoch !== sessionEpoch) return;
         if ((tasks.get(id)?.turnSeq ?? 0) !== expectedTurnSeq) return;
+        if (closingWorkers.has(id) || tasks.get(id)?.state !== 'running') return;
         const message = error instanceof Error ? error.message : String(error);
         const task = ensureTask(id, {
-          state: 'failed',
-          unhandled: true,
+          state: 'running',
+          unhandled: notify,
           finishSeq: ++finishCounter,
-          finishedAt: Date.now(),
           error: message,
         });
         let receiptRecorded = false;
-        if (task.boardRoot && task.boardItem) {
+        if (notify && task.boardRoot && task.boardItem) {
           try {
             receiptRecorded = recordPerchWorkerReceipt(task.boardRoot, id, `perch:${task.finishSeq}`, `Worker failed: ${message}`);
           } catch {}
         }
         updatePerchUi();
-        deliverAsyncNotification(id, 'failed', task, message, undefined, receiptRecorded);
+        if (notify) deliverAsyncNotification(id, 'failed', task, message, undefined, receiptRecorded);
       }
     })();
   }
@@ -1294,8 +1375,9 @@ export default function (pi: ExtensionAPI) {
     message: string,
     ctx: ExtensionContext,
     config: PerchModeConfig,
-    options: { signal?: AbortSignal; notify: boolean; heartbeatMs: number; name?: string; steer?: boolean },
+    options: { signal?: AbortSignal; notify: boolean; heartbeatMs: number; name?: string; steer?: boolean; operation?: WorkerOperation; monitor?: boolean },
   ): Promise<Record<string, unknown>> {
+    checkOperation(options.operation);
     const provider = ref.provider ?? (ref.id.includes(':') ? ref.id.split(':', 1)[0] : undefined);
     const effectiveName = options.name ?? ref.name;
     if (ref.mode === 'native' && provider === 'agy' && options.steer === true) {
@@ -1314,6 +1396,7 @@ export default function (pi: ExtensionAPI) {
       const discoverMs = resolveNativeDiscoverMs(config);
 
       const revived = await withNativeLaunchLock(provider, async () => {
+        checkOperation(options.operation);
         // Re-check inside lock in case a concurrent send already revived this worker
         const existingLive = [...tasks.values()].find(t => {
           if (t.id === ref.id) return false;
@@ -1350,12 +1433,18 @@ export default function (pi: ExtensionAPI) {
         const childEnv = provider === 'omp'
           ? { ...process.env, PERCH_MANAGED_WORKER: '1' }
           : process.env;
+        checkOperation(options.operation);
         const startedResult = await runPerchCli(nativeArgs, { signal: options.signal, timeoutMs: 45000, env: childEnv });
         if (startedResult.code !== 0) {
           throw new Error(cliErrorMessage(startedResult, `Failed to auto-resume native ${provider} worker ${ref.id}`));
         }
         const started = parseJson(startedResult.stdout) as { provider?: string; mode?: string; pane?: unknown };
         const paneRef = normalizePaneRef(started.pane);
+        if (options.operation) options.operation.pane = paneRef;
+        if (stopping || (options.operation && options.operation.epoch !== sessionEpoch)) {
+          await closePaneRef(paneRef);
+          checkOperation(options.operation);
+        }
 
         let discoveredId: string | undefined;
         try {
@@ -1372,6 +1461,8 @@ export default function (pi: ExtensionAPI) {
           throw new Error(`Auto-resumed native ${provider} pane opened, but no controllable session registered in time (${Math.round(discoverMs / 1000)}s). Orphan pane closed.`);
         }
 
+        if (options.operation) options.operation.id = discoveredId;
+        checkOperation(options.operation);
         // Only replace old task/retired entries AFTER discovery succeeds
         cancelWatcher(ref.id);
         if (discoveredId !== ref.id) tasks.delete(ref.id);
@@ -1407,8 +1498,9 @@ export default function (pi: ExtensionAPI) {
         return { id: discoveredId, started, reboundItem, promptAlreadyDelivered: agyInlinePrompt !== undefined, alreadyRevived: false };
       });
 
+      checkOperation(options.operation);
       if (revived.promptAlreadyDelivered) {
-        if (options.notify) startWatcher(revived.id, options.heartbeatMs);
+        if (options.notify || options.monitor) startWatcher(revived.id, options.heartbeatMs, options.notify);
         return {
           id: revived.id,
           ...(revived.id !== ref.id ? { previousId: ref.id } : {}),
@@ -1425,6 +1517,7 @@ export default function (pi: ExtensionAPI) {
       }
 
       const delivered = await deliverPrompt(revived.id, message, {
+        operation: options.operation, monitor: options.monitor,
         signal: options.signal,
         notify: options.notify,
         heartbeatMs: options.heartbeatMs,
@@ -1446,12 +1539,8 @@ export default function (pi: ExtensionAPI) {
     }
 
     // Managed worker auto-resume via `perch resume <id> --json`
-    const resumedResult = await runPerchCli(['resume', ref.id, '--json'], { signal: options.signal, timeoutMs: 45000 });
-    if (resumedResult.code !== 0) {
-      throw new Error(cliErrorMessage(resumedResult, `Failed to auto-resume worker ${ref.id}`));
-    }
-    const resumed = parseJson(resumedResult.stdout) as { id?: string; provider?: string } | undefined;
-    const targetId = resumed?.id || ref.id;
+    const resumed = await resumeManagedWorker(ref.id, options.signal, options.operation);
+    const targetId = resumed.id;
     retiredWorkers.delete(ref.id);
     retiredWorkers.delete(targetId);
     evictRetiredByName(effectiveName);
@@ -1459,7 +1548,7 @@ export default function (pi: ExtensionAPI) {
     const reboundItem = ref.boardItem
       ? rebindBoardForRevivedWorker(ref.boardRoot, ref.id, targetId)
       : undefined;
-    ensureTask(targetId, {
+    if (!tasks.has(targetId)) ensureTask(targetId, {
       ...(effectiveName ? { name: effectiveName } : {}),
       ...(ref.role ? { role: ref.role } : {}),
       provider: resumed?.provider ?? provider,
@@ -1476,6 +1565,7 @@ export default function (pi: ExtensionAPI) {
     });
     updatePerchUi(ctx);
     const delivered = await deliverPrompt(targetId, message, {
+      operation: options.operation, monitor: options.monitor,
       signal: options.signal,
       notify: options.notify,
       heartbeatMs: options.heartbeatMs,
@@ -1495,28 +1585,56 @@ export default function (pi: ExtensionAPI) {
   }
 
   async function closeTrackedWorker(id: string, signal?: AbortSignal): Promise<{ id: string; closed: boolean; paneClosed?: boolean }> {
-    const task = tasks.get(id);
-    if (!task && retiredWorkers.has(id)) {
+    if (closingWorkers.has(id)) throw new Error(`Worker ${id} is already closing.`);
+    const pending = [...workerOperations].filter(op => op.id === id || op.originId === id);
+    if (!tasks.has(id) && retiredWorkers.has(id) && !pending.length && !uncertainWorkers.has(id) && !uncertainCloses.has(id)) {
       return { id, closed: true };
     }
+    const epoch = sessionEpoch;
+    closingWorkers.add(id);
+    for (const operation of pending) operation.closed = true;
     cancelWatcher(id);
-    ownedSessions.delete(id);
-    tasks.delete(id);
-    removePaneFromStack(id);
-    if (task) retireTask(task);
-    if (task?.boardRoot) {
-      try {
-        withBoard(task.boardRoot, store => store.releaseWorker(id, 'Perch worker closed.', name), false);
-      } catch {}
+    try {
+      // 1. 等待启动/恢复回执确定身份，禁止其继续发消息。
+      await Promise.all(pending.map(operation => operation.done));
+      if (stopping || epoch !== sessionEpoch) throw new Error('Perch session changed during close.');
+      const task = tasks.get(id);
+      const pane = pending.find(operation => operation.pane)?.pane ?? task?.pane;
+      let paneClosed: boolean | undefined;
+      if (pane) {
+        paneClosed = await closePaneRef(pane);
+        if (!paneClosed) throw new Error(`Close outcome for ${id} is unknown; inspect the pane before retrying.`);
+      } else {
+        const result = await runPerchCli(['close', id, '--json'], { signal, timeoutMs: 15000 });
+        let receipt: { id?: string; closed?: boolean } | undefined;
+        try { receipt = parseJson(result.stdout) as typeof receipt; } catch {}
+        if (result.code !== 0 || receipt?.id !== id || receipt?.closed !== true) {
+          throw new Error(`Close outcome for ${id} is unknown; inspect the worker before retrying. ${cliErrorMessage(result, 'Close was not confirmed')}`);
+        }
+      }
+      if (stopping || epoch !== sessionEpoch) throw new Error('Perch session changed during close.');
+      // 2. 只有确认关闭后才释放账本、名额和 board 绑定。
+      for (const target of new Set([id, ...pending.flatMap(op => op.id ? [op.id] : [])])) {
+        const closedTask = tasks.get(target);
+        cancelWatcher(target);
+        ownedSessions.delete(target);
+        tasks.delete(target);
+        uncertainWorkers.delete(target);
+        uncertainCloses.delete(target);
+        removePaneFromStack(target);
+        if (closedTask) retireTask(closedTask);
+        if (closedTask?.boardRoot) {
+          try { withBoard(closedTask.boardRoot, store => store.releaseWorker(target, 'Perch worker closed.', name), false); } catch {}
+        }
+      }
+      updatePerchUi();
+      return { id, closed: true, ...(paneClosed !== undefined ? { paneClosed } : {}) };
+    } catch (error) {
+      uncertainCloses.add(id);
+      throw error;
+    } finally {
+      closingWorkers.delete(id);
     }
-    updatePerchUi();
-    if (task?.mode === 'native' || task?.pane) {
-      const paneClosed = await closePaneRef(task?.pane);
-      return { id, closed: true, paneClosed };
-    }
-    const result = await runPerchCli(['close', id, '--json'], { signal, timeoutMs: 15000 });
-    if (result.code !== 0) throw new Error(cliErrorMessage(result, 'perch close failed'));
-    return (parseJson(result.stdout) as { id: string; closed: boolean } | undefined) ?? { id, closed: true };
   }
 
   async function ensureToolActiveInVibe(ctx: ExtensionContext) {
@@ -1923,6 +2041,12 @@ export default function (pi: ExtensionAPI) {
           content: [{ type: 'text', text: JSON.stringify(details) }],
           details,
         });
+        const epoch = sessionEpoch;
+        const maxConcurrent = loadPerchConfig({ cwd: ctx.cwd }).maxConcurrent;
+        const operation = ['start', 'send', 'resume'].includes(params.op)
+          ? reserveWorker(params.op === 'start' ? undefined : resolveWorkerTarget(params.id ?? params.name ?? '').id, maxConcurrent)
+          : undefined;
+        try {
         if (params.op === 'list') {
           const args = ['list', '--json'];
           if (params.provider) {
@@ -2107,6 +2231,7 @@ export default function (pi: ExtensionAPI) {
             : undefined;
 
           try {
+            checkOperation(operation);
             if (useNative) {
               const pane = params.pane ?? 'right';
               if (!PANES.has(pane)) throw new Error(`Unsupported pane: ${pane}`);
@@ -2115,6 +2240,7 @@ export default function (pi: ExtensionAPI) {
                 : undefined;
               const discoverMs = resolveNativeDiscoverMs(config);
               const nativeResult = await withNativeLaunchLock(provider, async () => {
+                checkOperation(operation);
                 const beforeRows = await listProviderSessions(provider, signal);
                 const beforeIds = new Set(
                   beforeRows
@@ -2137,6 +2263,7 @@ export default function (pi: ExtensionAPI) {
                 const childEnv = provider === 'omp'
                   ? { ...process.env, PERCH_MANAGED_WORKER: '1' }
                   : process.env;
+                checkOperation(operation);
                 const startedResult = await runPerchCli(nativeArgs, { signal, timeoutMs: 45000, env: childEnv });
                 if (startedResult.code !== 0) {
                   if (params.native === undefined && roleCfg?.native === undefined) return { fallback: true as const };
@@ -2144,6 +2271,10 @@ export default function (pi: ExtensionAPI) {
                 }
                 const started = parseJson(startedResult.stdout) as { provider?: string; mode?: string; pane?: unknown };
                 const paneRef = normalizePaneRef(started.pane);
+                if (stopping || epoch !== sessionEpoch) {
+                  await closePaneRef(paneRef);
+                  checkOperation(operation);
+                }
                 if (provider === 'agy' && agyInlineLaunchPrompt === undefined) {
                   return { fallback: false as const, id: undefined, started, paneRef, promptAlreadyDelivered: false };
                 }
@@ -2159,6 +2290,8 @@ export default function (pi: ExtensionAPI) {
                   await closePaneRef(paneRef);
                   throw new Error(`Native ${provider} pane opened, but no controllable session registered in time (${Math.round(discoverMs / 1000)}s). Orphan pane closed. Ensure perch integration install ${provider} is active, or retry with native=false.`);
                 }
+                checkOperation(operation);
+                if (operation) operation.id = discoveredId;
                 evictRetiredByName(taskName);
                 if (paneRef?.backend === 'tern') {
                   rightPaneStack.push({ id: paneRef.id, sessionId: discoveredId });
@@ -2190,6 +2323,7 @@ export default function (pi: ExtensionAPI) {
                 };
               });
 
+              checkOperation(operation);
               if (!nativeResult.fallback) {
                 const { id, started, boardItem, promptAlreadyDelivered } = nativeResult;
                 if (!id) {
@@ -2204,7 +2338,7 @@ export default function (pi: ExtensionAPI) {
                 }
                 if (promptAlreadyDelivered) {
                   const shouldNotify = params.notify !== false;
-                  if (shouldNotify) startWatcher(id, heartbeatMs);
+                  if (shouldNotify || maxConcurrent > 0) startWatcher(id, heartbeatMs, shouldNotify);
                   return emit({
                     id,
                     provider,
@@ -2219,6 +2353,7 @@ export default function (pi: ExtensionAPI) {
                 }
                 if (effectivePrompt !== undefined) {
                   const delivered = await deliverPrompt(id, effectivePrompt, {
+                    operation, monitor: maxConcurrent > 0,
                     signal,
                     notify: params.notify !== false,
                     heartbeatMs,
@@ -2260,6 +2395,11 @@ export default function (pi: ExtensionAPI) {
             if (startedResult.code !== 0) throw new Error(cliErrorMessage(startedResult, 'perch start failed'));
             const started = parseJson(startedResult.stdout) as { id?: string; provider?: string; pane?: unknown };
             if (!started?.id) throw new Error('perch start did not return a session ID');
+            if (operation) operation.id = started.id;
+            if (stopping || epoch !== sessionEpoch) {
+              await runPerchCli(['close', started.id, '--json'], { timeoutMs: 3000 }).catch(() => {});
+              checkOperation(operation);
+            }
             const boundItem = commitBoardReservation(started.id);
             evictRetiredByName(taskName);
             ownedSessions.add(started.id);
@@ -2279,6 +2419,7 @@ export default function (pi: ExtensionAPI) {
             updatePerchUi(ctx);
             if (effectivePrompt !== undefined) {
               const delivered = await deliverPrompt(started.id, effectivePrompt, {
+                operation, monitor: maxConcurrent > 0,
                 signal,
                 notify: params.notify !== false,
                 heartbeatMs,
@@ -2316,6 +2457,7 @@ export default function (pi: ExtensionAPI) {
           const heartbeatMs = resolveHeartbeatMs(params.heartbeatSeconds, config, perchModeEnabled);
           const taskName = sanitizeName(params.name);
           const sendOpts = {
+            operation, monitor: maxConcurrent > 0,
             signal,
             notify: params.notify !== false,
             heartbeatMs,
@@ -2333,6 +2475,7 @@ export default function (pi: ExtensionAPI) {
               ...delivered,
             });
           } catch (error) {
+            checkOperation(operation);
             const errMsg = error instanceof Error ? error.message : String(error);
             const fallbackRef = resolved.task ?? resolved.retired ?? {
               id: targetId,
@@ -2355,12 +2498,15 @@ export default function (pi: ExtensionAPI) {
             }
             args.push('--timeout', String(effectiveTimeout));
           }
+          const observedTask = tasks.get(targetId);
+          const observedTurn = observedTask?.turnSeq;
+          const observedFinish = observedTask?.finishSeq;
           const result = await runPerchCli(args, { signal });
           let parsed: { status?: string; error?: string } | undefined;
           try { parsed = parseJson(result.stdout) as { status?: string; error?: string } | undefined; } catch {}
           if (parsed && typeof parsed === 'object') {
             if (forceNonBlocking && parsed.status === 'timeout') {
-              const hasWatcher = watchers.has(targetId);
+              const hasWatcher = watchers.get(targetId)?.notify === true;
               return emit({
                 id: targetId,
                 ...(resolved.task?.name ? { name: resolved.task.name } : {}),
@@ -2373,9 +2519,12 @@ export default function (pi: ExtensionAPI) {
               });
             }
             const task = tasks.get(targetId);
-            if (task && typeof parsed.status === 'string' && ['completed', 'failed', 'needs_input', 'interrupted'].includes(parsed.status)) {
+            if (!stopping && epoch === sessionEpoch && task && task === observedTask && task.turnSeq === observedTurn
+                && task.finishSeq === observedFinish && !closingWorkers.has(targetId) && terminalReceipt(result, targetId)) {
               task.state = parsed.status as TaskState;
+              task.finishSeq = ++finishCounter;
               task.finishedAt = Date.now();
+              uncertainWorkers.delete(targetId);
               if (typeof parsed.error === 'string') task.error = parsed.error;
               updatePerchUi(ctx);
             }
@@ -2392,6 +2541,7 @@ export default function (pi: ExtensionAPI) {
           }
           const result = await runPerchCli(args, { signal, timeoutMs: 15000 });
           if (result.code !== 0) throw new Error(cliErrorMessage(result, 'perch history failed'));
+          if (stopping || epoch !== sessionEpoch) throw new Error('Perch session changed; history receipt ignored.');
           const task = tasks.get(targetId);
           if (task && task.state !== 'running') {
             if (task.unhandled) task.acknowledgedAt = Date.now();
@@ -2407,6 +2557,7 @@ export default function (pi: ExtensionAPI) {
             if (msg && msg.trim()) {
               const heartbeatMs = resolveHeartbeatMs(params.heartbeatSeconds, config, perchModeEnabled);
               return emit(await reviveWorkerAndDeliver(ref, msg, ctx, config, {
+                operation, monitor: maxConcurrent > 0,
                 signal,
                 notify: params.notify !== false,
                 heartbeatMs,
@@ -2415,9 +2566,7 @@ export default function (pi: ExtensionAPI) {
             }
             throw new Error(`To resume native ${ref.provider ?? 'worker'} session ${targetId}, call perch op=send id="${ref.name ?? targetId}" with your next message — it will automatically reopen and resume the conversation.`);
           }
-          const result = await runPerchCli(['resume', targetId, '--json'], { signal, timeoutMs: 45000 });
-          if (result.code !== 0) throw new Error(cliErrorMessage(result, 'perch resume failed'));
-          const resumed = parseJson(result.stdout) as { id?: string; provider?: string };
+          const resumed = await resumeManagedWorker(targetId, signal, operation);
           if (resumed?.id) {
             retiredWorkers.delete(targetId);
             retiredWorkers.delete(resumed.id);
@@ -2426,7 +2575,7 @@ export default function (pi: ExtensionAPI) {
             const reboundItem = ref?.boardItem
               ? rebindBoardForRevivedWorker(ref.boardRoot, targetId, resumed.id)
               : undefined;
-            ensureTask(resumed.id, {
+            if (!tasks.has(resumed.id)) ensureTask(resumed.id, {
               ...(ref?.name ? { name: ref.name } : {}),
               ...(ref?.role ? { role: ref.role } : {}),
               provider: resumed.provider ?? resumed.id.split(':', 1)[0],
@@ -2447,6 +2596,9 @@ export default function (pi: ExtensionAPI) {
           return emit(await closeTrackedWorker(targetId, signal));
         }
         throw new Error(`Unsupported perch operation: ${params.op}`);
+        } finally {
+          if (operation) { workerOperations.delete(operation); operation.finish(); }
+        }
       },
     });
   }
