@@ -296,6 +296,20 @@ test('OMP contradictory watcher exit cannot release a running slot', () => withR
   await f.call({ op: 'start', provider: 'omp' });
 }));
 
+test('OMP late-start cleanup with unknown close outcome retains its reserved slot', () => withRaceFixture(async f => {
+  await f.plan({ start: { gate: 'late-start' }, close: { reply: { closed: null } } });
+  const pending = f.call({ op: 'start', provider: 'omp', prompt: 'do not send' }).catch(error => error);
+  await f.entered('late-start');
+  await f.h.handlers.get('session_before_switch')({}, f.h.ctx);
+  await f.release('late-start');
+  assert.match((await pending).message ?? '', /session|changed/);
+  assert.equal((await f.calls()).filter(c => c.args[0] === 'send').length, 0);
+  await f.plan({});
+  await assert.rejects(f.call({ op: 'start', provider: 'omp' }), /maxConcurrent/);
+  await f.call({ op: 'close', id: 'omp:race-1' });
+  await f.call({ op: 'start', provider: 'omp' });
+}));
+
 for (const delivery of ['steered', 'queued']) {
   test(`OMP full limit still admits an active ${delivery} message`, () => withRaceFixture(async f => {
     await f.plan({ wait: { gate: 'active-turn' } });
