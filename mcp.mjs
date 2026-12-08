@@ -479,14 +479,14 @@ export function createMcpRuntime({
     return row;
   }
 
-  // 统一查表优先级：仍打开的托管身份优先，其次是原生窗格，最后是只能关闭的待登记句柄。
+  // 统一查表优先级：仍打开的托管身份优先，其次是原生窗格，最后是只能关闭的待登记句柄；已关闭的保留墓碑。
   function ownedKind(id) {
     if (typeof id !== 'string') return 'none';
     const managed = owned.get(id);
     if (managed && !managed.closed) return 'managed';
     const native = ownedNative.get(id);
-    if (native?.closed) return 'none';
-    return native ? (native.pending ? 'pending' : 'native') : 'none';
+    if (native && !native.closed) return native.pending ? 'pending' : 'native';
+    return managed || native ? 'closed' : 'none';
   }
 
   // 只有已经绑定到真实会话的窗格可以发送、等待和输入。
@@ -502,7 +502,7 @@ export function createMcpRuntime({
     validId(id);
     const kind = ownedKind(id);
     if (kind === 'pending') throw new Error('Native session is not registered yet');
-    if (kind === 'none') throw new Error('Session is not owned by this MCP connection or is closed');
+    if (kind !== 'managed' && kind !== 'native') throw new Error('Session is not owned by this MCP connection or is closed');
     return kind;
   }
 
@@ -842,8 +842,11 @@ export function createMcpRuntime({
       if (args.limit !== undefined && (!Number.isSafeInteger(args.limit) || args.limit < 1 || args.limit > 500)) throw new Error('limit must be between 1 and 500');
       if (args.all !== undefined && typeof args.all !== 'boolean') throw new Error('all must be a boolean');
       if (args.all && args.limit !== undefined) throw new Error('all and limit cannot be combined');
-      if (ownedKind(args.id) === 'managed') return managedTool(name, args, signal);
-      if (ownedKind(args.id) === 'native' || ownedKind(args.id) === 'pending') return historyNative(args, signal);
+      const historyKind = ownedKind(args.id);
+      if (historyKind === 'managed') return managedTool(name, args, signal);
+      if (historyKind === 'native' || historyKind === 'pending') return historyNative(args, signal);
+      // 已关闭的 ID 不能改走公开历史，否则会绕过本连接的所有权墓碑。
+      if (historyKind === 'closed') throw new Error('Session is not owned by this MCP connection or is closed');
       cliArgs = ['history', args.id, '--json', ...(args.all ? ['--all'] : args.limit !== undefined ? ['--limit', String(args.limit)] : [])];
       timeoutMs = 30000;
     }
