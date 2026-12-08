@@ -15,7 +15,7 @@ import { createBoardBridge } from './board/bridge.ts';
 import { DiscussionFailure, summarizeDiscussion, type DiscussionModelContext } from './board/discussion.ts';
 import { startBoardWeb } from './board/web.ts';
 import {
-  actorFor, awaitSpawn, boardPath, boardView, captureTurn, itemSummary, managerGuidance, mutationSummary, newSpawnToken,
+  actorFor, awaitSpawn, boardPath, boardView, captureTurn, directorHasExited, itemSummary, managerGuidance, mutationSummary, newSpawnToken,
   perchWorkerBoardPrompt, promptSpawnToken, recordPerchWorkerReceipt, recordTurn, rootSession, runBoardCommand, withBoard,
   workerContext, workerDecisionVersion, type CapturedTurn, type SessionContext, type TodoPhase,
 } from './board/runtime.ts';
@@ -616,6 +616,7 @@ export default function (pi: ExtensionAPI) {
   const tasks = new Map<string, TrackedTask>();
   const retiredWorkers = new Map<string, RetiredWorker>();
   const boardBridge = createBoardBridge(uid);
+  const ownedBoardRoots = new Set<string>();
   const roleReviewers = new Map<string, string>();
   const reviewsInFlight = new Set<string>();
   const reviewControllers = new Set<AbortController>();
@@ -683,9 +684,19 @@ export default function (pi: ExtensionAPI) {
     decisionWatch = { root, store, version: store.dataVersion() };
   }
 
-  function recoverBoard(root: string | undefined, reason: string) {
+  // 退出前的归属已经与预留/绑定一起持久化，数据库暂不可写时无需另写清理日志。
+  function recoverBoard(root: string | undefined, reason: string, own?: 'pending' | 'all', context = current) {
     if (root?.endsWith('.jsonl')) {
-      try { withBoard(root, store => store.failPendingSpawns(reason), false); } catch {}
+      try {
+        withBoard(root, store => {
+          if (own) store.recoverDirector(name, reason, own === 'all');
+          for (const director of store.directors()) {
+            if (directorHasExited(director)) store.recoverDirector(director, reason);
+          }
+        }, false);
+      } catch (error) {
+        context?.ui?.notify?.(`Board recovery deferred: ${String(error)}`, 'warning');
+      }
     }
   }
 
@@ -1239,7 +1250,8 @@ export default function (pi: ExtensionAPI) {
   function rebindBoardForRevivedWorker(boardRoot: string | undefined, oldWorkerId: string, newWorkerId: string): string | undefined {
     if (!boardRoot) return undefined;
     try {
-      const reboundItem = withBoard(boardRoot, store => store.rebindWorker(oldWorkerId, newWorkerId), false);
+      ownedBoardRoots.add(boardRoot);
+      const reboundItem = withBoard(boardRoot, store => store.rebindWorker(oldWorkerId, newWorkerId, name), false);
       if (reboundItem) boardBridge.rebind(oldWorkerId, newWorkerId);
       return reboundItem;
     } catch {
@@ -1494,7 +1506,7 @@ export default function (pi: ExtensionAPI) {
     if (task) retireTask(task);
     if (task?.boardRoot) {
       try {
-        withBoard(task.boardRoot, store => store.releaseWorker(id, 'Perch worker closed.'), false);
+        withBoard(task.boardRoot, store => store.releaseWorker(id, 'Perch worker closed.', name), false);
       } catch {}
     }
     updatePerchUi();
@@ -2033,15 +2045,16 @@ export default function (pi: ExtensionAPI) {
           let reservedItemId: string | undefined;
           let boardContextPrompt: string | undefined;
           if (shouldBindBoard && boardRoot) {
+            ownedBoardRoots.add(boardRoot);
             boardToken = newSpawnToken();
             if (params.item !== undefined && params.boardRole !== undefined) {
-              withBoard(boardRoot, store => store.beginSpawn(boardToken!, params.item!, params.boardRole!));
+              withBoard(boardRoot, store => store.beginSpawn(boardToken!, params.item!, params.boardRole!, name));
               reservedItemId = params.item;
               boardContextPrompt = perchWorkerBoardPrompt(boardRoot, reservedItemId, params.boardRole);
             } else {
               const brief = params.prompt?.split('\n').map(line => line.trim()).find(Boolean);
               const title = [taskName, roleCfg?.label ?? roleCfg?.name, brief].filter(Boolean).join(': ') || `Perch ${provider} worker`;
-              withBoard(boardRoot, store => store.beginAutomaticSpawn(boardToken!, title, params.prompt ?? title));
+              withBoard(boardRoot, store => store.beginAutomaticSpawn(boardToken!, title, params.prompt ?? title, name));
               reservedItemId = withBoard(boardRoot, store => {
                 const snap = store.snapshot();
                 // automatic pending spawn is hidden from snapshot; read via getSpawn/items directly
@@ -2834,7 +2847,7 @@ export default function (pi: ExtensionAPI) {
       }, 1000);
     } else if (!isManagedWorker) {
       mainRoot = safeSessionFile(ctx);
-      recoverBoard(mainRoot, 'Session restarted before spawn completed.');
+      recoverBoard(mainRoot, 'Session restarted before spawn completed.', undefined, ctx);
       unsubscribeRegistry?.();
       const reg = anyPi.pi?.AgentRegistry?.global?.();
       if (reg && typeof reg.onChange === 'function') {
@@ -2974,8 +2987,8 @@ export default function (pi: ExtensionAPI) {
     if (!isSubAgent(ctx) && !isManagedWorker) {
       receiptContext = undefined;
       mainRoot = safeSessionFile(ctx);
-      recoverBoard((event as { previousSessionFile?: string })?.previousSessionFile, 'Session switched before spawn completed.');
-      recoverBoard(mainRoot, 'Session resumed before spawn completed.');
+      recoverBoard((event as { previousSessionFile?: string })?.previousSessionFile, 'Session switched before spawn completed.', 'pending', ctx);
+      recoverBoard(mainRoot, 'Session resumed before spawn completed.', undefined, ctx);
       const config = loadPerchConfig({ cwd: ctx.cwd });
       perchModeEnabled = restorePerchModeFromBranch(ctx, config);
       await syncPerchTools(ctx, config);
@@ -3003,7 +3016,8 @@ export default function (pi: ExtensionAPI) {
     closeWeb();
     unsubscribeRegistry?.();
     unsubscribeRegistry = undefined;
-    recoverBoard(safeSessionFile(ctx), 'Session shut down before spawn completed.');
+    for (const root of ownedBoardRoots) recoverBoard(root, 'Director session shut down.', 'all', ctx);
+    ownedBoardRoots.clear();
 
     const toClose = [...ownedSessions];
     ownedSessions.clear();
