@@ -87,10 +87,15 @@ test('unregistered native AGY keeps its board grant while failed launch revokes 
 });
 
 test('native AGY auto-resume timeout keeps pane given inline work', async t => {
-  const f = await inlineFixture(t);
-  await assert.rejects(f.call({ op: 'send', id: 'agy:native-123.0123456789abcdef-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', text: 'work' }), /pane|session/i);
+  const f = await inlineFixture(t, 1);
+  const id = 'agy:native-123.0123456789abcdef-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  await assert.rejects(f.call({ op: 'send', id, text: 'work' }), /pane|session/i);
   assert.match(await readFile(f.promptPath, 'utf8'), /work/);
   assert.equal(await f.wasClosed(), false);
+  await assert.rejects(f.call({ op: 'send', id, text: 'retry' }), /unknown/);
+  await assert.rejects(f.call({ op: 'start', provider: 'omp', native: false }), /maxConcurrent/);
+  await f.call({ op: 'close', id });
+  assert.equal(await f.wasClosed(), true);
 });
 
 test('perch-pending inline worker occupies maxConcurrent until manually closed', async t => {

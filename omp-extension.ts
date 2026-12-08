@@ -1479,13 +1479,24 @@ export default function (pi: ExtensionAPI) {
             expectedResumeId: resumeId,
             allowTaskId: ref.id,
           });
+          if (!discoveredId) {
+            throw new Error(`Auto-resumed native ${provider} pane opened, but no controllable session registered in time (${Math.round(discoverMs / 1000)}s). ${agyInlinePrompt !== undefined ? 'Inline task may be running; pane preserved. Inspect it before retrying or close it explicitly.' : 'Orphan pane closed.'}`);
+          }
         } catch (error) {
-          await closePaneRef(paneRef);
+          if (agyInlinePrompt !== undefined && !stopping && (!options.operation || options.operation.epoch === sessionEpoch)) {
+            // 内联恢复可能已执行；保留旧句柄的名额与新窗格，禁止未知结果下重复恢复。
+            cancelWatcher(ref.id);
+            uncertainWorkers.add(ref.id);
+            ensureTask(ref.id, {
+              ...ref, ...(effectiveName ? { name: effectiveName } : {}),
+              ...(paneRef ? { pane: paneRef } : {}),
+              state: 'running', unhandled: false,
+              turnSeq: (tasks.get(ref.id)?.turnSeq ?? 0) + 1,
+              startedAt: Date.now(), finishedAt: undefined, acknowledgedAt: undefined,
+            });
+            updatePerchUi(ctx);
+          } else await closePaneRef(paneRef);
           throw error;
-        }
-        if (!discoveredId) {
-          await closePaneRef(paneRef);
-          throw new Error(`Auto-resumed native ${provider} pane opened, but no controllable session registered in time (${Math.round(discoverMs / 1000)}s). Orphan pane closed.`);
         }
 
         if (options.operation) options.operation.id = discoveredId;
@@ -2236,7 +2247,9 @@ export default function (pi: ExtensionAPI) {
             }
           }
 
+          let retainedUnidentifiedBoard = false;
           const failBoardReservation = (reason: string) => {
+            if (retainedUnidentifiedBoard) return;
             if (boardGrantToken) boardBridge.revoke(boardGrantToken);
             if (boardToken && boardRoot) {
               try {
@@ -2253,6 +2266,25 @@ export default function (pi: ExtensionAPI) {
             const bound = withBoard(boardRoot, store => store.bindingForWorker(workerId)?.item, false) ?? reservedItemId;
             if (boardGrantToken) boardBridge.bind(boardGrantToken, workerId, bound);
             return bound;
+          };
+
+          // 发现失败不代表内联任务未执行；保留授权、窗格及名额供人工检查和关闭。
+          const retainUnidentifiedBoard = (paneRef: PaneRef | undefined): string => {
+            const pendingId = `perch-pending:${boardToken ?? newSpawnToken()}`;
+            const boundItem = commitBoardReservation(pendingId);
+            retainedUnidentifiedBoard = true;
+            if (operation) { operation.id = pendingId; operation.pane = paneRef; }
+            uncertainWorkers.add(pendingId);
+            ensureTask(pendingId, {
+              ...(taskName ? { name: taskName } : {}),
+              ...(roleCfg ? { role: roleCfg.name } : {}),
+              provider, mode: 'native', cwd,
+              ...(paneRef ? { pane: paneRef } : {}),
+              ...(boundItem ? { boardItem: boundItem, boardRoot } : {}),
+              state: 'running', unhandled: false, turnSeq: 1, startedAt: Date.now(),
+            });
+            updatePerchUi(ctx);
+            return pendingId;
           };
 
           const effectivePrompt = params.prompt !== undefined
@@ -2311,10 +2343,15 @@ export default function (pi: ExtensionAPI) {
                 try {
                   discoveredId = await waitForNewNativeSession(provider, cwd, beforeIds, discoverMs, signal);
                 } catch (error) {
-                  await closePaneRef(paneRef);
+                  if (agyInlineLaunchPrompt !== undefined && !stopping && epoch === sessionEpoch) retainUnidentifiedBoard(paneRef);
+                  else await closePaneRef(paneRef);
                   throw error;
                 }
                 if (!discoveredId) {
+                  if (agyInlineLaunchPrompt !== undefined && !stopping && epoch === sessionEpoch) {
+                    const pendingId = retainUnidentifiedBoard(paneRef);
+                    throw new Error(`Native ${provider} pane opened, but no controllable session registered in time (${Math.round(discoverMs / 1000)}s). Inline task may be running; pane and board access preserved as ${pendingId}. Inspect it before retrying or close it explicitly.`);
+                  }
                   // Clean up orphan pane on discovery timeout so it does not litter the terminal.
                   await closePaneRef(paneRef);
                   throw new Error(`Native ${provider} pane opened, but no controllable session registered in time (${Math.round(discoverMs / 1000)}s). Orphan pane closed. Ensure perch integration install ${provider} is active, or retry with native=false.`);
