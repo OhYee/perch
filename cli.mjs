@@ -13,7 +13,7 @@ import { translateDiagnostic } from './diagnostics.mjs';
 import { overview, commandHelp, sessionStatus } from './help.mjs';
 import { followConversation } from './view.mjs';
 import { sendTerminalInput, supportedTerminalKeys } from './terminal-input.mjs';
-import { cliInvocation, embeddedOmpExtension, getVersion, repository, kind, entry } from './portable-runtime.mjs';
+import { cliInvocation, embeddedAgySkill, embeddedOmpExtension, getVersion, repository, kind, entry } from './portable-runtime.mjs';
 import { loadPerchConfig, renderPerchSystemPromptWithWarnings } from './perch-config.mjs';
 
 const providers = ['omp', 'codex', 'claude', 'agy'];
@@ -377,51 +377,79 @@ function shellQuote(arg) {
   return `'${String(arg).replaceAll("'", "'\\''")}'`;
 }
 
+// 读取便携构建嵌入的技能说明；源码和 npm 包改为读取同目录 skills/perch/SKILL.md。
+async function agySkillText() {
+  if (typeof embeddedAgySkill === 'string') return embeddedAgySkill;
+  return readFile(new URL('./skills/perch/SKILL.md', import.meta.url), 'utf8');
+}
+
+// 1. 不跟随符号链接；2. 内容一致则保留；3. 已有且不同的 mcp 配置跳过；4. 其他冲突拒绝覆盖。
+async function classifyAgyFile(spec, conflict) {
+  const { path, content, skipExisting } = spec;
+  const info = await lstat(path).catch(error => { if (error.code !== 'ENOENT') throw error; });
+  if (!info) return { path, content, action: 'create' };
+  if (info.isSymbolicLink()) {
+    if (skipExisting) return { path, content, action: 'skip' };
+    throw conflict(path);
+  }
+  if (!info.isFile()) throw conflict(path);
+  let file;
+  try {
+    file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch (error) {
+    if (error.code === 'ELOOP') throw conflict(path);
+    throw error;
+  }
+  let existing;
+  try {
+    if (!(await file.stat()).isFile()) throw conflict(path);
+    existing = await file.readFile('utf8');
+  } finally { await file.close(); }
+  if (existing === content) return { path, content, action: 'keep' };
+  if (skipExisting) return { path, content, action: 'skip' };
+  throw conflict(path);
+}
+
 async function installAgyIntegration() {
   const configDir = process.env.AGY_CONFIG_DIR ? resolve(process.env.AGY_CONFIG_DIR) : join(homedir(), '.gemini', 'config');
   const dir = join(configDir, 'plugins', 'perch');
-  const command = `${cliInvocation().map(shellQuote).join(' ')} integration agy-hook`;
+  const skillDir = join(dir, 'skills', 'perch');
+  const invocation = cliInvocation();
+  const command = `${invocation.map(shellQuote).join(' ')} integration agy-hook`;
   const handler = [{ type: 'command', command, timeout: 5 }];
+  // 安装时没有项目目录，不写入 --cwd；启动方的进程目录就是 mcp 的默认工作目录。
   const files = [
-    [join(dir, 'plugin.json'), `${JSON.stringify({ name: 'perch' }, null, 2)}\n`],
-    [join(dir, 'hooks.json'), `${JSON.stringify({
-      'perch-native': {
-        SessionStart: handler,
-        PreInvocation: handler,
-        Stop: handler,
-      },
-    }, null, 2)}\n`],
+    { path: join(dir, 'plugin.json'), content: `${JSON.stringify({ name: 'perch' }, null, 2)}\n` },
+    { path: join(dir, 'hooks.json'), content: `${JSON.stringify({
+      'perch-native': { SessionStart: handler, PreInvocation: handler, Stop: handler },
+    }, null, 2)}\n` },
+    { path: join(dir, 'mcp_config.json'), skipExisting: true, content: `${JSON.stringify({
+      mcpServers: { perch: { command: invocation[0], args: [...invocation.slice(1), 'mcp', '--stdio'] } },
+    }, null, 2)}\n` },
+    { path: join(skillDir, 'SKILL.md'), content: await agySkillText() },
   ];
   const conflict = target => Error(tr(
     `Cannot install AGY integration: ${quote(target)} already exists and is not this installation; remove or move it before retrying.`,
     `无法安装 AGY 集成：${quote(target)} 已存在且不是本次安装的文件；请先移走或删除它，再重试。`,
   ));
-  const existingDir = await lstat(dir).catch(error => { if (error.code !== 'ENOENT') throw error; });
-  if (existingDir && !existingDir.isDirectory()) throw conflict(dir);
-  const states = [];
-  for (const [path, content] of files) {
-    const info = await lstat(path).catch(error => { if (error.code !== 'ENOENT') throw error; });
-    if (!info) {
-      states.push({ path, content, present: false });
-      continue;
-    }
-    if (!info.isFile()) throw conflict(path);
-    let file;
-    try {
-      file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    } catch (error) {
-      if (error.code === 'ELOOP') throw conflict(path);
-      throw error;
-    }
-    try {
-      if (!(await file.stat()).isFile() || await file.readFile('utf8') !== content) throw conflict(path);
-    } finally { await file.close(); }
-    states.push({ path, content, present: true });
+  for (const checkDir of [dir, join(dir, 'skills'), skillDir]) {
+    const existingDir = await lstat(checkDir).catch(error => { if (error.code !== 'ENOENT') throw error; });
+    if (existingDir && (!existingDir.isDirectory() || existingDir.isSymbolicLink())) throw conflict(checkDir);
   }
-  if (states.every(item => item.present)) return { provider: 'agy', status: 'already_installed', path: dir };
-  await mkdir(dir, { recursive: true, mode: 0o700 });
-  for (const { path, content, present } of states) {
-    if (present) continue;
+  const states = [];
+  for (const spec of files) states.push(await classifyAgyFile(spec, conflict));
+  const skipped = states.filter(item => item.action === 'skip').map(item => item.path);
+  for (const path of skipped) console.error(tr(
+    `Skipped existing AGY MCP config: ${quote(path)}`,
+    `已跳过现有的 AGY MCP 配置：${quote(path)}`,
+  ));
+  const created = states.some(item => item.action === 'create');
+  const result = { provider: 'agy', status: created ? 'installed' : 'already_installed', path: dir };
+  if (skipped.length) result.skipped = skipped;
+  if (!created) return result;
+  await mkdir(skillDir, { recursive: true, mode: 0o700 });
+  for (const { path, content, action } of states) {
+    if (action !== 'create') continue;
     try {
       const file = await open(path, 'wx', 0o600);
       try { await file.writeFile(content); } finally { await file.close(); }
@@ -430,7 +458,7 @@ async function installAgyIntegration() {
       throw error;
     }
   }
-  return { provider: 'agy', status: 'installed', path: dir };
+  return result;
 }
 
 async function run([command, ...args]) {

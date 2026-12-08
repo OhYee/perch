@@ -565,20 +565,25 @@ with async completion follow-up notifications and automatic cleanup on exit.
   'integration install agy': {
     en: {
       purpose: 'Install the native Antigravity CLI plugin for Perch.',
-      details: `Writes plugin.json and hooks.json to ~/.gemini/config/plugins/perch (or
-$AGY_CONFIG_DIR/plugins/perch) to register SessionStart, PreInvocation, and Stop
-hooks. Enables native agy discovery, persisted history, wait, input, and send
-(via Tern, Herdr, or tmux pane input). Existing foreign files or symlinks are
-never overwritten; restart a running agy TUI to load the plugin.
+      details: `Writes plugin.json, hooks.json (SessionStart, PreInvocation, and Stop),
+mcp_config.json, and skills/perch/SKILL.md to ~/.gemini/config/plugins/perch (or
+$AGY_CONFIG_DIR/plugins/perch). mcp_config.json starts the current executable
+with arguments ending in mcp and --stdio. An existing mcp_config.json or its
+symlink is left unchanged and reported as skipped. Other foreign files or
+symlinks are never overwritten. Enables native agy discovery, persisted
+history, wait, input, and send (via Tern, Herdr, or tmux pane input).
+Restart a running agy TUI to load the plugin.
 --json returns the installation result and path.`,
       examples: 'perch integration install agy --json',
     },
     zh: {
       purpose: '安装原生 Antigravity CLI 的 Perch 插件。',
       details: `在 ~/.gemini/config/plugins/perch（或 $AGY_CONFIG_DIR/plugins/perch）写入
-plugin.json 和 hooks.json，注册 SessionStart、PreInvocation 和 Stop 生命周期 hook。
-启用后可为原生 agy 提供会话发现、持久化历史读取、wait、input 和 send（经由 Tern、Herdr 或 tmux 窗格输入）。
-不会覆盖已有的其他文件或符号链接；运行中的 agy TUI 需要重启才能加载插件。
+plugin.json、hooks.json（SessionStart、PreInvocation 和 Stop）、mcp_config.json
+和 skills/perch/SKILL.md。mcp_config.json 用当前可执行文件启动，参数以 mcp 和
+--stdio 结束。已有的 mcp_config.json 或其符号链接会原样保留，并在结果中标记为跳过。
+其他已有外部文件或符号链接不会被覆盖。启用后可为原生 agy 提供会话发现、持久化历史读取、
+wait、input 和 send（经由 Tern、Herdr 或 tmux 窗格输入）。运行中的 agy TUI 需要重启才能加载插件。
 --json 返回安装结果和路径。`,
       examples: 'perch integration install agy --json',
     },

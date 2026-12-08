@@ -150,3 +150,82 @@ test('AGY install refuses to overwrite foreign plugin files or symlinks', async 
   assert.notEqual(symResult.status, 0);
   assert.equal((await lstat(symDir)).isSymbolicLink(), true);
 });
+
+test('AGY install writes valid mcp_config.json and a neutral two-step SKILL.md', async t => {
+  const { home, run } = await fixture(t);
+  const dir = join(home, '.gemini', 'config', 'plugins', 'perch');
+  const first = run('integration', 'install', 'agy', '--json');
+  assert.equal(first.status, 0, first.stderr);
+  const mcpPath = join(dir, 'mcp_config.json');
+  let mcpRaw;
+  try {
+    mcpRaw = await readFile(mcpPath, 'utf8');
+  } catch (error) {
+    assert.fail(`mcp_config.json was not written: ${error.code}`);
+  }
+  const mcpCfg = JSON.parse(mcpRaw);
+  assert.equal(mcpCfg.mcpServers.perch.command, process.execPath);
+  assert.deepEqual(mcpCfg.mcpServers.perch.args, [cli, 'mcp', '--stdio']);
+  const skillPath = join(dir, 'skills', 'perch', 'SKILL.md');
+  const skill = await readFile(skillPath, 'utf8');
+  const source = await readFile(fileURLToPath(new URL('../skills/perch/SKILL.md', import.meta.url)), 'utf8');
+  assert.equal(skill, source);
+  assert.match(skill, /perch_start, then call perch_send/);
+  for (const tool of ['perch_wait', 'perch_wait_all', 'perch_close', 'perch_debate', 'perch://system', 'maxConcurrent', '--cwd']) {
+    assert.match(skill, new RegExp(tool.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  }
+  for (const banned of ['perch_mode', 'allowCommandPatterns', 'guard']) {
+    assert.equal(skill.includes(banned), false, banned);
+  }
+  assert.doesNotMatch(skill, /\bprompt\b/);
+  assert.doesNotMatch(skill, /wait\s*:/);
+  assert.doesNotMatch(skill, /auto-resume/);
+  const again = run('integration', 'install', 'agy', '--json');
+  assert.equal(again.status, 0, again.stderr);
+  assert.deepEqual(JSON.parse(again.stdout), { provider: 'agy', status: 'already_installed', path: dir });
+  assert.equal(await readFile(mcpPath, 'utf8'), mcpRaw);
+});
+
+test('AGY install skips an existing mcp_config.json instead of overwriting it', async t => {
+  const { home, run } = await fixture(t);
+  const dir = join(home, '.gemini', 'config', 'plugins', 'perch');
+  await mkdir(dir, { recursive: true });
+  const mcpPath = join(dir, 'mcp_config.json');
+  const custom = '{"mcpServers":{"other":{"command":"keep"}}}\n';
+  await writeFile(mcpPath, custom);
+  const result = run('integration', 'install', 'agy', '--json', '--lang', 'zh');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(await readFile(mcpPath, 'utf8'), custom);
+  const body = JSON.parse(result.stdout);
+  assert.equal(body.status, 'installed');
+  assert.equal(body.path, dir);
+  assert.ok(body.skipped?.some(path => path === mcpPath), result.stdout);
+  assert.match(result.stderr, /mcp_config\.json/);
+  assert.equal(JSON.parse(await readFile(join(dir, 'plugin.json'), 'utf8')).name, 'perch');
+  assert.match(await readFile(join(dir, 'skills', 'perch', 'SKILL.md'), 'utf8'), /perch_start, then call perch_send/);
+
+  const repeat = run('integration', 'install', 'agy', '--json');
+  assert.equal(repeat.status, 0, repeat.stderr);
+  assert.equal(await readFile(mcpPath, 'utf8'), custom);
+  const repeated = JSON.parse(repeat.stdout);
+  assert.equal(repeated.status, 'already_installed');
+  assert.ok(repeated.skipped?.some(path => path === mcpPath), repeat.stdout);
+
+  const symHome = await mkdtemp(join(tmpdir(), 'agent-session-agy-mcp-'));
+  t.after(() => rm(symHome, { recursive: true, force: true }));
+  const symDir = join(symHome, '.gemini', 'config', 'plugins', 'perch');
+  await mkdir(symDir, { recursive: true });
+  const target = join(symHome, 'user-mcp.json');
+  await writeFile(target, custom);
+  const link = join(symDir, 'mcp_config.json');
+  await symlink(target, link);
+  const linked = spawnSync(process.execPath, [cli, 'integration', 'install', 'agy', '--json'], {
+    env: { PATH: process.env.PATH, HOME: symHome, LC_ALL: 'en_US.UTF-8' },
+    encoding: 'utf8',
+  });
+  assert.equal(linked.status, 0, linked.stderr);
+  assert.equal((await lstat(link)).isSymbolicLink(), true);
+  assert.equal(await readlink(link), target);
+  assert.equal(await readFile(target, 'utf8'), custom);
+  assert.ok(JSON.parse(linked.stdout).skipped?.some(path => path === link), linked.stdout);
+});

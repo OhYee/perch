@@ -20,6 +20,7 @@
     "omp-extension.ts",
     "perch-config.ts",
     "perch-config.mjs",
+    "skills/perch/SKILL.md",
     "board/",
     "adapters/",
     "SECURITY.md",
