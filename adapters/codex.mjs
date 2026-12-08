@@ -200,7 +200,9 @@ async function managedRequest(session, method, params = {}, timeoutMs = 10000) {
     socket.setTimeout(timeoutMs, () => finish(Object.assign(new Error('Codex managed request timed out; delivery may be unknown'), { code: 'CODEX_RPC_TIMEOUT' })));
     socket.on('connect', () => {
       sent = true;
-      socket.write(JSON.stringify({ method, params }) + '\n');
+      socket.write(JSON.stringify(method !== 'info' && session._generation !== undefined
+        ? { method: 'guarded', generation: session._generation, request: { method, params } }
+        : { method, params, ...(method !== 'info' && session._legacyBridge === true ? { legacyBridge: true } : {}) }) + '\n');
     });
     socket.on('error', error => {
       const absent = ['ENOENT', 'ECONNREFUSED'].includes(error.code);
@@ -216,7 +218,7 @@ async function managedRequest(session, method, params = {}, timeoutMs = 10000) {
       try { response = JSON.parse(data.slice(0, end)); } catch { return finish(new Error('Invalid Codex managed response')); }
       if (response.error) {
         sent = false;
-        finish(Object.assign(new Error(response.error), response.deliveryUnknown ? { deliveryUnknown: true } : {}));
+        finish(Object.assign(new Error(response.error), response.deliveryUnknown ? { deliveryUnknown: true } : {}, response.code === 'CODEX_STARTING' ? { code: response.code } : {}));
       }
       else if (Object.hasOwn(response, 'result')) finish(null, response.result);
       else finish(new Error('Invalid Codex managed response'));
@@ -233,10 +235,10 @@ export async function lookupBridge(id) {
     if (row?.id !== id || row._threadId !== threadId || row._socket !== session._socket || row._managed !== true) {
       throw new Error('Invalid Codex managed session identity');
     }
-    return { ...row, wait: row._protocolVersion === 2,
+    return { ...row, ...(row._generation === undefined ? { _legacyBridge: true } : {}), wait: row._protocolVersion === 2,
       status: ['idle', 'running', 'blocked', 'failed', 'stopped', 'unknown'].includes(row.status) ? row.status : 'unknown' };
   } catch (error) {
-    if (error.code === 'CODEX_SERVER_ABSENT') return null;
+    if (error.code === 'CODEX_SERVER_ABSENT' || error.code === 'CODEX_STARTING') return null;
     throw error;
   }
 }
@@ -335,7 +337,8 @@ export async function history(session, limit) {
 export async function start({ cwd, model, executable } = {}) {
   if (executable !== undefined) throw new Error('A custom executable is supported only for Claude');
   const env = process.env.CODEX_HOME ? { ...process.env, CODEX_HOME: resolve(process.env.CODEX_HOME) } : process.env;
-  return launchBridge(new URL('./codex-bridge.mjs', import.meta.url), { cwd, env, args: [model ?? ''] });
+  const row = await launchBridge(new URL('./codex-bridge.mjs', import.meta.url), { cwd, env, args: [model ?? ''] });
+  return row._generation === undefined ? { ...row, _legacyBridge: true } : row;
 }
 
 export async function waitIdle(session, timeoutMs = null) {

@@ -66,6 +66,27 @@ jobs:
             ${{ steps.package.outputs.archive }}
             ${{ steps.package.outputs.receipt }}
 
+  macos-process-test:
+    name: Process liveness (macOS / Node 22.13 and Bun 1.4.4)
+    runs-on: macos-15
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22.13.0'
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: '1.4.4'
+      - name: Install locked dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Test startup and unclaimed cleanup on Node
+        run: node --test --test-concurrency=1 test/processes.test.mjs test/bridge-unclaimed-groups.test.mjs
+      - name: Test startup and unclaimed cleanup on Bun
+        run: bun test test/processes.test.mjs test/bridge-unclaimed-groups.test.mjs
+
   portable-smoke:
     name: Portable artifact ${{ matrix.target }}
     runs-on: ${{ fromJSON('{"linux-x64":"ubuntu-24.04","linux-arm64":"ubuntu-24.04-arm","darwin-x64":"macos-15-intel","darwin-arm64":"macos-15"}')[matrix.target] }}
@@ -97,6 +118,9 @@ jobs:
           if [[ "$TARGET" == linux-x64 ]]; then
             bun scripts/build-portable.mjs "$RUNNER_TEMP/perch-mjs" mjs
           fi
+      - name: Test unclaimed bridge cleanup on Linux Bun
+        if: matrix.target == 'linux-x64'
+        run: bun test test/bridge-unclaimed-groups.test.mjs
       - name: Smoke-test the exact artifacts on their native platform
         env:
           TARGET: ${{ matrix.target }}
@@ -173,7 +197,7 @@ jobs:
         run: node .github/scripts/release-intent.mjs
 
   release:
-    needs: [test, secret-scan, release-intent, portable-smoke]
+    needs: [test, secret-scan, release-intent, portable-smoke, macos-process-test]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.release-intent.outputs.release == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30

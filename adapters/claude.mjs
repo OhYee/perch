@@ -2,10 +2,13 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { homedir } from 'node:os';
 import { join, basename, isAbsolute } from 'node:path';
-import { lstat, open, readdir, readFile, realpath } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { lstat, open, readdir, readFile, realpath, stat } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
 import net from 'node:net';
 import { processes } from './processes.mjs';
 import { launchBridge } from './launch.mjs';
+import { entry as portableEntry, kind as runtimeKind } from '../portable-runtime.mjs';
 
 const exec = promisify(execFile);
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -31,13 +34,14 @@ export async function privateBridgeDir() {
 
 export function request(id, payload, timeout = 65000) {
   if (!uuid.test(id)) throw new Error('Invalid Claude session ID');
+  const operation = payload.op === 'guarded' ? payload.request?.op : payload.op;
   return new Promise((resolve, reject) => {
     const socket = net.createConnection(join(bridgeDir, `${id}.sock`));
     socket.setEncoding('utf8');
     let data = '';
     let settled = false;
     let sent = false;
-    const failure = (message, unknown = sent && payload.op === 'send') => {
+    const failure = (message, unknown = sent && operation === 'send') => {
       const error = new Error(message);
       if (unknown) error.deliveryUnknown = true;
       return error;
@@ -58,10 +62,16 @@ export function request(id, payload, timeout = 65000) {
       if (pos < 0) return;
       try {
         const result = JSON.parse(data.slice(0, pos));
-        if (result.error && !result.status) finish(failure(result.error, result.deliveryUnknown === true || (payload.op === 'send' && /delivery status is unknown/i.test(result.error)))); else finish(null, result);
+        if (result.error && !result.status) finish(failure(result.error, result.deliveryUnknown === true || (operation === 'send' && /delivery status is unknown/i.test(result.error)))); else finish(null, result);
       } catch { finish(failure('Invalid Claude bridge response')); }
     });
   });
+}
+
+function sessionRequest(session, payload, timeout) {
+  return request(session.id.slice(7), session._generation !== undefined
+    ? { op: 'guarded', generation: session._generation, request: payload }
+    : payload, timeout);
 }
 
 async function transcriptPath(id) {
@@ -98,14 +108,27 @@ async function bridgeSession(id, procs) {
     const child = procs.find(p => p.pid === meta.pid && p.ppid === meta.bridgePid);
     const parent = procs.find(p => p.pid === meta.bridgePid);
     if (!parent || !parent.args.includes('claude-bridge.mjs')) return null;
-    // Linux comm names a thread, not necessarily the executable that hosts the bridge.
-    const executable = process.platform === 'linux' ? await realpath(`/proc/${parent.pid}/exe`) : parent.comm;
-    const bridge = ['node', 'nodejs'].includes(basename(executable));
+    // 独立产物的桥由同一可执行文件启动，按内核文件身份和精确入口校验。
+    const executable = process.platform === 'linux' ? await realpath(`/proc/${parent.pid}/exe`).catch(() => '') : parent.comm;
+    let bridge = ['node', 'nodejs'].includes(basename(executable));
+    if (!bridge && process.platform === 'linux') {
+      const [actual, own, installed, command] = await Promise.all([
+        stat(`/proc/${parent.pid}/exe`), stat('/proc/self/exe'), stat(process.execPath), readFile(`/proc/${parent.pid}/cmdline`, 'utf8'),
+      ]);
+      const args = command.split('\0');
+      const managedArgs = index => isAbsolute(args[index] ?? '') && args[index + 1] === '--managed' &&
+        ((args.length === index + 3 && args[index + 2] === '') ||
+         (args.length === index + 5 && args[index + 2] === '--model' && !!args[index + 3] && args[index + 4] === ''));
+      const standalone = runtimeKind === 'native' && args[1] === '--perch-internal-bridge' && args[2] === 'claude-bridge.mjs' && managedArgs(3);
+      const portable = runtimeKind === 'mjs' && args[1] === portableEntry && args[2] === '--perch-internal-bridge' && args[3] === 'claude-bridge.mjs' && managedArgs(4);
+      const source = runtimeKind === 'package' && args[1] === fileURLToPath(new URL('./claude-bridge.mjs', import.meta.url)) && managedArgs(2);
+      bridge = actual.dev === own.dev && actual.ino === own.ino && own.dev === installed.dev && own.ino === installed.ino && (standalone || portable || source);
+    }
     const managed = meta.managed === true && bridge && parent.args.includes('--managed');
     if (!bridge || meta.id !== id || typeof meta.cwd !== 'string' ||
         (!managed && (!child || basename(child.comm) !== 'claude' || !child.args.includes(`--session-id ${meta.id}`)))) return null;
     const status = meta.running === false ? 'stopped' : sessionStatus(meta.status);
-    return { id: `claude:${meta.id}`, provider: 'claude', pid: meta.pid, cwd: meta.cwd, status, send: meta.running !== false, history: true, historyMode: 'live', wait: !!managed && meta.protocolVersion === 2, close: !!managed, _bridge: true, ...(managed ? { _managed: true } : {}) };
+    return { id: `claude:${meta.id}`, provider: 'claude', pid: meta.pid, cwd: meta.cwd, status, send: meta.running !== false, history: true, historyMode: 'live', wait: !!managed && meta.protocolVersion === 2, close: !!managed, _bridge: true, ...(managed ? { _managed: true } : {}), ...(meta.generation !== undefined ? { _generation: meta.generation } : {}) };
   } catch { return null; }
 }
 
@@ -152,9 +175,12 @@ export async function validateNativeExecutable(executable) {
     throw new Error('Pass the absolute path to the trusted native Claude executable, not a wrapper.');
   }
   const binary = await realpath(executable);
-  const file = await open(binary, 'r');
+  const file = await open(binary, constants.O_RDONLY | constants.O_NONBLOCK);
   const magic = Buffer.alloc(4);
-  try { await file.read(magic, 0, 4, 0); } finally { await file.close(); }
+  try {
+    if (!(await file.stat()).isFile()) throw new Error('Claude executable must be a native binary, not a script or wrapper.');
+    await file.read(magic, 0, 4, 0);
+  } finally { await file.close(); }
   if (!['cffaedfe', 'feedfacf', 'cafebabe', 'bebafeca', '7f454c46'].includes(magic.toString('hex'))) {
     throw new Error('Claude executable must be a native binary, not a script or wrapper.');
   }
@@ -181,7 +207,7 @@ export async function send(session, text, options = {}) {
     if (info.id !== id || info.pid !== session.pid) throw new Error('Claude session is no longer available');
     if (info.managed !== true || info.steerQueue !== true) throw new Error('Claude --steer requires a newer managed bridge; restart the session');
   }
-  const response = await request(id, options?.steer === true ? { op: 'send', text, steer: true } : { op: 'send', text });
+  const response = await sessionRequest(session, options?.steer === true ? { op: 'send', text, steer: true } : { op: 'send', text });
   if (!response.accepted) {
     const error = new Error('Claude did not acknowledge delivery');
     error.deliveryUnknown = true;
@@ -194,7 +220,7 @@ export async function waitIdle(session, timeoutMs) {
   if (!session?._managed || !session.wait || !session.id?.startsWith('claude:')) throw new Error('Claude session does not support waiting');
   if (timeoutMs !== null && (!Number.isSafeInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > 2147480000)) throw new Error('Invalid wait timeout');
   const requestTimeout = timeoutMs === null ? null : Math.min(timeoutMs + 5000, 2147483647);
-  const result = await request(session.id.slice(7), { op: 'waitIdle', timeoutMs }, requestTimeout);
+  const result = await sessionRequest(session, { op: 'waitIdle', timeoutMs }, requestTimeout);
   if (!['completed', 'timeout', 'needs_input', 'failed', 'interrupted'].includes(result.status) ||
       (result.error !== undefined && typeof result.error !== 'string') ||
       (result.deliveryUnknown !== undefined && typeof result.deliveryUnknown !== 'boolean')) throw new Error('Invalid Claude wait response');
@@ -203,7 +229,7 @@ export async function waitIdle(session, timeoutMs) {
 
 export async function close(session) {
   if (!session?._managed || !session.close || !session.id?.startsWith('claude:')) throw new Error('Claude session does not support closing');
-  await request(session.id.slice(7), { op: 'close' });
+  await sessionRequest(session, { op: 'close' });
 }
 
 export async function history(session, limit) {
@@ -213,7 +239,7 @@ export async function history(session, limit) {
   if (!uuid.test(id)) throw new Error('Invalid Claude session ID');
   const current = session._bridge ? await lookupBridge(session.id) : (await list()).find(s => s.id === session.id && s.history);
   if (!current || (session._bridge && current.pid !== session.pid)) throw new Error('Claude session is no longer available');
-  if (current._bridge) return (await request(id, { op: 'history', limit: limit === Infinity ? null : limit })).messages;
+  if (current._bridge) return (await sessionRequest(session, { op: 'history', limit: limit === Infinity ? null : limit })).messages;
   return parseTranscript(await readFile(current._transcript, 'utf8'), limit, id);
 }
 
