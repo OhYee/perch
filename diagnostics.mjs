@@ -23,7 +23,7 @@ const chinese = new Map(Object.entries({
   'Claude session closed': 'Claude 会话已关闭',
   'Claude exited before completing the turn': 'Claude 在该轮完成前退出',
   'Claude exited before startup': 'Claude 在启动完成前退出',
-  'OMP session is busy': 'OMP 会话正在执行上一轮任务（本条消息已拒绝、未入队，请等空闲后重发）',
+  'OMP session is busy': 'OMP 会话正在执行上一轮任务（本条消息已拒绝、未入队，请等空闲后重发，或使用 --steer 中途纠偏）',
   'OMP startup requires interactive input': '启动 OMP 需要人工输入',
   'Unable to start OMP RPC process': '无法启动 OMP RPC 进程',
   'OMP RPC does not support lossless protocol v2': '当前 OMP 不支持所需的无损 RPC v2 协议',
