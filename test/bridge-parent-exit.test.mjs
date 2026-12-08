@@ -133,7 +133,18 @@ const { pathToFileURL } = require('node:url');
 })();
 `;
 
-for (const provider of ['codex', 'agy']) {
+// 原生入口仅 exec 合成 provider；不接触真实 Claude 安装或账号。
+const claudeSource = String.raw`
+#include <stdlib.h>
+#include <unistd.h>
+int main(void) {
+  const char *runtime = getenv("FIXTURE_RUNTIME");
+  if (!runtime) return 1;
+  execl(runtime, runtime, "-e", getenv("FIXTURE_PROVIDER"), getenv("HOME"), (char *)NULL);
+  return 1;
+}`;
+
+for (const provider of ['codex', 'agy', 'claude']) {
   test(`${provider}: launcher SIGKILL before proposal cleans the startup group`, { skip: !supported, timeout: 45000 }, async () => {
     const home = await mkdtemp(join(tmpdir(), 'perch-parent-exit-'));
     const bin = join(home, 'bin');
@@ -141,17 +152,33 @@ for (const provider of ['codex', 'agy']) {
     const helperMarker = join(home, 'helper.json');
     const gateMarker = join(home, 'gate.json');
     const id = randomUUID();
-    const module = join(root, 'adapters', provider === 'agy' ? 'agy-acp-bridge.mjs' : 'codex-bridge.mjs');
+    const module = provider === 'claude' ? join(home, 'claude-entry.mjs') : join(root, 'adapters', provider === 'agy' ? 'agy-acp-bridge.mjs' : 'codex-bridge.mjs');
     const hashInput = provider === 'agy' ? home : join(home, 'codex');
     const hash = createHash('sha256').update(hashInput).digest('hex').slice(0, 12);
-    const socketDir = join('/tmp', `agent-session-${provider}-${process.getuid()}-${hash}`);
-    const socket = join(socketDir, `${id}.sock`);
+    const socketDir = join('/tmp', provider === 'claude' ? `agent-session-claude-${process.getuid()}` : `agent-session-${provider}-${process.getuid()}-${hash}`);
+    let socket = join(socketDir, `${id}.sock`);
     const recordDir = join(home, 'state', 'agent-session', 'agy', id);
     let launcher, sibling, launcherIdentity, siblingIdentity, bridgeIdentity, owned, helper, socketIdentity, socketDirIdentity;
     const messages = [];
     try {
       await mkdir(bin);
-      await writeFile(join(bin, provider), `#!${process.execPath}\n${providerSource}`, { mode: 0o700 });
+      if (provider === 'claude') {
+        const source = join(home, 'provider.c');
+        await writeFile(source, claudeSource);
+        await exec('/usr/bin/cc', [source, '-o', join(bin, provider)], { env: { HOME: home, PATH: '/usr/bin:/bin' }, timeout: 15000 });
+        // 保留真正的 listen/close，仅扣住通知桥的回调；gate 证明尚未 reportReady。
+        await writeFile(module, `import net from 'node:net';
+import { writeFileSync, renameSync } from 'node:fs';
+const listen = net.Server.prototype.listen;
+net.Server.prototype.listen = function(path, callback) {
+  return listen.call(this, path, () => {
+    writeFileSync(process.env.GATE_MARKER + '.tmp', JSON.stringify({ method: 'listen-held', socket: path }));
+    renameSync(process.env.GATE_MARKER + '.tmp', process.env.GATE_MARKER);
+  });
+};
+await import(${JSON.stringify(join(root, 'adapters', 'claude-bridge.mjs'))});
+`);
+      } else await writeFile(join(bin, provider), `#!${process.execPath}\n${providerSource}`, { mode: 0o700 });
       sibling = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000); setTimeout(() => process.exit(0), 60000)', home], { detached: true, stdio: 'ignore' });
       siblingIdentity = await until(() => status(sibling.pid, home), 'sibling identity');
       assert.equal(siblingIdentity.group, sibling.pid);
@@ -161,7 +188,8 @@ for (const provider of ['codex', 'agy']) {
         env: { HOME: home, PATH: bin, TMPDIR: home, XDG_STATE_HOME: join(home, 'state'), CODEX_HOME: join(home, 'codex'),
           PROVIDER: provider, PROVIDER_MARKER: providerMarker, HELPER_MARKER: helperMarker, GATE_MARKER: gateMarker,
           HELPER_SOURCE: helperSource, HELPER_RELEASE: join(home, 'helper-release'), LAUNCH_MODULE: join(root, 'adapters', 'launch.mjs'), BRIDGE_MODULE: module,
-          BRIDGE_ARGS: JSON.stringify(provider === 'agy' ? ['new', `agy:${id}`] : []) },
+          FIXTURE_RUNTIME: process.execPath, FIXTURE_PROVIDER: providerSource,
+          BRIDGE_ARGS: JSON.stringify(provider === 'agy' ? ['new', `agy:${id}`] : provider === 'claude' ? [join(bin, provider), '--managed'] : []) },
       });
       launcher.on('message', message => messages.push(message));
       launcherIdentity = await until(() => status(launcher.pid, home), 'launcher identity');
@@ -174,7 +202,13 @@ for (const provider of ['codex', 'agy']) {
       await writeFile(join(home, 'helper-release'), 'go');
       helper = await until(() => marker(helperMarker), 'helper identity');
       const gate = await until(() => marker(gateMarker), 'initialization gate');
-      assert.equal(gate.method, provider === 'agy' ? 'session/new' : 'thread/start');
+      assert.equal(gate.method, provider === 'agy' ? 'session/new' : provider === 'claude' ? 'listen-held' : 'thread/start');
+      if (provider === 'claude') {
+        assert.equal(gate.socket.startsWith(socketDir + '/'), true);
+        socket = gate.socket;
+        socketIdentity = await lstat(socket);
+        assert.ok(socketIdentity.isSocket());
+      }
       assert.deepEqual(helper.provider, owned.provider);
       assert.ok(matches(bridgeIdentity, owned.bridge));
       assert.equal(bridgeIdentity.parent, launcher.pid);
@@ -196,7 +230,7 @@ for (const provider of ['codex', 'agy']) {
         socketIdentity = await lstat(socket);
         assert.ok(socketIdentity.isSocket());
         assert.ok((await lstat(join(recordDir, 'owner.json'))).isFile());
-      } else {
+      } else if (provider === 'codex') {
         assert.equal(await gone(socket), true, 'Codex socket is created only after thread/start');
       }
       socketDirIdentity = await lstat(socketDir);
