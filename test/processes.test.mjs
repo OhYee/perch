@@ -37,7 +37,8 @@ test('startupChildAvailable checks macOS kernel state before Node observes exit'
     assertExitUnobserved(child);
     assert.equal(startupChildAvailable(child), true, 'a live startup child must be available');
 
-    assert.equal(child.kill('SIGKILL'), true, 'the synthetic child must receive SIGKILL');
+    assert.equal(process.kill(child.pid, 'SIGKILL'), true, 'the synthetic child must receive SIGKILL');
+    assert.equal(child.killed, false, 'the signal must not change the ChildProcess killed flag');
     killed = true;
     const deadline = Date.now() + 5000;
     let state;
