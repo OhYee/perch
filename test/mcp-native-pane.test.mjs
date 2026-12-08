@@ -1,0 +1,216 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createMcpRuntime } from '../mcp.mjs';
+
+const ok = value => ({ code: 0, signal: null, stdout: JSON.stringify(value), stderr: '' });
+
+// 合成 CLI 只回放启动回执和列表；窗格存活用注入替身，不连接真实终端。
+function paneRuntime({ live = () => true, discoverTimeoutMs = 200, onStart } = {}) {
+  const calls = [];
+  const closed = [];
+  const sessions = [];
+  let activeStarts = 0;
+  let maxActiveStarts = 0;
+  const rt = createMcpRuntime({
+    cwd: '/work',
+    discoverTimeoutMs,
+    pollIntervalMs: 5,
+    isTernLive: async id => live(id),
+    closePane: async pane => {
+      closed.push(pane);
+      return true;
+    },
+    runCli: async args => {
+      calls.push(args.slice());
+      if (args[0] === 'list') return ok(sessions.map(row => ({ ...row })));
+      if (args[0] === 'start') {
+        activeStarts += 1;
+        maxActiveStarts = Math.max(maxActiveStarts, activeStarts);
+        await new Promise(resolve => setTimeout(resolve, 20));
+        activeStarts -= 1;
+        const created = onStart?.(args, sessions) ?? {
+          id: `omp:native-${sessions.length + 1}`,
+          pane: { backend: 'tern', id: `pane-${sessions.length + 1}` },
+        };
+        sessions.push({ id: created.id, kind: 'session', send: true, cwd: '/work' });
+        return ok({ provider: args[1], mode: 'native', pane: created.pane });
+      }
+      if (args[0] === 'send') return ok({ accepted: true, ...(args.includes('--steer') ? { steered: true } : {}) });
+      if (args[0] === 'input') return ok({ accepted: true });
+      if (args[0] === 'close') return ok({ id: args[1], closed: true });
+      if (args[0] === 'wait') return ok({ id: args[1], status: 'completed' });
+      if (args[0] === 'history') return ok([{ role: 'assistant', text: 'done' }]);
+      throw new Error(`unexpected CLI: ${args.join(' ')}`);
+    },
+  });
+  return { rt, calls, closed, sessions, maxActive: () => maxActiveStarts };
+}
+
+test('managed start stays behind the internal managed boundary', async () => {
+  const calls = [];
+  const rt = createMcpRuntime({ runCli: async args => {
+    calls.push(args.slice());
+    const id = 'codex:managed-1';
+    return ok({ id, provider: 'codex', _identity: { id, generation: 'generation-1' } });
+  } });
+  assert.deepEqual(await rt.callTool('perch_start', { provider: 'codex' }), { id: 'codex:managed-1', provider: 'codex' });
+  assert.equal(calls[0][0], '--perch-internal-managed');
+  assert.equal(calls[0].includes('--native'), false);
+  assert.equal(calls[0].some(arg => /^--pane(?:=|$)/.test(arg)), false);
+});
+
+test('invalid native pane combinations and input keys do not call the CLI', async () => {
+  let calls = 0;
+  const rt = createMcpRuntime({ runCli: async () => { calls += 1; return ok({}); } });
+  for (const args of [
+    { provider: 'codex', native: true },
+    { provider: 'codex', pane: 'right' },
+    { provider: 'omp', native: true, pane: 'tern' },
+    { provider: 'omp', native: true, pane: 'right', workspace: 'w', tab: 't' },
+    { provider: 'omp', native: true, pane: 'tern', workspace: 'w', tab: 't', split: 'down' },
+    { provider: 'omp', native: true, pane: 'right', target: '-bad' },
+    { provider: 'omp', native: true, pane: 'attach' },
+  ]) await assert.rejects(rt.callTool('perch_start', args));
+  await assert.rejects(rt.callTool('perch_input', { id: 'omp:unowned', key: 'not-a-key' }));
+  await assert.rejects(rt.callTool('perch_input', { id: 'omp:unowned', key: 'enter', text: 'x' }));
+  assert.equal(calls, 0);
+});
+
+test('native launches stay serialized and later right panes stack downward', async () => {
+  let next = 0;
+  const { rt, calls, maxActive } = paneRuntime({
+    onStart: () => {
+      next += 1;
+      return { id: `omp:native-${next}`, pane: { backend: 'tern', id: `pane-${next}` } };
+    },
+  });
+  await Promise.all([
+    rt.callTool('perch_start', { provider: 'omp', native: true, pane: 'right' }),
+    rt.callTool('perch_start', { provider: 'omp', native: true, pane: 'right' }),
+  ]);
+  const starts = calls.filter(args => args[0] === 'start');
+  assert.equal(starts.length, 2);
+  assert.equal(maxActive(), 1);
+  assert.equal(starts[0].includes('--target'), false);
+  assert.equal(starts[0].includes('--perch-internal-managed'), false);
+  assert.equal(starts[1][starts[1].indexOf('--split') + 1], 'down');
+  assert.equal(starts[1][starts[1].indexOf('--target') + 1], 'pane-1');
+});
+
+test('a dead right pane is skipped and an explicit target is not replaced', async () => {
+  let next = 0;
+  const { rt, calls } = paneRuntime({
+    live: async id => id !== 'pane-1',
+    onStart: args => {
+      next += 1;
+      return { id: `omp:native-${next}`, pane: { backend: 'tern', id: args.includes('user-pane') ? 'pane-explicit' : `pane-${next}` } };
+    },
+  });
+  await rt.callTool('perch_start', { provider: 'omp', native: true, pane: 'right' });
+  await rt.callTool('perch_start', { provider: 'omp', native: true, pane: 'right' });
+  await rt.callTool('perch_start', { provider: 'omp', native: true, pane: 'right', split: 'right', target: 'user-pane' });
+  const starts = calls.filter(args => args[0] === 'start');
+  assert.equal(starts[1].includes('--target'), false);
+  assert.equal(starts[2][starts[2].indexOf('--split') + 1], 'right');
+  assert.equal(starts[2][starts[2].indexOf('--target') + 1], 'user-pane');
+});
+
+test('AGY prompt discovery timeout leaves the pane and an empty pane is closed', async () => {
+  const calls = [];
+  const closed = [];
+  const rt = createMcpRuntime({
+    cwd: '/work',
+    discoverTimeoutMs: 20,
+    pollIntervalMs: 5,
+    isTernLive: async () => false,
+    closePane: async pane => {
+      closed.push(pane);
+      return true;
+    },
+    runCli: async args => {
+      calls.push(args.slice());
+      if (args[0] === 'list') return ok([]);
+      if (args[0] === 'start') return ok({ provider: args[1], mode: 'native', pane: { backend: 'tern', id: `${args[1]}-pane` } });
+      throw new Error(`unexpected CLI: ${args.join(' ')}`);
+    },
+  });
+  await assert.rejects(
+    rt.callTool('perch_start', { provider: 'agy', native: true, pane: 'right', prompt: 'read this' }),
+    /left open/,
+  );
+  const agyStart = calls.find(args => args[0] === 'start' && args[1] === 'agy');
+  assert.ok(agyStart.some(arg => arg.startsWith('--prompt=') && arg.includes('read this')));
+  assert.equal(agyStart.some(arg => arg.includes('agent-session-agy-prompts')), false);
+  assert.equal(calls.some(args => args[0] === '--perch-internal-managed' || args[0] === 'send'), false);
+  assert.deepEqual(closed, []);
+  await assert.rejects(
+    rt.callTool('perch_start', { provider: 'omp', native: true, pane: 'right' }),
+    /Orphan pane closed/,
+  );
+  assert.equal(calls.filter(args => args[0] === 'start' && args[1] === 'omp').some(args => args.some(arg => arg.startsWith('--prompt='))), false);
+  assert.deepEqual(closed, [{ backend: 'tern', id: 'omp-pane' }]);
+});
+
+test('unowned native commands are rejected and a closed pane id cannot be rebound', async () => {
+  const { rt, calls, closed, sessions } = paneRuntime({
+    onStart: args => ({
+      id: 'omp:native-owned',
+      pane: { backend: 'tern', id: args.includes('pane-new') ? 'pane-new' : 'pane-owned' },
+    }),
+  });
+  const started = await rt.callTool('perch_start', { provider: 'omp', native: true, pane: 'right' });
+  assert.equal(started.mode, 'native');
+  assert.deepEqual(started.pane, { backend: 'tern', id: 'pane-owned' });
+  const before = calls.length;
+  assert.deepEqual(await rt.callTool('perch_history', { id: started.id }), [{ role: 'assistant', text: 'done' }]);
+  await assert.rejects(rt.callTool('perch_send', { id: 'omp:stranger', text: 'no' }), /not owned/);
+  await assert.rejects(rt.callTool('perch_input', { id: 'omp:stranger', text: 'no' }), /not owned/);
+  await assert.rejects(rt.callTool('perch_close', { id: 'omp:stranger' }), /not owned/);
+  await assert.rejects(rt.callTool('perch_wait', { id: 'omp:stranger', timeout: 0 }), /not owned/);
+  await assert.rejects(rt.callTool('perch_wait_all', { ids: [started.id, 'omp:stranger'], timeout: 0 }), /not owned/);
+  assert.equal(calls.length, before + 1);
+  assert.equal(calls.at(-1)[0], 'history');
+  assert.deepEqual(await rt.callTool('perch_close', { id: started.id }), { id: started.id, closed: true });
+  assert.deepEqual(closed.at(-1), started.pane);
+  await assert.rejects(rt.callTool('perch_send', { id: started.id, text: 'again' }), /not owned/);
+  await assert.rejects(rt.callTool('perch_input', { id: started.id, text: 'again' }), /not owned/);
+  sessions.length = 0;
+  await assert.rejects(
+    rt.callTool('perch_start', { provider: 'omp', native: true, pane: 'right', target: 'pane-new' }),
+    /refusing rebind/,
+  );
+  assert.deepEqual(closed.at(-1), { backend: 'tern', id: 'pane-new' });
+});
+
+test('native AGY steer is rejected without a follow-up queue and input reaches the owned pane', async () => {
+  let agy = true;
+  const { rt, calls } = paneRuntime({
+    onStart: args => {
+      const provider = args[1];
+      const id = agy ? 'agy:native-1.aaaaaaaaaaaaaaaa-11111111-1111-1111-1111-111111111111' : 'omp:native-owned';
+      agy = false;
+      return { id, pane: { backend: provider === 'agy' ? 'tern' : 'tmux', id: `${provider}-pane` } };
+    },
+  });
+  const started = await rt.callTool('perch_start', { provider: 'agy', native: true, pane: 'right', prompt: 'task' });
+  const agyStart = calls.filter(args => args[0] === 'start');
+  assert.equal(agyStart.length, 1);
+  assert.ok(agyStart[0].some(arg => arg.startsWith('--prompt=') && arg.includes('task')));
+  assert.equal(calls.some(args => args[0] === 'send'), false);
+  const before = calls.length;
+  await assert.rejects(
+    rt.callTool('perch_send', { id: started.id, text: 'redirect', steer: true }),
+    /--steer is supported only for OMP, Codex, Claude and managed AGY/,
+  );
+  assert.equal(calls.length, before);
+  assert.equal(JSON.stringify(calls).includes('nativeFollowUps'), false);
+  const omp = await rt.callTool('perch_start', { provider: 'omp', native: true, pane: 'tmux', workspace: 'ws', tab: 'main' });
+  assert.deepEqual(await rt.callTool('perch_send', { id: omp.id, text: 'redirect', steer: true }), { accepted: true, steered: true });
+  assert.ok(calls.at(-1).includes('--steer'));
+  assert.deepEqual(await rt.callTool('perch_input', { id: started.id, text: 'hello', enter: true }), { accepted: true });
+  assert.equal(calls.at(-1).at(-1), 'hello');
+  assert.ok(calls.at(-1).includes('--enter'));
+  assert.deepEqual(await rt.callTool('perch_input', { id: started.id, key: 'ctrl+enter' }), { accepted: true });
+  assert.ok(calls.at(-1).includes('--key'));
+  assert.ok(calls.at(-1).includes('ctrl+enter'));
+});
