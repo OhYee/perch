@@ -39,6 +39,8 @@ jobs:
         run: node --test --test-concurrency=1 test/mcp-managed.test.mjs
       - name: Test offline fixtures
         run: npm test
+      - name: Verify MCP system and roles independently
+        run: node --test --test-concurrency=1 test/cli-roles.test.mjs test/mcp-query.test.mjs
       - name: Verify pane recovery independently
         run: node --experimental-strip-types --test --test-concurrency=1 test/pane-recovery.test.mjs
       - name: Test Neovim plugin
