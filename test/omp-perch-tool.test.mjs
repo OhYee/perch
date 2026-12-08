@@ -175,6 +175,29 @@ test('OMP limit reserves explicit resume before its first asynchronous receipt',
   assert.equal((await f.calls()).filter(c => c.args[0] === 'start').length, 0);
 }));
 
+test('OMP limit reserves start before its first asynchronous receipt and uses the director config', () => withRaceFixture(async f => {
+  await f.plan({ start: { gate: 'starting' } });
+  const first = f.call({ op: 'start', provider: 'omp' });
+  const otherCwd = join(f.dir, 'other');
+  await mkdir(otherCwd);
+  const second = f.call({ op: 'start', provider: 'omp', cwd: otherCwd }).then(value => ({ value }), error => ({ error }));
+  await f.entered('starting'); await f.release('starting'); await first;
+  assert.match((await second).error?.message ?? '', /maxConcurrent/);
+  assert.equal((await f.calls()).filter(c => c.args[0] === 'start').length, 1);
+}));
+
+test('OMP same-turn confirmed completion survives a delayed timeout', () => withRaceFixture(async f => {
+  const id = (await f.call({ op: 'start', provider: 'omp' })).details.id;
+  await f.plan({ wait: { gate: 'background' }, 'wait:probe': { gate: 'timeout', reply: { status: 'timeout' }, code: 2 } });
+  await f.call({ op: 'send', id, text: 'work', notify: false });
+  const pending = f.call({ op: 'wait', id, timeout: 0 });
+  await f.entered('timeout');
+  await f.plan({ wait: { gate: 'background' } });
+  await f.call({ op: 'wait', id, timeout: 0 });
+  await f.release('timeout'); await pending;
+  assert.equal(await f.state(id), 'completed');
+}));
+
 test('OMP close with unknown outcome retains ownership and forbids automatic resume or resend', () => withRaceFixture(async f => {
   const id = (await f.call({ op: 'start', provider: 'omp' })).details.id;
   await f.plan({ close: { reply: { id, closed: null } } });
