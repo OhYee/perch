@@ -46,7 +46,7 @@ const handoff = bridgeHandoff(() => {
 });
 
 function terminateUnclaimedGroup() {
-  if (!handoff.cancelled || handoff.claimed || !child?.pid || !privateStartupGroup()) return;
+  if (!handoff.requiresAck || !handoff.proposed || !handoff.cancelled || handoff.claimed || !child?.pid || !privateStartupGroup()) return;
   try { process.kill(-process.pid, 'SIGKILL'); }
   catch { process.stderr.write('Could not terminate AGY startup process group\n'); }
 }
@@ -437,7 +437,7 @@ function shutdown(graceful = false, reason, requester) {
       childStopped = true;
     } finally {
       // 先关闭监听并完成持久化身份清理，再结束未接管的进程组。
-      if (serverClosed && !requester) await serverClosed;
+      if (serverClosed && !requester && handoff.requiresAck && handoff.proposed) await serverClosed;
       try {
         const info = bound && await entry(socket);
         if (info && info.dev === bound.dev && info.ino === bound.ino) await unlink(socket);
@@ -513,7 +513,6 @@ for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => {
 process.umask(0o077);
 try {
   if (!process.connected || !['new', 'load'].includes(operation)) throw failure('startup');
-  if ((process.platform === 'linux' || process.platform === 'darwin') && !privateStartupGroup()) throw failure('startup');
   await takeOwnership();
   if (fault) throw failure(fault);
   const cwd = process.cwd();

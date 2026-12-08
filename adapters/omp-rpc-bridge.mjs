@@ -31,7 +31,7 @@ const handoff = bridgeHandoff(() => failStartup('OMP startup disconnected'), {
   canAccept: () => !stopped && startupChildAvailable(child) && server?.listening === true,
 });
 function terminateUnclaimedGroup() {
-  if (!handoff.cancelled || handoff.claimed || !startupGroupOwned || !child?.pid || (serverBound && !serverClosed) || !privateStartupGroup()) return;
+  if (!handoff.cancelled || handoff.claimed || (handoff.proposed && !handoff.requiresAck) || !startupGroupOwned || !child?.pid || (serverBound && !serverClosed) || !privateStartupGroup()) return;
   try { process.kill(-process.pid, 'SIGKILL'); }
   catch { process.stderr.write('Could not terminate OMP startup process group\n'); }
 }
@@ -376,7 +376,7 @@ try {
   if (stopped || handoff.cancelled) throw new Error('OMP startup cancelled');
   if (process.platform === 'linux' || process.platform === 'darwin') {
     startupGroupOwned = privateStartupGroup();
-    if (!startupGroupOwned) throw new Error('Cannot confirm private OMP startup process group');
+    if (process.platform === 'linux' && !startupGroupOwned) throw new Error('Cannot confirm private OMP startup process group');
   }
   child = spawn('omp', ['--mode', 'rpc', '--session-dir', sessionDir, '--approval-mode', 'yolo', ...startupArgs], {
     stdio: ['pipe', 'pipe', 'ignore'],

@@ -30,9 +30,6 @@ async function main() {
       (options.length && !(managed && (options.length === 1 || model)))) {
     throw new Error(translateDiagnostic('Pass the absolute path to the trusted native Claude executable, not a wrapper.', lang));
   }
-  if (managed && (process.platform === 'linux' || process.platform === 'darwin') && !privateStartupGroup()) {
-    throw new Error('Cannot confirm private Claude startup process group');
-  }
   const binary = await validateNativeExecutable(executable).catch(error => {
     throw new Error(translateDiagnostic(error.message, lang));
   });
@@ -295,7 +292,7 @@ async function main() {
   };
   terminateUnclaimedGroup = () => {
     // 监听器关闭后才结束进程组，避免遗留 socket 或影响已接管的会话。
-    if (!handoff?.cancelled || handoff.claimed || !child.pid || !(serverClosed || listenFailed) || !privateStartupGroup()) return;
+    if (!handoff?.requiresAck || !handoff.proposed || !handoff.cancelled || handoff.claimed || !child.pid || !(serverClosed || listenFailed) || !privateStartupGroup()) return;
     try { process.kill(-process.pid, 'SIGKILL'); }
     catch { process.stderr.write('Could not terminate Claude startup process group\n'); }
   };

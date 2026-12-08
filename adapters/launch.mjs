@@ -43,6 +43,8 @@ export function bridgeHandoff(cancel, { canAccept = () => true } = {}) {
   });
   if (!process.connected) queueMicrotask(rollback);
   return {
+    get requiresAck() { return requiresAck; },
+    get proposed() { return proposed; },
     get claimed() { return claimed; },
     get cancelled() { return cancelled; },
     ready(session) {

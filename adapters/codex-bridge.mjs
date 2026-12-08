@@ -13,13 +13,6 @@ import { privateStartupGroup, startupChildAvailable } from './processes.mjs';
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const generation = randomUUID();
 const startupGroupOwned = privateStartupGroup();
-if ((process.platform === 'linux' || process.platform === 'darwin') && !startupGroupOwned) {
-  if (process.connected) await new Promise(resolve => {
-    try { process.send({ ready: false, error: 'Cannot confirm private Codex startup process group' }, resolve); }
-    catch { resolve(); }
-  });
-  process.exit(1);
-}
 let child;
 const handoff = bridgeHandoff(() => {
   child.stdin.destroy();
@@ -345,7 +338,7 @@ async function cancelStartup() {
   const shutdownResult = shutdown().catch(() => { process.exitCode = 1; });
   try {
     await serverStopped;
-    if (handoff.cancelled && !handoff.claimed && startupGroupOwned && privateStartupGroup()) {
+    if (handoff.requiresAck && handoff.proposed && handoff.cancelled && !handoff.claimed && startupGroupOwned && privateStartupGroup()) {
       try { process.kill(-process.pid, 'SIGKILL'); }
       catch { process.stderr.write('Could not terminate Codex startup process group\n'); }
     }
