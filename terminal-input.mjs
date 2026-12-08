@@ -139,7 +139,7 @@ function keyIndex(backend) {
 }
 
 // Success means the terminal acknowledged input, not that the application accepted it.
-export async function sendTerminalInput({ pid, mode, text, enter, confirm, lang }) {
+export async function sendTerminalInput({ pid, mode, text, enter, confirm, lang, trackDelivery = false }) {
   const tr = (en, zh) => lang === 'zh' ? zh : en;
   let attempted = false;
   try {
@@ -150,6 +150,7 @@ export async function sendTerminalInput({ pid, mode, text, enter, confirm, lang 
     const mutate = async (kind, value) => {
       await recheck(target, pid);
       await confirm();
+      // Tern/Herdr 没有与前台 PID 原子绑定的写入接口；最后一次检查后仍存在切换窗口。
       attempted = true;
       if (target.backend === 'tern') await command('tern', ['send', target.id, kind === 'text' ? 'text' : 'keys', value]);
       else if (target.backend === 'herdr') await command('herdr', ['pane', kind === 'text' ? 'send-text' : 'send-keys', target.id, value]);
@@ -168,7 +169,8 @@ export async function sendTerminalInput({ pid, mode, text, enter, confirm, lang 
     const error = new Error(attempted
       ? tr('Terminal input may have been partially delivered; do not retry automatically.', '终端输入可能已部分送达；请勿自动重试。')
       : tr('Terminal input refused: could not verify the live foreground session.', '终端输入已拒绝：无法验证当前前台会话。'));
-    if (attempted) error.deliveryUnknown = true;
+    // AGY 需要明确的未写入证明以撤销预留；其他调用者保留原有错误字段形态。
+    if (attempted || trackDelivery) error.deliveryUnknown = attempted;
     throw error;
   }
 }

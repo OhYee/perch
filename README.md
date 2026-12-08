@@ -218,6 +218,8 @@ perch input "$id" --key ctrl+q
 
 终端输入的 `accepted: true` 只表示终端已接收，不表示应用已执行；部分投递或写入后的传输失败可能返回 `null`。结果未知时先检查会话，不要自动重试。
 
+原生 AGY 的 `send` 和 `input` 在同一收据目录内共用按 TTY 区分的跨进程锁；竞争中的操作会拒绝。提交后尚未收到可信的新轮次 hook，或输入进程异常退出时，会保留持久预留并阻止后续输入。请在原终端确认和处理残留内容；同一进程代际、同一对话的新 `PreInvocation` hook 才能确认恢复，单独的 `Stop` 不会解除预留。此保护不阻止用户或其他程序直接操作终端。Tern/Herdr 尚无与前台 PID 原子绑定的写入接口，前台检查与实际写入之间仍可能切换进程。
+
 升级旧脚本时，将 `send ID --type TEXT [--enter]` 改为 `input ID TEXT [--enter]`，将 `send ID --press KEY` 改为 `input ID --key KEY`；旧选项不再支持。
 
 For native OMP terminal input, `input ID TEXT [--enter]` types literal text, while `input ID --key KEY` sends one key; `--key` cannot be combined with text or `--enter`. The terminal must be ready and the session must meet the identity and backend requirements above. `accepted: true` only acknowledges terminal delivery, not application execution. When upgrading, replace `send ID --type TEXT [--enter]` with `input ID TEXT [--enter]` and `send ID --press KEY` with `input ID --key KEY`; the old options are no longer supported.

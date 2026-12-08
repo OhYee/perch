@@ -17,6 +17,7 @@ const nativeHistoryUnavailable = 'AGY native history is unavailable: the current
 const nativeInputUnavailable = 'AGY native input is unavailable: the status line does not prove the editor can accept input safely';
 const nativeBusyEnter = 'input --enter is unavailable while the AGY session is busy or blocked';
 const nativeBusySend = 'Antigravity CLI native session is busy';
+const nativeInputUnconfirmed = 'AGY native input is unconfirmed; check the original terminal before continuing';
 const callbackRefused = 'AGY status line callback refused: expected the fixed command in a live native TUI';
 const hookCallbackRefused = 'AGY hook callback refused: expected a hook invoked by a live native TUI';
 const storageUnavailable = 'AGY status line callback refused: private report storage unavailable';
@@ -494,17 +495,18 @@ async function readReceipt(directory, pid, conversation = null) {
   } catch { return null; }
 }
 
-async function lockReceipts(directory) {
+async function lockReceipts(directory, name = '.publish.lock', timeoutMs = 120) {
   // 不同回调可并发；系统进程锁保护“比较上次报告 → 原子替换”，
   // 以免处理较慢的回调在切换或撤销之后覆盖新报告。退出即解锁。
-  const path = join(directory, '.publish.lock');
+  const path = join(directory, name);
   try { closeSync(openSync(path, 'wx', 0o600)); } catch (error) { if (error.code !== 'EEXIST') throw error; }
   const info = await lstat(path);
   if (!info.isFile() || info.uid !== uid || info.nlink !== 1 || (info.mode & 0o7777) !== 0o600) throw new Error(storageUnavailable);
   const { DatabaseSync } = await import('node:sqlite');
   const lock = new DatabaseSync(path);
   try {
-    const deadline = performance.now() + 120;
+    if (!sameFile(info, await lstat(path))) throw new Error(storageUnavailable);
+    const deadline = performance.now() + timeoutMs;
     for (;;) {
       try { lock.exec('BEGIN IMMEDIATE'); return lock; }
       catch (error) {
@@ -514,6 +516,74 @@ async function lockReceipts(directory) {
       }
     }
   } catch (error) { lock.close(); throw error; }
+}
+
+// TTY 名称只用于散列；同一终端的 send 和 input 共用锁与预留。
+const inputKey = tty => createHash('sha256').update(tty).digest('hex');
+const confirmationName = (key, nonce) => `.input-${key}-${nonce}.confirmed`;
+
+// 读取私有预留，损坏、链接或权限异常均拒绝继续投递。
+async function readInputReservation(directory, key) {
+  const path = join(directory, `.input-${key}.json`);
+  const before = await lstat(path).catch(error => { if (error.code !== 'ENOENT') throw error; });
+  if (!before) return null;
+  if (!privateReceipt(before)) throw new Error(nativeInputUnconfirmed);
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const info = await file.stat();
+    if (!privateReceipt(info) || !sameFile(before, info) || info.size !== before.size) throw new Error(nativeInputUnconfirmed);
+    const value = JSON.parse(await file.readFile('utf8'));
+    if (!nativeId.test(value?.id ?? '') || !Number.isSafeInteger(value.seq) || value.seq < 0
+      || !conversationId.test(value.nonce ?? '') || !Number.isSafeInteger(value.createdAt)) throw new Error(nativeInputUnconfirmed);
+    return value;
+  } finally { await file.close(); }
+}
+
+// 写终端前原子发布预留；发送进程被杀时文件仍然存在。
+async function reserveInput(directory, key, original, session) {
+  const temporary = join(directory, `.input-${randomUUID()}`);
+  const reservation = { id: session.id, seq: session._turnSeq ?? 0, nonce: randomUUID(), createdAt: Date.now() };
+  try {
+    const file = await open(temporary, 'wx', 0o600);
+    try { await file.writeFile(JSON.stringify(reservation)); await file.sync(); } finally { await file.close(); }
+    if (!sameFile(original, await privateReceiptDirectory(directory))) throw new Error(nativeInputUnavailable);
+    await rename(temporary, join(directory, `.input-${key}.json`));
+    return reservation;
+  } finally { await unlink(temporary).catch(() => {}); }
+}
+
+// 确认凭证绑定随机预留号，不会把上一条消息的确认用于下一条。
+async function hasInputConfirmation(directory, key, reservation, original) {
+  const path = join(directory, confirmationName(key, reservation.nonce));
+  const before = await lstat(path).catch(error => { if (error.code !== 'ENOENT') throw error; });
+  if (!before) return false;
+  if (!privateReceipt(before, false) || before.size !== 0) throw new Error(nativeInputUnconfirmed);
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const info = await file.stat();
+    return privateReceipt(info, false) && info.size === 0 && sameFile(before, info)
+      && sameFile(original, await privateReceiptDirectory(directory));
+  } finally { await file.close(); }
+}
+
+// 仅持有输入锁的调用者删除预留；hook 只发布确认，不争抢输入锁。
+async function clearInputReservation(directory, key, reservation, original) {
+  if (!sameFile(original, await privateReceiptDirectory(directory))) throw new Error(nativeInputUnavailable);
+  await unlink(join(directory, `.input-${key}.json`));
+  await unlink(join(directory, confirmationName(key, reservation.nonce))).catch(error => { if (error.code !== 'ENOENT') throw error; });
+}
+
+// 只有预留之后、同代际同对话的可信 PreInvocation 能确认编辑器已消费输入。
+async function confirmInputReservation(directory, report, original) {
+  const key = inputKey(report.tty);
+  const reservation = await readInputReservation(directory, key).catch(() => null);
+  if (!reservation || reservation.id !== `agy:native-${report.pid}.${report.generation}-${report.conversation}`
+    || report.turnSeq <= reservation.seq || report.observedAt <= reservation.createdAt) return;
+  if (!sameFile(original, await privateReceiptDirectory(directory))) throw new Error(nativeInputUnavailable);
+  try {
+    const file = await open(join(directory, confirmationName(key, reservation.nonce)), 'wx', 0o600);
+    try { await file.chmod(0o600); } finally { await file.close(); }
+  } catch (error) { if (error.code !== 'EEXIST') throw error; }
 }
 
 async function writeReceipt(report, conversation = null) {
@@ -567,6 +637,7 @@ async function writeReceipt(report, conversation = null) {
     } finally { await file.close(); }
     if (!sameFile(original, await privateReceiptDirectory(directory))) throw new Error(storageUnavailable);
     await rename(temporary, path);
+    if (!conversation && _event === 'PreInvocation' && next.conversation) await confirmInputReservation(directory, next, original);
     return next.conversation;
   } finally {
     try {
@@ -793,6 +864,45 @@ export function createNativeAdapter({
     return session.id === id ? session : undefined;
   }
 
+  // 在锁内重新核实身份并检查上次投递；竞争者直接拒绝，避免编辑器拼接。
+  async function withNativeInput(session, operation) {
+    const row = (await currentRows(session.pid)).get(session.pid);
+    if (!row || !interactive(row) || generation(row) !== nativeId.exec(session.id)?.[2]) throw new Error(nativeIdentityUnavailable);
+    const directory = nativeReceiptDirectory();
+    const original = await privateReceiptDirectory(directory);
+    const key = inputKey(row.tty);
+    const lock = await lockReceipts(directory, `.input-${key}.lock`, 0).catch(error => {
+      const busy = (error.errcode & 0xff) === 5 || (error.errno & 0xff) === 5 || error.code === 'SQLITE_BUSY';
+      if (busy) throw new Error(nativeBusySend);
+      throw error;
+    });
+    try {
+      if (!sameFile(original, await privateReceiptDirectory(directory))) throw new Error(nativeInputUnavailable);
+      const live = await lookupNative(session.id);
+      const owner = (await currentRows(session.pid)).get(session.pid);
+      if (!live || live._nativeSource !== 'hook' || !owner || !interactive(owner)
+        || generation(owner) !== generation(row) || owner.tty !== row.tty) throw new Error(nativeIdentityUnavailable);
+      const previous = await readInputReservation(directory, key);
+      if (previous && !await hasInputConfirmation(directory, key, previous, original)) {
+        const error = new Error(nativeInputUnconfirmed);
+        error.deliveryUnknown = true;
+        throw error;
+      }
+      if (previous) await clearInputReservation(directory, key, previous, original);
+      return await operation(live, { directory, original, key });
+    } finally { lock.close(); }
+  }
+
+  // 保留原生输入身份和忙碌状态校验，供公开检查及锁内写入共同使用。
+  async function confirmNativeTui(session, action) {
+    if (session?._agy === 'process') throw new Error(nativeIdentityUnavailable);
+    if (session?._agy !== 'native' || session._nativeSource !== 'hook') throw new Error(nativeInputUnavailable);
+    const live = await lookupNative(session.id);
+    if (!live || live._nativeSource !== 'hook') throw new Error(nativeIdentityUnavailable);
+    if (action?.enter && ['running', 'blocked'].includes(live.status)) throw new Error(nativeBusyEnter);
+    return live;
+  }
+
   return {
     async listNative() {
       const since = Date.now();
@@ -874,47 +984,63 @@ export function createNativeAdapter({
         await delay(Math.min(150, Math.max(0, deadline - performance.now())));
       }
     },
-    async confirmNativeTui(session, action) {
-      if (session?._agy === 'process') throw new Error(nativeIdentityUnavailable);
-      if (session?._agy !== 'native' || session._nativeSource !== 'hook') {
-        // 状态行不能证明编辑器可安全输入，继续拒绝。
-        throw new Error(nativeInputUnavailable);
-      }
-      const live = await lookupNative(session.id);
-      if (!live || live._nativeSource !== 'hook') throw new Error(nativeIdentityUnavailable);
-      if (action?.enter && ['running', 'blocked'].includes(live.status)) throw new Error(nativeBusyEnter);
-      return live;
+    confirmNativeTui,
+    // input 与 send 共用锁；明确完成的编辑操作可解除自己的预留，提交仍需轮次确认。
+    async inputNative(session, action, { lang = 'en' } = {}) {
+      await confirmNativeTui(session, action);
+      return withNativeInput(session, async (live, { directory, key, original }) => {
+        const confirm = () => confirmNativeTui(session, action);
+        await confirm();
+        const reservation = await reserveInput(directory, key, original, live);
+        try { await sendInput({ pid: live.pid, ...action, confirm, lang, trackDelivery: true }); }
+        catch (error) {
+          if (error?.deliveryUnknown === false) await clearInputReservation(directory, key, reservation, original);
+          throw error;
+        }
+        const submits = action.enter || action.mode === 'key' && action.text.toLowerCase() === 'enter';
+        if (!submits || await hasInputConfirmation(directory, key, reservation, original)) {
+          await clearInputReservation(directory, key, reservation, original);
+        }
+      });
     },
     async sendNative(session, text, { lang = 'en' } = {}) {
       if (typeof text !== 'string' || !text.trim()) throw new Error('Message must not be empty');
       if (session?._agy === 'process') throw new Error(nativeIdentityUnavailable);
       if (session?._agy !== 'native' || session._nativeSource !== 'hook') throw new Error(hintOnly);
-      const live = await lookupNative(session.id);
-      if (!live || live._nativeSource !== 'hook') throw new Error(nativeIdentityUnavailable);
-      if (['running', 'blocked'].includes(live.status)) throw new Error(nativeBusySend);
-      const beforeTurnSeq = live._turnSeq ?? 0;
-      const inline = Buffer.byteLength(text, 'utf8') <= inlineSendLimit && !/[\x00-\x1f\x7f-\x9f\u2028\u2029]/u.test(text);
-      const delivered = inline ? text : `Read and follow the complete instructions in ${await stageNativePrompt(text)}`;
-      await sendInput({
-        pid: live.pid,
-        mode: 'text',
-        text: delivered,
-        enter: true,
-        confirm: async () => {
+      return withNativeInput(session, async (live, { directory, key, original }) => {
+        if (['running', 'blocked'].includes(live.status)) throw new Error(nativeBusySend);
+        const beforeTurnSeq = live._turnSeq ?? 0;
+        const inline = Buffer.byteLength(text, 'utf8') <= inlineSendLimit && !/[\x00-\x1f\x7f-\x9f\u2028\u2029]/u.test(text);
+        const delivered = inline ? text : `Read and follow the complete instructions in ${await stageNativePrompt(text)}`;
+        const reservation = await reserveInput(directory, key, original, live);
+        try {
+          await sendInput({
+            pid: live.pid, mode: 'text', text: delivered, enter: true, trackDelivery: true,
+            confirm: async () => {
+              const current = await lookupNative(session.id);
+              if (!current || current._nativeSource !== 'hook') throw new Error(nativeIdentityUnavailable);
+              if ((current._turnSeq ?? 0) !== beforeTurnSeq) throw new Error('AGY native turn changed before terminal input');
+              if (['running', 'blocked'].includes(current.status)) throw new Error(nativeBusySend);
+            },
+            lang,
+          });
+        } catch (error) {
+          if (error?.deliveryUnknown === false) await clearInputReservation(directory, key, reservation, original);
+          throw error;
+        }
+        const deadline = performance.now() + confirmTurnMs;
+        while (performance.now() < deadline) {
+          if (await hasInputConfirmation(directory, key, reservation, original)) {
+            await clearInputReservation(directory, key, reservation, original);
+            break;
+          }
           const current = await lookupNative(session.id);
-          if (!current || current._nativeSource !== 'hook') throw new Error(nativeIdentityUnavailable);
-          if (['running', 'blocked'].includes(current.status)) throw new Error(nativeBusySend);
-        },
-        lang,
+          if (!current || current.status === 'running' || (current._turnSeq ?? 0) > beforeTurnSeq) break;
+          await delay(Math.min(50, Math.max(0, deadline - performance.now())));
+        }
       });
-      const deadline = performance.now() + confirmTurnMs;
-      while (performance.now() < deadline) {
-        const current = await lookupNative(session.id);
-        if (!current || current.status === 'running' || (current._turnSeq ?? 0) > beforeTurnSeq) break;
-        await delay(Math.min(50, Math.max(0, deadline - performance.now())));
-      }
     },
   };
 }
 
-export const { listNative, lookupNative, recordNativeStatus, recordNativeHook, historyNative, waitNative, confirmNativeTui, sendNative } = createNativeAdapter();
+export const { listNative, lookupNative, recordNativeStatus, recordNativeHook, historyNative, waitNative, confirmNativeTui, inputNative, sendNative } = createNativeAdapter();

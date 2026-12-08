@@ -2,7 +2,7 @@ import { historyManaged, listManaged, lookupBridge, ownerRecord, send as sendMan
 import { historyNative, isManagedAcp, listNative, sendNative, waitNative } from './agy-native.mjs';
 
 export { close, lookupBridge, resume, savedSession, start } from './agy-managed.mjs';
-export { confirmNativeTui, lookupNative, recordNativeHook, recordNativeStatus } from './agy-native.mjs';
+export { confirmNativeTui, inputNative, lookupNative, recordNativeHook, recordNativeStatus } from './agy-native.mjs';
 
 export async function list() {
   const [managed, native] = await Promise.all([listManaged(), listNative()]);
