@@ -80,10 +80,10 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: '1.4.4'
-      - name: Test startup process liveness
-        run: node --test test/processes.test.mjs
-      - name: Test startup process liveness on Bun
-        run: bun test test/processes.test.mjs
+      - name: Test startup and unclaimed cleanup on Node
+        run: node --test --test-concurrency=1 test/processes.test.mjs test/bridge-unclaimed-groups.test.mjs
+      - name: Test startup and unclaimed cleanup on Bun
+        run: bun test test/processes.test.mjs test/bridge-unclaimed-groups.test.mjs
 
   portable-smoke:
     name: Portable artifact ${{ matrix.target }}
@@ -116,6 +116,9 @@ jobs:
           if [[ "$TARGET" == linux-x64 ]]; then
             bun scripts/build-portable.mjs "$RUNNER_TEMP/perch-mjs" mjs
           fi
+      - name: Test unclaimed bridge cleanup on Linux Bun
+        if: matrix.target == 'linux-x64'
+        run: bun test test/bridge-unclaimed-groups.test.mjs
       - name: Smoke-test the exact artifacts on their native platform
         env:
           TARGET: ${{ matrix.target }}
