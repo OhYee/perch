@@ -35,6 +35,8 @@ jobs:
           node-version: '22.13.0'
       - name: Install locked dependencies
         run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Confirm managed MCP regression independently
+        run: node --test --test-concurrency=1 test/mcp-managed.test.mjs
       - name: Test offline fixtures
         run: npm test
       - name: Test Neovim plugin
