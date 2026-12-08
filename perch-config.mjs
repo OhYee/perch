@@ -740,6 +740,8 @@ export function loadPerchConfig(options = {}) {
     heartbeatSeconds,
     idleCloseSeconds,
     discoverTimeoutMs,
+    maxConcurrent: Number.isSafeInteger(merged.maxConcurrent) && merged.maxConcurrent >= 0 && merged.maxConcurrent <= 100
+      ? merged.maxConcurrent : 0,
     ...(allowTools !== undefined ? { allowTools } : {}),
     disableTools,
     systemPromptCandidates,

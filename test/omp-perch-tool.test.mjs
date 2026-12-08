@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -82,6 +82,349 @@ process.stdin.on('end', () => {
   process.exit(1);
 });
 `;
+
+// 文件闸门只控制合成 CLI 的回执顺序，不连接提供方或本地会话。
+async function withRaceFixture(run) {
+  const dir = await mkdtemp(join(tmpdir(), 'perch-tool-race-'));
+  const bin = join(dir, 'fake-perch');
+  const previous = {};
+  const env = { PERCH_BIN: bin, PERCH_RACE_DIR: dir, PERCH_HEARTBEAT_MS: '0',
+    PI_CODING_AGENT_DIR: join(dir, 'agent'), PERCH_CONFIG_DIR: join(dir, 'config') };
+  for (const [key, value] of Object.entries(env)) { previous[key] = process.env[key]; process.env[key] = value; }
+  await mkdir(join(dir, '.perch'));
+  await writeFile(join(dir, '.perch/config.yml'), 'maxConcurrent: 1\n');
+  await writeFile(join(dir, 'plan.json'), '{}');
+  await writeFile(bin, `#!${process.execPath}
+const fs = require('node:fs');
+const path = require('node:path');
+const dir = process.env.PERCH_RACE_DIR;
+const args = process.argv.slice(2);
+const chunks = [];
+process.stdin.on('data', chunk => chunks.push(chunk));
+process.stdin.on('end', () => {
+  const cmd = args[0];
+  const plan = JSON.parse(fs.readFileSync(path.join(dir, 'plan.json'), 'utf8'));
+  const spec = plan[cmd + (cmd === 'wait' && args.includes('--timeout') ? ':probe' : '')] || {};
+  fs.appendFileSync(path.join(dir, 'calls'), JSON.stringify({args, gate: spec.gate, text: Buffer.concat(chunks).toString()}) + '\\n');
+  let reply;
+  if (cmd === 'start') {
+    const countPath = path.join(dir, 'count');
+    const count = fs.existsSync(countPath) ? Number(fs.readFileSync(countPath)) + 1 : 1;
+    fs.writeFileSync(countPath, String(count));
+    reply = { id: 'omp:race-' + count, provider: 'omp' };
+  } else if (cmd === 'send') reply = { accepted: true };
+  else if (cmd === 'resume') reply = { id: args[1], provider: 'omp' };
+  else if (cmd === 'close') reply = { id: args[1], closed: true };
+  else if (cmd === 'wait') reply = { id: args[1], status: 'completed' };
+  else reply = [];
+  const finish = () => { console.log(JSON.stringify(spec.reply ?? reply)); process.exit(spec.code ?? 0); };
+  if (!spec.gate) return finish();
+  const timer = setInterval(() => {
+    if (!fs.existsSync(path.join(dir, spec.gate))) return;
+    clearInterval(timer); finish();
+  }, 10);
+});
+`);
+  await chmod(bin, 0o700);
+  const h = createHarness(dir);
+  const pending = [];
+  const call = params => {
+    const promise = h.tools.get('perch').execute('race', params, undefined, undefined, h.ctx);
+    pending.push(promise); promise.catch(() => {}); return promise;
+  };
+  const calls = async () => (await readFile(join(dir, 'calls'), 'utf8').catch(() => '')).trim().split('\n').filter(Boolean).map(JSON.parse);
+  const plan = value => writeFile(join(dir, 'plan.json'), JSON.stringify(value));
+  const release = gate => writeFile(join(dir, gate), 'go');
+  const entered = gate => until(async () => (await calls()).some(c => c.gate === gate));
+  const state = async id => (await call({ op: 'list', owned: true })).details.find(row => row.id === id)?.state;
+  try { await run({ h, call, calls, plan, release, entered, state, dir }); }
+  finally {
+    const plans = await calls();
+    for (const entry of plans) if (entry.gate) await release(entry.gate);
+    await plan({});
+    await Promise.allSettled(pending);
+    await h.handlers.get('session_shutdown')({}, h.ctx);
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+test('OMP limit reserves idle send before its first asynchronous receipt', () => withRaceFixture(async f => {
+  const a = (await f.call({ op: 'start', provider: 'omp' })).details.id;
+  const b = (await f.call({ op: 'start', provider: 'omp' })).details.id;
+  await f.plan({ send: { gate: 'send-a' }, wait: { gate: 'background' } });
+  const first = f.call({ op: 'send', id: a, text: 'first', notify: false });
+  const second = f.call({ op: 'send', id: b, text: 'second', notify: false });
+  // Observe rejection immediately; release both on the broken baseline so the test cannot hang.
+  const secondResult = second.then(value => ({ value }), error => ({ error }));
+  await f.entered('send-a');
+  await f.release('send-a');
+  await first;
+  assert.match((await secondResult).error?.message ?? '', /maxConcurrent/);
+  assert.equal((await f.calls()).filter(c => c.args[0] === 'send').length, 1);
+}));
+
+test('OMP limit reserves explicit resume before its first asynchronous receipt', () => withRaceFixture(async f => {
+  await f.plan({ resume: { gate: 'resume-a' } });
+  const first = f.call({ op: 'resume', id: 'omp:resume-a' });
+  const second = f.call({ op: 'start', provider: 'omp' }).then(value => ({ value }), error => ({ error }));
+  await f.entered('resume-a'); await f.release('resume-a'); await first;
+  assert.match((await second).error?.message ?? '', /maxConcurrent/);
+  assert.equal((await f.calls()).filter(c => c.args[0] === 'start').length, 0);
+}));
+
+test('OMP limit reserves start before its first asynchronous receipt and uses the director config', () => withRaceFixture(async f => {
+  await f.plan({ start: { gate: 'starting' } });
+  const first = f.call({ op: 'start', provider: 'omp' });
+  const otherCwd = join(f.dir, 'other');
+  await mkdir(otherCwd);
+  const second = f.call({ op: 'start', provider: 'omp', cwd: otherCwd }).then(value => ({ value }), error => ({ error }));
+  await f.entered('starting'); await f.release('starting'); await first;
+  assert.match((await second).error?.message ?? '', /maxConcurrent/);
+  assert.equal((await f.calls()).filter(c => c.args[0] === 'start').length, 1);
+}));
+
+test('OMP same-turn confirmed completion survives a delayed timeout', () => withRaceFixture(async f => {
+  const id = (await f.call({ op: 'start', provider: 'omp' })).details.id;
+  await f.plan({ wait: { gate: 'background' }, 'wait:probe': { gate: 'timeout', reply: { status: 'timeout' }, code: 2 } });
+  await f.call({ op: 'send', id, text: 'work', notify: false });
+  const pending = f.call({ op: 'wait', id, timeout: 0 });
+  await f.entered('timeout');
+  await f.plan({ wait: { gate: 'background' } });
+  await f.call({ op: 'wait', id, timeout: 0 });
+  await f.release('timeout'); await pending;
+  assert.equal(await f.state(id), 'completed');
+}));
+
+test('OMP close with unknown outcome retains ownership and forbids automatic resume or resend', () => withRaceFixture(async f => {
+  const id = (await f.call({ op: 'start', provider: 'omp' })).details.id;
+  await f.plan({ close: { reply: { id, closed: null } } });
+  await assert.rejects(f.call({ op: 'close', id }), /unknown|confirm/i);
+  await f.plan({});
+  await assert.rejects(f.call({ op: 'send', id, text: 'must not resend', notify: false }), /close|unknown/i);
+  await assert.rejects(f.call({ op: 'resume', id }), /close|unknown/i);
+  assert.equal(await f.state(id), 'idle');
+  assert.equal((await f.calls()).filter(c => ['send', 'resume'].includes(c.args[0])).length, 0);
+}));
+
+test('OMP close waits for in-flight resume and prevents its prompt from being delivered', () => withRaceFixture(async f => {
+  const id = (await f.call({ op: 'start', provider: 'omp' })).details.id;
+  await f.call({ op: 'close', id });
+  await f.plan({ resume: { gate: 'resuming' } });
+  const send = f.call({ op: 'send', id, text: 'must not be delivered', notify: false }).catch(error => error);
+  await f.entered('resuming');
+  const close = f.call({ op: 'close', id });
+  await f.release('resuming');
+  await close;
+  assert.match((await send).message ?? '', /clos/i);
+  assert.equal((await f.calls()).filter(c => c.args[0] === 'send').length, 0);
+  assert.equal(await f.state(id), 'stopped');
+}));
+
+test('OMP stale wait cannot overwrite a newer turn or same-turn confirmed completion', () => withRaceFixture(async f => {
+  const id = (await f.call({ op: 'start', provider: 'omp' })).details.id;
+  await f.plan({ wait: { gate: 'background' }, 'wait:probe': { gate: 'old-wait', reply: { status: 'failed' }, code: 1 } });
+  await f.call({ op: 'send', id, text: 'turn one', notify: false });
+  const old = f.call({ op: 'wait', id, timeout: 0 });
+  await f.entered('old-wait');
+  await f.call({ op: 'send', id, text: 'turn two', notify: false });
+  await f.release('old-wait'); await old;
+  assert.equal(await f.state(id), 'running', 'old turn failure must not finish a newer turn');
+  await f.plan({ wait: { gate: 'background' }, 'wait:probe': { gate: 'late-timeout', reply: { status: 'timeout' }, code: 2 } });
+  const timeout = f.call({ op: 'wait', id, timeout: 0 });
+  await f.entered('late-timeout');
+  await f.plan({ wait: { gate: 'background' } });
+  await f.call({ op: 'wait', id, timeout: 0 });
+  await f.release('late-timeout'); await timeout;
+  assert.equal(await f.state(id), 'completed', 'a timeout cannot revoke same-turn completion');
+}));
+
+test('OMP previous-generation recovery blocks a new holder until cleanup finishes', () => withRaceFixture(async f => {
+  const id = 'omp:persisted';
+  await f.plan({ resume: { gate: 'recovering' }, close: { gate: 'cleaning' } });
+  const pending = f.call({ op: 'resume', id }).catch(error => error);
+  await f.entered('recovering');
+  await f.h.handlers.get('session_before_switch')({}, f.h.ctx);
+  await f.h.handlers.get('session_switch')({}, f.h.ctx);
+  await assert.rejects(f.call({ op: 'resume', id }), /previous session|closing|unknown/);
+  await f.release('recovering');
+  await f.entered('cleaning');
+  await assert.rejects(f.call({ op: 'resume', id }), /previous session|closing|unknown/);
+  await f.release('cleaning');
+  await pending;
+  await f.plan({});
+  await f.call({ op: 'resume', id });
+  assert.equal((await f.calls()).filter(c => c.args[0] === 'resume').length, 2);
+  assert.equal((await f.calls()).filter(c => c.args[0] === 'close').length, 1);
+  assert.equal(await f.state(id), 'idle');
+}));
+
+test('OMP shutdown waits for late recovery cleanup before returning', () => withRaceFixture(async f => {
+  await f.plan({ resume: { gate: 'recovering' }, close: { gate: 'cleaning' } });
+  const pending = f.call({ op: 'resume', id: 'omp:persisted' }).catch(error => error);
+  await f.entered('recovering');
+  let stopped = false;
+  const shutdown = f.h.handlers.get('session_shutdown')({}, f.h.ctx).then(() => { stopped = true; });
+  await f.release('recovering');
+  await f.entered('cleaning');
+  assert.equal(stopped, false);
+  await f.release('cleaning');
+  await pending;
+  await shutdown;
+  assert.equal(stopped, true);
+  assert.equal((await f.calls()).filter(c => c.args[0] === 'close').length, 1);
+}));
+
+test('OMP unknown late-recovery cleanup keeps capacity reserved until explicit close', () => withRaceFixture(async f => {
+  const id = 'omp:persisted';
+  await f.plan({ resume: { gate: 'recovering' }, close: { reply: { id, closed: null } } });
+  const pending = f.call({ op: 'resume', id }).catch(error => error);
+  await f.entered('recovering');
+  await f.h.handlers.get('session_before_switch')({}, f.h.ctx);
+  await f.release('recovering');
+  await pending;
+  await assert.rejects(f.call({ op: 'resume', id }), /closing|unknown/);
+  await assert.rejects(f.call({ op: 'start', provider: 'omp' }), /maxConcurrent/);
+  await f.plan({});
+  await f.call({ op: 'close', id });
+  await f.call({ op: 'resume', id });
+}));
+
+test('OMP mismatched late recovery receipt never authorizes closing another identity', () => withRaceFixture(async f => {
+  await f.plan({ resume: { gate: 'recovering', reply: { id: 'omp:replacement' } } });
+  const pending = f.call({ op: 'resume', id: 'omp:persisted' }).catch(error => error);
+  await f.entered('recovering');
+  await f.h.handlers.get('session_before_switch')({}, f.h.ctx);
+  await f.release('recovering');
+  assert.match((await pending).message, /unknown/);
+  await f.h.handlers.get('session_shutdown')({}, f.h.ctx);
+  assert.equal((await f.calls()).filter(c => c.args[0] === 'close').length, 0);
+}));
+
+for (const event of ['session_switch', 'session_shutdown']) {
+  for (const retired of [false, true]) {
+    test(`OMP cleans confirmed late managed recovery after ${event} (${retired ? 'retired' : 'unowned'})`, () => withRaceFixture(async f => {
+      const id = retired ? (await f.call({ op: 'start', provider: 'omp' })).details.id : 'omp:persisted';
+      if (retired) await f.call({ op: 'close', id });
+      const initialCloses = (await f.calls()).filter(c => c.args[0] === 'close').length;
+      await f.plan({ resume: { gate: 'recovery' } });
+      const pending = f.call(retired ? { op: 'send', id, text: 'must not send' } : { op: 'resume', id }).catch(error => error);
+      await f.entered('recovery');
+      if (event === 'session_switch') await f.h.handlers.get('session_before_switch')({}, f.h.ctx);
+      const lifecycle = f.h.handlers.get(event)({}, f.h.ctx);
+      if (event === 'session_switch') await lifecycle;
+      await f.release('recovery');
+      assert.match((await pending).message ?? '', /session|shutdown|changed/i);
+      await lifecycle;
+      const calls = await f.calls();
+      assert.equal(calls.filter(c => c.args[0] === 'close' && c.args[1] === id).length, initialCloses + 1, 'confirmed recovery must be closed by its original generation');
+      assert.equal(calls.filter(c => ['send', 'wait'].includes(c.args[0])).length, 0);
+      await f.h.handlers.get('session_shutdown')({}, f.h.ctx);
+      assert.equal((await f.calls()).filter(c => c.args[0] === 'close').length, initialCloses + 1, 'cleanup must not close the same recovery twice');
+    }));
+  }
+}
+
+for (const event of ['session_before_switch', 'session_shutdown']) {
+  for (const operation of ['send', 'resume', 'start']) {
+    test(`OMP isolates late ${operation} receipt after ${event}`, () => withRaceFixture(async f => {
+      const id = (await f.call({ op: 'start', provider: 'omp' })).details.id;
+      await f.plan({ [operation]: { gate: 'late' }, wait: { gate: 'background' } });
+      const pending = f.call(operation === 'start' ? { op: operation, provider: 'omp', prompt: 'late' }
+        : { op: operation, id, text: 'late', notify: true }).catch(error => error);
+      await f.entered('late');
+      const lifecycle = f.h.handlers.get(event)({}, f.h.ctx);
+      if (event !== 'session_shutdown') await lifecycle;
+      await f.release('late');
+      const result = await pending;
+      await lifecycle;
+      assert.match(result.message ?? '', /session|shutdown|stale|changed/i);
+      assert.equal(f.h.sentMessages.length, 0);
+      assert.equal((await f.calls()).filter(c => c.args[0] === 'wait').length, 0, 'late receipt must not start a watcher');
+      if (operation === 'start') assert.equal((await f.calls()).filter(c => c.args[0] === 'send').length, 0);
+    }));
+  }
+}
+
+test('OMP silent completion releases capacity only on a trusted terminal receipt', () => withRaceFixture(async f => {
+  await f.plan({ wait: { gate: 'terminal' } });
+  const id = (await f.call({ op: 'start', provider: 'omp', prompt: 'work', notify: false })).details.id;
+  await assert.rejects(f.call({ op: 'start', provider: 'omp', prompt: 'overflow' }), /maxConcurrent/);
+  await f.release('terminal');
+  await until(async () => await f.state(id) === 'completed');
+  assert.equal(f.h.sentMessages.length, 0);
+  await f.call({ op: 'start', provider: 'omp' });
+}));
+
+for (const closeReply of [{ closed: false }, { closed: true, id: 'omp:wrong' }, {}]) {
+  test(`OMP unconfirmed close remains blocked after a successful wait: ${JSON.stringify(closeReply)}`, () => withRaceFixture(async f => {
+    const id = (await f.call({ op: 'start', provider: 'omp' })).details.id;
+    await f.plan({ close: { reply: closeReply } });
+    await assert.rejects(f.call({ op: 'close', id }), /unknown/i);
+    await f.plan({});
+    await f.call({ op: 'wait', id, timeout: 0 });
+    await assert.rejects(f.call({ op: 'send', id, text: 'no replay' }), /unknown|closing/);
+    await assert.rejects(f.call({ op: 'start', provider: 'omp' }), /maxConcurrent/);
+    await f.call({ op: 'close', id });
+    await f.call({ op: 'start', provider: 'omp' });
+  }));
+}
+
+test('OMP contradictory watcher exit cannot release a running slot', () => withRaceFixture(async f => {
+  await f.plan({ wait: { reply: { status: 'completed' }, code: 1 } });
+  const id = (await f.call({ op: 'start', provider: 'omp', prompt: 'work' })).details.id;
+  await until(() => f.h.sentMessages.length === 1);
+  assert.equal(await f.state(id), 'running');
+  await assert.rejects(f.call({ op: 'start', provider: 'omp' }), /maxConcurrent/);
+  await f.plan({});
+  await f.call({ op: 'wait', id, timeout: 0 });
+  assert.equal(await f.state(id), 'completed');
+  await f.call({ op: 'start', provider: 'omp' });
+}));
+
+test('OMP late-start cleanup with unknown close outcome retains its reserved slot', () => withRaceFixture(async f => {
+  await f.plan({ start: { gate: 'late-start' }, close: { reply: { closed: null } } });
+  const pending = f.call({ op: 'start', provider: 'omp', prompt: 'do not send' }).catch(error => error);
+  await f.entered('late-start');
+  await f.h.handlers.get('session_before_switch')({}, f.h.ctx);
+  await f.release('late-start');
+  assert.match((await pending).message ?? '', /session|changed/);
+  assert.equal((await f.calls()).filter(c => c.args[0] === 'send').length, 0);
+  await f.plan({});
+  await assert.rejects(f.call({ op: 'start', provider: 'omp' }), /maxConcurrent/);
+  await f.call({ op: 'close', id: 'omp:race-1' });
+  await f.call({ op: 'start', provider: 'omp' });
+}));
+
+test('OMP cannot bypass unknown native close through a new process handle for the same conversation', () => withRaceFixture(async f => {
+  await writeFile(join(f.dir, '.perch/config.yml'), 'maxConcurrent: 2\n');
+  const conversation = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const oldId = `agy:native-111.0123456789abcdef-${conversation}`;
+  const newId = `agy:native-222.0123456789abcdef-${conversation}`;
+  await f.plan({ close: { reply: { id: oldId, closed: null } } });
+  await assert.rejects(f.call({ op: 'close', id: oldId }), /unknown/);
+  await f.plan({ wait: { gate: 'background' } });
+  await assert.rejects(f.call({ op: 'send', id: newId, text: 'do not replay' }), /closing|unknown/);
+  assert.equal((await f.calls()).filter(c => c.args[0] === 'send').length, 0);
+}));
+
+for (const delivery of ['steered', 'queued']) {
+  test(`OMP full limit still admits an active ${delivery} message`, () => withRaceFixture(async f => {
+    await f.plan({ wait: { gate: 'active-turn' } });
+    const id = (await f.call({ op: 'start', provider: 'omp', prompt: 'work' })).details.id;
+    await f.entered('active-turn');
+    await f.plan({ send: { reply: { accepted: true, [delivery]: true } }, wait: { gate: 'active-turn' } });
+    const sent = await f.call({ op: 'send', id, text: 'follow up', steer: true });
+    assert.equal(sent.details[delivery], true);
+    await assert.rejects(f.call({ op: 'start', provider: 'omp' }), /maxConcurrent/);
+    await f.release('active-turn');
+    await until(() => f.h.sentMessages.length === 1);
+    assert.equal(await f.state(id), 'completed');
+    await f.call({ op: 'start', provider: 'omp' });
+  }));
+}
 
 function createHarness(dir) {
   const handlers = new Map();

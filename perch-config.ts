@@ -54,6 +54,7 @@ export type PerchModeConfig = {
   heartbeatSeconds: number;
   idleCloseSeconds: number;
   discoverTimeoutMs: number;
+  maxConcurrent: number;
   allowTools?: string[];
   disableTools: string[];
   /** Ordered system prompt override candidates (highest priority first). */
