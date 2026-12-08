@@ -1,7 +1,13 @@
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { realpathSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { promisify } from 'node:util';
 import { cliInvocation, getVersion } from './portable-runtime.mjs';
 import { buildWorkerPrompt, loadPerchConfig } from './perch-config.mjs';
+import { supportedTerminalKeys } from './terminal-input.mjs';
+
+const execFileAsync = promisify(execFile);
 
 const MAX_REQUEST = 1024 * 1024;
 const MAX_HEADER = 8192;
@@ -17,13 +23,115 @@ const tools = [
   { name: 'perch_roles', description: 'List configured roles. write=false is advisory, not an enforced security boundary.', inputSchema: { type: 'object', additionalProperties: false, properties: { cwd: { type: 'string' } } } },
   { name: 'perch_list', description: 'List active local agent sessions. Partial discovery is reported as an incomplete result.', inputSchema: { type: 'object', additionalProperties: false, properties: { provider: { type: 'string', enum: [...providers] } } } },
   { name: 'perch_history', description: 'Read conversation history from a session.', inputSchema: { type: 'object', additionalProperties: false, properties: { id: { type: 'string' }, limit: { type: 'integer', minimum: 1, maximum: 500 }, all: { type: 'boolean' } }, required: ['id'] } },
-  { name: 'perch_start', description: 'Start a managed session owned by this MCP connection. An optional prompt injects the role prompt around the original user text, plus any configured worker prefix, and sends it after creation. Without prompt, no text is sent. Providers run with full access; use a trusted working directory. Close explicitly when finished.', inputSchema: { type: 'object', additionalProperties: false, properties: { provider: { type: 'string', enum: [...providers] }, role: { type: 'string' }, cwd: { type: 'string' }, model: { type: 'string' }, executable: { type: 'string' }, prompt: { type: 'string' } } } },
-  { name: 'perch_send', description: 'Send to an owned session. accepted=null means delivery is unknown: inspect history and never automatically resend.', inputSchema: { type: 'object', additionalProperties: false, properties: { id: idSchema, text: { type: 'string', minLength: 1 }, steer: { type: 'boolean' } }, required: ['id', 'text'] } },
+  { name: 'perch_start', description: 'Start a session owned by this MCP connection. Without native, an optional prompt injects the role prompt around the original user text, plus any configured worker prefix, and sends it after creation. Without prompt, no text is sent. native:true starts a native pane and passes prompt through perch start --prompt. Providers run with full access; use a trusted working directory. Close explicitly when finished.', inputSchema: { type: 'object', additionalProperties: false, properties: { provider: { type: 'string', enum: [...providers] }, role: { type: 'string' }, cwd: { type: 'string' }, model: { type: 'string' }, executable: { type: 'string' }, prompt: { type: 'string' }, native: { type: 'boolean' }, pane: { type: 'string', enum: ['right', 'tern', 'tmux', 'herdr'] }, split: { type: 'string', enum: ['right', 'down'] }, target: { type: 'string' }, workspace: { type: 'string' }, tab: { type: 'string' } } } },
+  { name: 'perch_send', description: 'Send to an owned session. accepted=null means delivery is unknown: inspect history and never automatically resend. steer is rejected for a native AGY pane.', inputSchema: { type: 'object', additionalProperties: false, properties: { id: idSchema, text: { type: 'string', minLength: 1 }, steer: { type: 'boolean' } }, required: ['id', 'text'] } },
+  { name: 'perch_input', description: 'Send terminal text or one key to an owned native pane. key cannot be combined with text or enter. Delivery does not confirm that a command ran.', inputSchema: { type: 'object', additionalProperties: false, properties: { id: idSchema, text: { type: 'string' }, key: { type: 'string' }, enter: { type: 'boolean' } }, required: ['id'] } },
   { name: 'perch_wait', description: 'Wait for an owned session. Timeout does not cancel provider work; needs_input requires human action.', inputSchema: { type: 'object', additionalProperties: false, properties: { id: idSchema, timeout: timeoutSchema }, required: ['id'] } },
   { name: 'perch_wait_all', description: 'Wait concurrently for up to eight owned sessions. One failure does not stop the others. Each success, failure, or interruption is returned. Cancelling does not close sessions that are still running.', inputSchema: { type: 'object', additionalProperties: false, properties: { ids: { type: 'array', items: idSchema, minItems: 1, maxItems: MAX_QUERIES, uniqueItems: true }, timeout: timeoutSchema }, required: ['ids'] } },
-  { name: 'perch_close', description: 'Close an owned session, interrupting any remaining work. The ID cannot be rebound in this MCP connection.', inputSchema: { type: 'object', additionalProperties: false, properties: { id: idSchema }, required: ['id'] } },
+  { name: 'perch_close', description: 'Close an owned session and its native pane, interrupting any remaining work. The ID cannot be rebound in this MCP connection.', inputSchema: { type: 'object', additionalProperties: false, properties: { id: idSchema }, required: ['id'] } },
   { name: 'perch_debate', description: 'Run a local perch debate operation. submit and respond send their JSON spec on stdin, not in process arguments. Actor and viewer names are self-reported, not authenticated identities.', inputSchema: { type: 'object', additionalProperties: false, required: ['op'], properties: { op: { type: 'string', enum: ['open', 'submit', 'respond', 'status', 'brief'] }, id: { type: 'string', minLength: 1, maxLength: 64 }, topic: { type: 'string', minLength: 1, maxLength: 500 }, mode: { type: 'string', enum: ['blind', 'open'] }, participants: { type: 'string', minLength: 1, description: 'Comma-separated actor names, matching perch debate open --participants.' }, maxRounds: { type: 'integer', minimum: 1, maximum: 10 }, noEvidence: { type: 'boolean' }, actor: { type: 'string', minLength: 1, maxLength: 64 }, dispute: { type: 'string', minLength: 1, maxLength: 64 }, viewer: { type: 'string', minLength: 1, maxLength: 64 }, stdin: { description: 'JSON claims array for submit, or a response object with only stance, evidence, and summary for respond.', anyOf: [{ type: 'string', minLength: 1 }, { type: 'array', minItems: 1, maxItems: 30, items: { type: 'object' } }, { type: 'object', additionalProperties: false, properties: { stance: { type: 'string' }, evidence: { type: 'string' }, summary: { type: 'string' } } }] } } } },
 ];
+const paneNames = new Set(['right', 'tern', 'tmux', 'herdr']);
+
+// 只接受 tern、tmux、herdr 回执；right 是摆放位置，不是后端身份。
+function normalizePaneRef(raw) {
+  if (!raw || typeof raw !== 'object') return undefined;
+  if (typeof raw.backend !== 'string' || !['tern', 'tmux', 'herdr'].includes(raw.backend)) return undefined;
+  if (typeof raw.id !== 'string' && typeof raw.id !== 'number') return undefined;
+  const id = String(raw.id).trim();
+  return id ? { backend: raw.backend, id } : undefined;
+}
+
+// 能解析真实目录就用真实路径，否则保留绝对路径，便于对比新会话目录。
+function canonicalDir(value) {
+  if (!value) return null;
+  try { return realpathSync(value); } catch { return resolve(value); }
+}
+
+// 查询 tern 块是否仍标记为 live。命令失败或找不到该块时视为不存活。
+async function defaultIsTernBlockLive(blockId) {
+  try {
+    const { stdout } = await execFileAsync('tern', ['ls', '--json'], { timeout: 3000, maxBuffer: 4 * 1024 * 1024 });
+    const parsed = JSON.parse(stdout);
+    for (const session of parsed.sessions ?? []) {
+      for (const tab of session.tabs ?? []) {
+        for (const block of tab.blocks ?? []) {
+          if (String(block.id) === String(blockId) && block.live === true) return true;
+        }
+      }
+    }
+  } catch { /* 终端查询失败时不当作存活窗格 */ }
+  return false;
+}
+
+// 1. tern 关闭块；2. tmux 关闭窗格；3. herdr 关闭窗格。任一步失败都返回 false。
+async function defaultClosePaneRef(pane) {
+  if (!pane?.id) return false;
+  try {
+    if (pane.backend === 'tern') {
+      await execFileAsync('tern', ['close', String(pane.id)], { timeout: 5000 });
+      return true;
+    }
+    if (pane.backend === 'tmux') {
+      await execFileAsync('tmux', ['kill-pane', '-t', String(pane.id)], { timeout: 5000 });
+      return true;
+    }
+    if (pane.backend === 'herdr') {
+      await execFileAsync('herdr', ['pane', 'close', String(pane.id)], { timeout: 5000 });
+      return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+// 拒绝空值、前导短横线和控制字符，避免把窗格 ID 当成选项。
+function invalidPaneId(value) {
+  return typeof value !== 'string' || !value.trim() || value.startsWith('-') || /[\x00-\x1f\x7f-\x9f]/u.test(value);
+}
+
+// 在窗格 ID 规则上再拒绝双向控制字符，与主线 workspace/tab 校验一致。
+function invalidWorkspaceToken(value) {
+  return invalidPaneId(value) || /[\u2028-\u202e\u2066-\u2069]/u.test(value);
+}
+
+// 对齐 validatePaneOptions：只有 native:true 接受窗格参数，且不提供 attach。
+function validateNativePaneOptions(args) {
+  if (args.native !== undefined && typeof args.native !== 'boolean') throw new Error('native must be a boolean');
+  const hasPaneField = ['pane', 'split', 'target', 'workspace', 'tab'].some(key => args[key] !== undefined);
+  if (args.native !== true) {
+    if (hasPaneField) throw new Error('pane options require native: true');
+    return false;
+  }
+  if (args.split !== undefined && !['right', 'down'].includes(args.split)) throw new Error('split must be right or down');
+  if (args.target !== undefined && invalidPaneId(args.target)) throw new Error('target requires a valid pane ID');
+  if ((args.split !== undefined || args.target !== undefined) && args.pane !== 'right') throw new Error('split and target require pane right');
+  if (!paneNames.has(args.pane)) throw new Error('native requires pane right, tern, tmux, or herdr');
+  if (args.pane === 'right') {
+    if (args.workspace !== undefined || args.tab !== undefined) throw new Error('workspace and tab require pane tern, tmux, or herdr');
+    return true;
+  }
+  for (const name of ['workspace', 'tab']) {
+    if (invalidWorkspaceToken(args[name])) throw new Error(`pane ${args.pane} requires a valid ${name}`);
+  }
+  return true;
+}
+
+// 从原生会话 ID 取出可恢复的原 ID。本模块只把它用于发现匹配，不发起恢复。
+function extractNativeResumeId(provider, id) {
+  if (provider === 'agy') {
+    const nativeMatch = /^agy:native-[1-9]\d{0,9}\.[0-9a-f]{16}-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.exec(id);
+    if (nativeMatch) return nativeMatch[1];
+    return /^agy:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.exec(id)?.[1];
+  }
+  if (provider === 'omp') {
+    if (id.startsWith('omp:pid-')) return undefined;
+    return /^omp:([^\s:]+)$/.exec(id)?.[1];
+  }
+  return undefined;
+}
+
 
 export function runPerchCli(args, { timeoutMs, env, signal, cwd, input, invocation = cliInvocation() }) {
   return new Promise((resolve, reject) => {
@@ -204,10 +312,24 @@ function debateCommand(args) {
   return { cliArgs, input: debatePayload(op, args.stdin) };
 }
 
-export function createMcpRuntime({ env = process.env, cwd = process.cwd(), runCli = runPerchCli } = {}) {
+export function createMcpRuntime({
+  env = process.env,
+  cwd = process.cwd(),
+  runCli = runPerchCli,
+  isTernLive = defaultIsTernBlockLive,
+  closePane = defaultClosePaneRef,
+  pollIntervalMs = 250,
+  discoverTimeoutMs = 40000,
+} = {}) {
   const runtimeCwd = cwd;
   const active = new Map();
   const owned = new Map();
+  // 本连接打开的原生窗格。关闭后保留条目以禁止重绑，不使用看板 ownedBoardRoots。
+  const ownedNative = new Map();
+  const rightPaneStack = [];
+  let nativeLaunchChain = Promise.resolve();
+  const discoverMs = Number.isSafeInteger(discoverTimeoutMs) && discoverTimeoutMs >= 0 && discoverTimeoutMs <= 120000 ? discoverTimeoutMs : 40000;
+  const pollMs = Number.isSafeInteger(pollIntervalMs) && pollIntervalMs > 0 && pollIntervalMs <= 5000 ? pollIntervalMs : 250;
   let starting = 0;
   let queryCount = 0, shuttingDown = false;
   // 关闭连接只中止尚未结束的查询，不关闭仍在运行的托管会话。
@@ -220,6 +342,260 @@ export function createMcpRuntime({ env = process.env, cwd = process.cwd(), runCl
     if (!session || session.closed) throw new Error('Session is not owned by this MCP connection or is closed');
     return session.identity;
   }
+  // 串行打开原生窗格，让后一个右侧窗格能堆到前一个已经入栈的块上。
+  async function withNativeLaunchLock(fn) {
+    const prev = nativeLaunchChain;
+    let release;
+    const gate = new Promise(resolveGate => { release = resolveGate; });
+    nativeLaunchChain = prev.then(() => gate);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+
+  // 从右栏栈顶找仍存活的 tern 块，并丢掉已经关闭的块。
+  async function findLiveRightStackTarget() {
+    for (let index = rightPaneStack.length - 1; index >= 0; index -= 1) {
+      const candidate = rightPaneStack[index];
+      if (await isTernLive(candidate.id)) return candidate.id;
+      rightPaneStack.splice(index, 1);
+    }
+    return undefined;
+  }
+
+  // 会话关闭后从右栏栈移除对应块，避免下次堆到已关闭窗格。
+  function removePaneFromStack(sessionId) {
+    for (let index = rightPaneStack.length - 1; index >= 0; index -= 1) {
+      if (rightPaneStack[index].sessionId === sessionId) rightPaneStack.splice(index, 1);
+    }
+  }
+
+  // 占用一个查询槽执行已经校验过的 CLI 参数。
+  async function runOwnedQuery(cliArgs, timeoutMs, signal) {
+    if (shuttingDown || signal?.aborted) throw Object.assign(new Error('Query cancelled'), { name: 'AbortError' });
+    if (queryCount >= MAX_QUERIES) throw new Error('Perch query concurrency limit reached');
+    queryCount++;
+    try {
+      return await runCli(cliArgs, { timeoutMs, env, signal, cwd: runtimeCwd });
+    } finally { queryCount--; }
+  }
+
+  // 读取提供方会话列表。列表失败时按空结果处理，交给发现超时决定是否关窗。
+  async function listProviderSessions(provider, signal) {
+    const result = await runOwnedQuery(['list', '--provider', provider, '--json'], 10000, signal);
+    if (result.code !== 0 || result.signal) return [];
+    try {
+      const parsed = JSON.parse(result.stdout);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch { return []; }
+  }
+
+  // 1. 只接受启动前不存在的可发送会话；2. 传入 resumeId 时按原 ID 匹配；3. 否则优先同一目录，超时返回空。
+  async function waitForNewNativeSession(provider, targetCwd, beforeIds, timeoutMs, resumeId, signal) {
+    const wantedCwd = canonicalDir(targetCwd);
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (signal?.aborted) throw Object.assign(new Error('Query cancelled'), { name: 'AbortError' });
+      const rows = await listProviderSessions(provider, signal);
+      const candidates = rows.filter(row => row?.kind === 'session' && row?.send === true && typeof row?.id === 'string' && !beforeIds.has(row.id));
+      if (resumeId) {
+        const matched = candidates.find(row => extractNativeResumeId(provider, row.id) === resumeId);
+        if (matched) return matched.id;
+      } else {
+        const matched = candidates.find(row => canonicalDir(row.cwd) === wantedCwd) ?? candidates[0];
+        if (matched) return matched.id;
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      await delay(Math.min(pollMs, remaining));
+    }
+    return undefined;
+  }
+
+  // 已关闭的原生 ID 仍留在表中，调用时拒绝，避免重新绑定。
+  function heldNative(id) {
+    validId(id);
+    const row = ownedNative.get(id);
+    if (!row || row.closed) throw new Error('Session is not owned by this MCP connection or is closed');
+    return row;
+  }
+
+  // 区分仍打开的托管身份和原生窗格。都没有或已关闭时拒绝。
+  function requireOwned(id) {
+    validId(id);
+    const managed = owned.get(id);
+    if (managed && !managed.closed) return 'managed';
+    const native = ownedNative.get(id);
+    if (native && !native.closed) return 'native';
+    throw new Error('Session is not owned by this MCP connection or is closed');
+  }
+
+  // 只接受 true、false 或 null 的发送回执，损坏输出不当作成功。
+  function deliveryReceipt(result) {
+    let data;
+    try { data = JSON.parse(result.stdout); } catch { return undefined; }
+    if (!result.signal && isObject(data) && [true, false, null].includes(data.accepted) && (data.accepted === true ? result.code === 0 : result.code === 1)) return data;
+    return undefined;
+  }
+
+  // 1. 先记下启动前的会话；2. 未指定目标的右侧窗格向下堆叠；3. 提示词只通过 --prompt 传给主线。
+  async function launchNativePane(spec) {
+    const { args, provider, roleCfg, sessionCwd, promptText, signal } = spec;
+    const beforeRows = await listProviderSessions(provider, signal);
+    const beforeIds = new Set(beforeRows.filter(row => row?.kind === 'session' && row?.send === true && typeof row?.id === 'string').map(row => row.id));
+    const stackTarget = args.pane === 'right' && args.target === undefined && args.split === undefined
+      ? await findLiveRightStackTarget() : undefined;
+    const cliArgs = ['start', provider, '--native', '--pane', args.pane, '--json', '--cwd', sessionCwd];
+    if (args.role !== undefined) cliArgs.push('--role', args.role);
+    if (args.model !== undefined) cliArgs.push('--model', args.model);
+    if (args.executable !== undefined) cliArgs.push('--executable', args.executable);
+    if (promptText !== undefined) cliArgs.push(`--prompt=${promptText}`);
+    if (stackTarget) cliArgs.push('--split', 'down', '--target', stackTarget);
+    else {
+      if (args.split !== undefined) cliArgs.push('--split', args.split);
+      if (args.target !== undefined) cliArgs.push('--target', args.target);
+    }
+    if (args.workspace !== undefined) cliArgs.push('--workspace', args.workspace);
+    if (args.tab !== undefined) cliArgs.push('--tab', args.tab);
+    const started = await runOwnedQuery(cliArgs, 45000, signal);
+    if (started.code !== 0 || started.signal) throw new Error(started.stderr.trim() || 'perch start --native failed');
+    let parsed;
+    try { parsed = JSON.parse(started.stdout); } catch { throw new Error('Invalid native startup response'); }
+    const paneRef = normalizePaneRef(parsed?.pane);
+    if (!paneRef) throw new Error('Invalid native startup response');
+    const keepPane = provider === 'agy' && args.prompt !== undefined;
+    let discoveredId;
+    try {
+      discoveredId = await waitForNewNativeSession(provider, sessionCwd, beforeIds, discoverMs, undefined, signal);
+    } catch (error) {
+      if (!keepPane) await closePane(paneRef);
+      throw error;
+    }
+    if (!discoveredId) {
+      if (keepPane) throw new Error(`Native ${provider} session did not register in time (${Math.round(discoverMs / 1000)}s). The prompt may already be running; pane ${JSON.stringify(paneRef)} was left open.`);
+      await closePane(paneRef);
+      throw new Error(`Native ${provider} pane opened, but no controllable session registered in time (${Math.round(discoverMs / 1000)}s). Orphan pane closed.`);
+    }
+    validId(discoveredId);
+    if (owned.has(discoveredId) || ownedNative.has(discoveredId)) {
+      await closePane(paneRef);
+      throw new Error('Native session ID is already owned; refusing rebind');
+    }
+    if (paneRef.backend === 'tern') rightPaneStack.push({ id: paneRef.id, sessionId: discoveredId });
+    ownedNative.set(discoveredId, { provider, pane: paneRef, cwd: sessionCwd, closed: false });
+    return { id: discoveredId, provider, mode: 'native', ...(roleCfg ? { role: roleCfg.name } : {}), pane: paneRef };
+  }
+
+  // 1. 解析角色和提示词；2. 原生启动不进入托管私有入口；3. 整段发现都放在窗格锁里。
+  async function startNative(args, signal) {
+    if (!args.provider && !args.role) throw new Error('provider or role is required');
+    for (const key of ['role', 'cwd', 'model', 'executable']) {
+      if (args[key] !== undefined && (typeof args[key] !== 'string' || !args[key].trim() || args[key].includes('\0'))) throw new Error(`${key} must be a non-empty string`);
+    }
+    const sessionCwd = typeof args.cwd !== 'string' ? runtimeCwd : isAbsolute(args.cwd) ? args.cwd : resolve(runtimeCwd, args.cwd);
+    let roleCfg;
+    let promptText;
+    if (typeof args.role === 'string' || args.prompt !== undefined) {
+      const config = loadPerchConfig({ cwd: sessionCwd, env });
+      roleCfg = typeof args.role === 'string' ? config.roles[args.role] : undefined;
+      if (typeof args.role === 'string' && !roleCfg) throw new Error(`Unknown role: ${args.role}`);
+      if (args.prompt !== undefined) {
+        if (typeof args.prompt !== 'string' || !args.prompt.trim() || args.prompt.includes('\0') || Buffer.byteLength(args.prompt) > 65536) throw new Error('prompt must be non-empty and at most 64 KiB without NUL');
+        promptText = buildWorkerPrompt(args.prompt, config, roleCfg, undefined);
+        if (!promptText.trim() || promptText.includes('\0')) throw new Error('prompt must be non-empty and at most 64 KiB without NUL');
+      }
+    }
+    const provider = args.provider ?? roleCfg?.provider;
+    if (!providers.has(provider)) throw new Error('Unsupported provider');
+    if (args.provider && roleCfg && args.provider !== roleCfg.provider) throw new Error(`Provider "${args.provider}" conflicts with role "${args.role}" provider "${roleCfg.provider}"`);
+    if (owned.size + ownedNative.size + starting >= 128) throw new Error('Managed session ownership limit reached');
+    if (shuttingDown || signal?.aborted) throw Object.assign(new Error('Query cancelled'), { name: 'AbortError' });
+    starting++;
+    try {
+      return await withNativeLaunchLock(() => launchNativePane({ args, provider, roleCfg, sessionCwd, promptText, signal }));
+    } finally { starting--; }
+  }
+
+  // 原生 AGY 的 steer 在进入 CLI 前拒绝；其他原生会话仍把 --steer 交给主线。
+  async function sendNative(args, signal) {
+    const row = heldNative(args.id);
+    if (typeof args.text !== 'string' || !args.text.trim() || args.text.includes('\0') || Buffer.byteLength(args.text) > 65536) throw new Error('text must be non-empty and at most 64 KiB without NUL');
+    if (args.steer !== undefined && typeof args.steer !== 'boolean') throw new Error('steer must be a boolean');
+    if (args.steer === true && row.provider === 'agy') throw new Error('--steer is supported only for OMP, Codex, Claude and managed AGY');
+    let result;
+    try {
+      result = await runOwnedQuery(['send', args.id, '--json', ...(args.steer ? ['--steer'] : []), '--', args.text], 45000, signal);
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      return { accepted: null };
+    }
+    return deliveryReceipt(result) ?? { accepted: null };
+  }
+
+  // 等待本连接的原生会话，不附带托管代际参数。
+  async function waitNative(args, signal) {
+    heldNative(args.id);
+    const seconds = waitSeconds(args.timeout);
+    const result = await runOwnedQuery(['wait', args.id, '--json', '--timeout', String(seconds)], seconds * 1000 + 15000, signal);
+    let data;
+    try { data = JSON.parse(result.stdout); } catch { /* 坏回执在下面拒绝 */ }
+    if (!result.signal && isObject(data) && data.id === args.id && Object.hasOwn(waitCodes, data.status) && waitCodes[data.status] === result.code) return data;
+    throw new Error(result.stderr.trim() || 'perch wait failed');
+  }
+
+  // 读取本连接原生会话的历史。已关闭 ID 不能改走公开历史。
+  async function historyNative(args, signal) {
+    heldNative(args.id);
+    if (args.limit !== undefined && (!Number.isSafeInteger(args.limit) || args.limit < 1 || args.limit > 500)) throw new Error('limit must be between 1 and 500');
+    if (args.all !== undefined && typeof args.all !== 'boolean') throw new Error('all must be a boolean');
+    if (args.all && args.limit !== undefined) throw new Error('all and limit cannot be combined');
+    const cliArgs = ['history', args.id, '--json', ...(args.all ? ['--all'] : args.limit !== undefined ? ['--limit', String(args.limit)] : [])];
+    const result = await runOwnedQuery(cliArgs, 30000, signal);
+    if (result.code !== 0 || result.signal) throw new Error(result.stderr.trim() || 'perch history failed');
+    const data = JSON.parse(result.stdout);
+    if (!Array.isArray(data)) throw new Error('Invalid Perch response');
+    return data;
+  }
+
+  // 1. 只打到本连接的原生窗格；2. key 不能和文本或 enter 同时使用；3. 参数对齐主线 input。
+  async function inputNative(args, signal) {
+    heldNative(args.id);
+    let cliArgs;
+    if (args.key !== undefined) {
+      if (typeof args.key !== 'string' || !supportedTerminalKeys.includes(args.key.toLowerCase())) throw new Error('key must be a supported terminal key');
+      if (args.text !== undefined || args.enter !== undefined) throw new Error('key cannot be combined with text or enter');
+      cliArgs = ['input', args.id, '--key', args.key.toLowerCase(), '--json'];
+    } else {
+      if (typeof args.text !== 'string' || !args.text || Buffer.byteLength(args.text) > 64 * 1024 || /[\x00-\x1f\x7f-\x9f\u2028\u2029]/u.test(args.text)) {
+        throw new Error('input requires nonempty single-line text without control characters (maximum 64 KiB)');
+      }
+      if (args.enter !== undefined && typeof args.enter !== 'boolean') throw new Error('enter must be a boolean');
+      cliArgs = ['input', args.id, '--json', ...(args.enter ? ['--enter'] : []), '--', args.text];
+    }
+    const result = await runOwnedQuery(cliArgs, 15000, signal);
+    const receipt = deliveryReceipt(result);
+    if (!receipt) throw new Error(result.stderr.trim() || 'perch input failed');
+    return receipt;
+  }
+
+  // 1. 先关闭会话；2. 再关闭窗格；3. 至少一项成功才记下关闭并禁止重绑。
+  async function closeNative(args, signal) {
+    const row = heldNative(args.id);
+    const result = await runOwnedQuery(['close', args.id, '--json'], 30000, signal);
+    let data;
+    try { data = JSON.parse(result.stdout); } catch { /* 会话回执损坏时仍尝试关窗格 */ }
+    const sessionClosed = !result.signal && result.code === 0 && data?.id === args.id && data.closed === true;
+    const paneClosed = await closePane(row.pane);
+    if (!sessionClosed && paneClosed !== true) throw new Error(result.stderr.trim() || 'perch close failed');
+    removePaneFromStack(args.id);
+    row.closed = true;
+    row.pane = undefined;
+    return { id: args.id, closed: true };
+  }
+
 
   // 1. 按启动目录加载角色配置并组装提示词；2. 用既有 send 参数投递；3. 取消、超限或传输不确定时只返回回执，不关闭已启动会话。
   async function deliverStartPrompt(identity, args, signal) {
@@ -249,7 +625,8 @@ export function createMcpRuntime({ env = process.env, cwd = process.cwd(), runCl
         if (args[key] !== undefined && (typeof args[key] !== 'string' || !args[key].trim() || args[key].includes('\0'))) throw new Error(`${key} must be a non-empty string`);
       }
       if (args.prompt !== undefined && (typeof args.prompt !== 'string' || !args.prompt.trim() || args.prompt.includes('\0') || Buffer.byteLength(args.prompt) > 65536)) throw new Error('prompt must be non-empty and at most 64 KiB without NUL');
-      if (owned.size + starting >= 128) throw new Error('Managed session ownership limit reached');
+      if (args.native === true || ['pane', 'split', 'target', 'workspace', 'tab'].some(key => args[key] !== undefined)) throw new Error('pane options require native: true');
+      if (owned.size + ownedNative.size + starting >= 128) throw new Error('Managed session ownership limit reached');
       identity = null;
       cliArgs = ['start', ...(args.provider ? [args.provider] : []), '--json'];
       for (const key of ['role', 'cwd', 'model', 'executable']) if (args[key] !== undefined) cliArgs.push(`--${key}=${args[key]}`);
@@ -311,9 +688,13 @@ export function createMcpRuntime({ env = process.env, cwd = process.cwd(), runCl
   async function waitAll(args, signal) {
     const seconds = waitSeconds(args.timeout);
     if (!Array.isArray(args.ids) || !args.ids.length || args.ids.length > MAX_QUERIES || new Set(args.ids).size !== args.ids.length) throw new Error('ids must contain 1 to 8 unique owned session IDs');
-    args.ids.forEach(held);
-    return Promise.all(args.ids.map(async id => {
-      try { return await managedTool('perch_wait', { id, timeout: seconds }, signal); }
+    const kinds = args.ids.map(id => ({ id, kind: requireOwned(id) }));
+    return Promise.all(kinds.map(async ({ id, kind }) => {
+      try {
+        return kind === 'native'
+          ? await waitNative({ id, timeout: seconds }, signal)
+          : await managedTool('perch_wait', { id, timeout: seconds }, signal);
+      }
       catch (error) {
         const aborted = signal?.aborted || shuttingDown || error?.name === 'AbortError';
         return { id, status: aborted ? 'interrupted' : 'failed', error: error instanceof Error ? error.message : String(error) };
@@ -345,7 +726,16 @@ export function createMcpRuntime({ env = process.env, cwd = process.cwd(), runCl
     if (Object.keys(args).some(key => !Object.hasOwn(tool.inputSchema.properties, key))) throw new Error('Unsupported tool argument');
     if (name === 'perch_wait_all') return waitAll(args, signal);
     if (name === 'perch_debate') return runDebate(args, signal);
-    if (['perch_start', 'perch_send', 'perch_wait', 'perch_close'].includes(name)) return managedTool(name, args, signal);
+    if (name === 'perch_input') return inputNative(args, signal);
+    if (name === 'perch_start') return validateNativePaneOptions(args) ? startNative(args, signal) : managedTool(name, args, signal);
+    if (['perch_send', 'perch_wait', 'perch_close'].includes(name)) {
+      if (typeof args.id === 'string' && ownedNative.has(args.id) && !(owned.get(args.id) && !owned.get(args.id).closed)) {
+        if (name === 'perch_send') return sendNative(args, signal);
+        if (name === 'perch_wait') return waitNative(args, signal);
+        return closeNative(args, signal);
+      }
+      return managedTool(name, args, signal);
+    }
     let cliArgs, timeoutMs;
     if (name === 'perch_roles') {
       if (args.cwd !== undefined && (typeof args.cwd !== 'string' || !args.cwd || args.cwd.includes('\0'))) throw new Error('cwd must be a non-empty path');
@@ -360,6 +750,7 @@ export function createMcpRuntime({ env = process.env, cwd = process.cwd(), runCl
       if (args.limit !== undefined && (!Number.isSafeInteger(args.limit) || args.limit < 1 || args.limit > 500)) throw new Error('limit must be between 1 and 500');
       if (args.all !== undefined && typeof args.all !== 'boolean') throw new Error('all must be a boolean');
       if (args.all && args.limit !== undefined) throw new Error('all and limit cannot be combined');
+      if (ownedNative.has(args.id)) return historyNative(args, signal);
       if (owned.has(args.id)) return managedTool(name, args, signal);
       cliArgs = ['history', args.id, '--json', ...(args.all ? ['--all'] : args.limit !== undefined ? ['--limit', String(args.limit)] : [])];
       timeoutMs = 30000;

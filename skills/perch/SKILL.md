@@ -42,3 +42,12 @@ Actor and viewer strings are self-reported, not authenticated identities.
 ## Other tools
 
 `perch_list` lists local sessions. `perch_history` reads history for an `id`, with optional `limit` or `all`.
+
+## Native pane
+
+`perch_start` accepts `native: true` together with `pane` (`right`, `tern`, `tmux`, or `herdr`). Use `split` and `target` only when `pane` is `right`. `tern`, `tmux`, and `herdr` also need `workspace` and `tab`.
+
+`perch_input` accepts an owned native id and either `text` with optional `enter`, or `key` alone.
+
+`perch_close` closes that owned pane. The id cannot be reused on this connection. `steer: true` is rejected for native AGY.
+

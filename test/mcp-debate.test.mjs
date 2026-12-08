@@ -10,7 +10,7 @@ const cli = fileURLToPath(new URL('../cli.mjs', import.meta.url));
 const ok = value => ({ code: 0, signal: null, stdout: JSON.stringify(value), stderr: '' });
 const call = (id, args) => ({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'perch_debate', arguments: args } });
 const text = result => JSON.parse(result.result.content[0].text);
-const toolNames = ['perch_roles', 'perch_list', 'perch_history', 'perch_start', 'perch_send', 'perch_wait', 'perch_wait_all', 'perch_close', 'perch_debate'];
+const toolNames = ['perch_roles', 'perch_list', 'perch_history', 'perch_start', 'perch_send', 'perch_input', 'perch_wait', 'perch_wait_all', 'perch_close', 'perch_debate'];
 
 async function fixture(t) {
   const root = await mkdtemp(join(tmpdir(), 'perch-mcp-debate-'));
