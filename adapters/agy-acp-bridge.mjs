@@ -46,7 +46,8 @@ const handoff = bridgeHandoff(() => {
 });
 
 function terminateUnclaimedGroup() {
-  if (!handoff.requiresAck || !handoff.proposed || !handoff.cancelled || handoff.claimed || !child?.pid || !privateStartupGroup()) return;
+  // 提议前只处理实际 IPC 断连；普通错误退出不能抢走 ready:false 诊断。
+  if (!handoff.requiresAck || !(handoff.proposed || handoff.disconnected) || !handoff.cancelled || handoff.claimed || !child?.pid || !privateStartupGroup()) return;
   try { process.kill(-process.pid, 'SIGKILL'); }
   catch { process.stderr.write('Could not terminate AGY startup process group\n'); }
 }
@@ -437,7 +438,7 @@ function shutdown(graceful = false, reason, requester) {
       childStopped = true;
     } finally {
       // 先关闭监听并完成持久化身份清理，再结束未接管的进程组。
-      if (serverClosed && !requester && handoff.requiresAck && handoff.proposed) await serverClosed;
+      if (serverClosed && !requester && handoff.requiresAck && (handoff.proposed || handoff.disconnected)) await serverClosed;
       try {
         const info = bound && await entry(socket);
         if (info && info.dev === bound.dev && info.ino === bound.ino) await unlink(socket);

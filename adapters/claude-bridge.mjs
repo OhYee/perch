@@ -292,7 +292,7 @@ async function main() {
   };
   terminateUnclaimedGroup = () => {
     // 监听器关闭后才结束进程组，避免遗留 socket 或影响已接管的会话。
-    if (!handoff?.requiresAck || !handoff.proposed || !handoff.cancelled || handoff.claimed || !child.pid || !(serverClosed || listenFailed) || !privateStartupGroup()) return;
+    if (!handoff?.requiresAck || !(handoff.proposed || handoff.disconnected) || !handoff.cancelled || handoff.claimed || !child.pid || !(serverClosed || listenFailed) || !privateStartupGroup()) return;
     try { process.kill(-process.pid, 'SIGKILL'); }
     catch { process.stderr.write('Could not terminate Claude startup process group\n'); }
   };
