@@ -22,7 +22,7 @@ async function inlineFixture(t, maxConcurrent = 0) {
 const fs = require('node:fs');
 const a = process.argv.slice(2);
 if (a[0] === 'list') console.log('[]');
-else if (a[0] === 'send') { console.error('Session is closed'); process.exit(1); }
+else if (a[0] === 'send') { console.log(JSON.stringify({accepted:false})); console.error('Session is closed'); process.exit(1); }
 else if (a[0] === 'start') {
   if (a[2] && !a[2].startsWith('--')) fs.writeFileSync(${JSON.stringify(promptPath)}, fs.readFileSync(a[2].split(':').pop()));
   if (fs.existsSync(${JSON.stringify(fail)})) { console.error('start failed'); process.exit(1); }
@@ -59,7 +59,7 @@ else if (a[0] === 'start') {
       socket.on('error', reject);
     });
   };
-  return { call, item, store, fail, shutdown, snapshotGrant,
+  return { call, item, store, fail, shutdown, snapshotGrant, promptPath,
     wasClosed: () => readFile(closed, 'utf8').then(() => true, () => false),
     start: item => call({ op: 'start', provider: 'agy', native: true, prompt: 'work', name: 'inline', notify: false,
       ...(item ? { item, boardRole: 'execute' } : {}) }) };
@@ -89,6 +89,7 @@ test('unregistered native AGY keeps its board grant while failed launch revokes 
 test('native AGY auto-resume timeout keeps pane given inline work', async t => {
   const f = await inlineFixture(t);
   await assert.rejects(f.call({ op: 'send', id: 'agy:native-123.0123456789abcdef-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', text: 'work' }), /pane|session/i);
+  assert.match(await readFile(f.promptPath, 'utf8'), /work/);
   assert.equal(await f.wasClosed(), false);
 });
 
