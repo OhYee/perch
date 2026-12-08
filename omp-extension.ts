@@ -2397,7 +2397,13 @@ export default function (pi: ExtensionAPI) {
             if (!started?.id) throw new Error('perch start did not return a session ID');
             if (operation) operation.id = started.id;
             if (stopping || epoch !== sessionEpoch) {
-              await runPerchCli(['close', started.id, '--json'], { timeoutMs: 3000 }).catch(() => {});
+              // 迟到启动也必须保留未确认关闭的名额，避免新主控再次超配。
+              uncertainCloses.add(started.id);
+              try {
+                const cleanup = await runPerchCli(['close', started.id, '--json'], { timeoutMs: 3000 });
+                const receipt = parseJson(cleanup.stdout) as { id?: string; closed?: boolean } | undefined;
+                if (cleanup.code === 0 && receipt?.id === started.id && receipt.closed === true) uncertainCloses.delete(started.id);
+              } catch {}
               checkOperation(operation);
             }
             const boundItem = commitBoardReservation(started.id);
