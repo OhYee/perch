@@ -66,7 +66,7 @@ export type DiscussionTarget = {
 };
 
 
-type SpawnRow = { token: string; item: string; role: Role; state: SpawnStatus['state']; worker: string | null; error: string | null };
+type SpawnRow = { token: string; item: string; role: Role; state: SpawnStatus['state']; worker: string | null; error: string | null; director: string | null };
 
 type ItemRow = Omit<Item, 'history'>;
 type DecisionRow = Omit<Decision, 'items' | 'read' | 'history'> & { items_json: string; read: number };
@@ -201,6 +201,13 @@ export class BoardStore {
       .some(column => column.name === 'parentId');
     if (!hasParentId()) this.db.transaction(() => {
       if (!hasParentId()) this.db.exec('ALTER TABLE items ADD COLUMN parentId TEXT REFERENCES items(id)');
+    }).immediate();
+    // 旧记录缺少实例证据，保持 NULL，不能按全表推断已经退出。
+    const hasDirector = (table: string) => (this.db.query(`PRAGMA table_info(${table})`).all() as { name: string }[])
+      .some(column => column.name === 'director');
+    if (!hasDirector('spawns') || !hasDirector('bindings')) this.db.transaction(() => {
+      if (!hasDirector('spawns')) this.db.exec('ALTER TABLE spawns ADD COLUMN director TEXT');
+      if (!hasDirector('bindings')) this.db.exec('ALTER TABLE bindings ADD COLUMN director TEXT');
     }).immediate();
   }
 
@@ -413,7 +420,7 @@ export class BoardStore {
     }).immediate();
   }
 
-  beginAutomaticSpawn(token: string, title: string, prompt: string): void {
+  beginAutomaticSpawn(token: string, title: string, prompt: string, director?: string): void {
     required(token, 'spawn token');
     required(title, 'title');
     required(prompt, 'prompt');
@@ -421,7 +428,7 @@ export class BoardStore {
       const id = `w-${crypto.randomUUID()}`;
       this.db.query("INSERT INTO items(id,title,description,criteria,state,owner,reviewer,attempt,priority,source) VALUES(?,?,?,'','unassigned',NULL,NULL,0,0,?)")
         .run(id, shortItemTitle(title), prompt, `vibe-spawn:${token}`);
-      this.db.query("INSERT INTO spawns(token,item,role,state) VALUES(?,?,'execute','pending')").run(token, id);
+      this.db.query("INSERT INTO spawns(token,item,role,state,director) VALUES(?,?,'execute','pending',?)").run(token, id, director ?? null);
       this.db.query('INSERT INTO automatic_spawns(token) VALUES(?)').run(token);
       this.record('item', id, 'main', 'Created from a Vibe dispatch; acceptance criteria were not supplied.', 'create', 0);
     }).immediate();
@@ -436,7 +443,7 @@ export class BoardStore {
     return true;
   }
 
-  beginSpawn(token: string, item: string, role: Role): void {
+  beginSpawn(token: string, item: string, role: Role, director?: string): void {
     required(token, 'spawn token');
     if (role !== 'execute' && role !== 'review') throw new Error('role must be execute or review');
     this.db.transaction(() => {
@@ -445,7 +452,7 @@ export class BoardStore {
       if (role === 'review' && work.state !== 'awaiting_review') throw new Error('item is not awaiting review');
       this.requireNoPendingSpawn(work.id);
       if (this.db.query('SELECT 1 FROM spawns WHERE token = ?').get(token)) throw new Error('spawn token already exists');
-      this.db.query("INSERT INTO spawns(token,item,role,state) VALUES(?,?,?,'pending')").run(token, work.id, role);
+      this.db.query("INSERT INTO spawns(token,item,role,state,director) VALUES(?,?,?,'pending',?)").run(token, work.id, role, director ?? null);
     }).immediate();
   }
 
@@ -459,11 +466,13 @@ export class BoardStore {
       if (spawn.state === 'committed' && spawn.worker === worker) return;
       if (spawn.state !== 'pending') throw new Error('spawn reservation is not pending');
       this.applyCommand({ kind: 'main', id: 'main' }, { op: 'assign', item: spawn.item, worker, role: spawn.role }, token);
+      this.db.query('UPDATE bindings SET director = ? WHERE worker = ? AND item = ? AND role = ?')
+        .run(spawn.director, worker, spawn.item, spawn.role);
       this.db.query("UPDATE spawns SET state = 'committed', worker = ? WHERE token = ?").run(worker, token);
     }).immediate();
   }
 
-  rebindWorker(oldWorker: string, newWorker: string): string | undefined {
+  rebindWorker(oldWorker: string, newWorker: string, director?: string): string | undefined {
     required(oldWorker, 'old worker');
     required(newWorker, 'new worker');
     if (newWorker === 'main' || newWorker === 'user') return undefined;
@@ -480,6 +489,7 @@ export class BoardStore {
         try {
           this.requireNoPendingSpawn(item.id);
           this.applyCommand({ kind: 'main', id: 'main' }, { op: 'assign', item: item.id, worker: newWorker, role: 'execute' });
+          this.db.query('UPDATE bindings SET director = ? WHERE worker = ?').run(director ?? null, newWorker);
           return item.id;
         } catch {
           return undefined;
@@ -489,6 +499,7 @@ export class BoardStore {
         try {
           this.requireNoPendingSpawn(item.id);
           this.applyCommand({ kind: 'main', id: 'main' }, { op: 'assign', item: item.id, worker: newWorker, role: 'review' });
+          this.db.query('UPDATE bindings SET director = ? WHERE worker = ?').run(director ?? null, newWorker);
           return item.id;
         } catch {
           return undefined;
@@ -499,7 +510,10 @@ export class BoardStore {
       const activeMatch = (binding.role === 'execute' && item.state === 'working' && item.owner === oldWorker) ||
         (binding.role === 'review' && item.state === 'reviewing' && item.reviewer === oldWorker);
       if (!activeMatch) return undefined;
-      if (newWorker === oldWorker) return item.id;
+      if (newWorker === oldWorker) {
+        this.db.query('UPDATE bindings SET director = ? WHERE worker = ?').run(director ?? null, newWorker);
+        return item.id;
+      }
 
       if (binding.role === 'execute') {
         this.db.query('UPDATE items SET owner = ? WHERE id = ?').run(newWorker, item.id);
@@ -507,8 +521,8 @@ export class BoardStore {
         this.db.query('UPDATE items SET reviewer = ? WHERE id = ?').run(newWorker, item.id);
       }
       this.db.query(
-        "INSERT INTO bindings(worker,item,role,attempt,initial_attempt) VALUES(?,?,?,?,?) ON CONFLICT(worker) WHERE worker NOT IN ('main', 'user') DO UPDATE SET item=excluded.item, role=excluded.role, attempt=excluded.attempt",
-      ).run(newWorker, item.id, binding.role, item.attempt, item.attempt);
+        "INSERT INTO bindings(worker,item,role,attempt,initial_attempt,director) VALUES(?,?,?,?,?,?) ON CONFLICT(worker) WHERE worker NOT IN ('main', 'user') DO UPDATE SET item=excluded.item, role=excluded.role, attempt=excluded.attempt, director=excluded.director",
+      ).run(newWorker, item.id, binding.role, item.attempt, item.attempt, director ?? null);
       this.record('item', item.id, 'main', `Worker ${oldWorker} resumed as ${newWorker}.`, 'assign', item.attempt);
       return item.id;
     }).immediate();
@@ -540,6 +554,36 @@ export class BoardStore {
         this.record('item', item.id, 'main', `Spawn failed: ${reason}`, 'spawn_failed', item.attempt);
       }
       return pending.length;
+    }).immediate();
+  }
+
+  /** 只列出持久记录携带的实例；NULL 旧记录不参与恢复。 */
+  directors(): string[] {
+    return (this.db.query(`SELECT director FROM spawns WHERE director IS NOT NULL AND state = 'pending'
+      UNION SELECT director FROM bindings WHERE director IS NOT NULL`).all() as { director: string }[])
+      .map(row => row.director);
+  }
+
+  /** 1. 按实例释放预留；2. 在同一写事务中核对任务、角色和代际再释放绑定。 */
+  recoverDirector(director: string, reason: string, releaseBindings = true): void {
+    required(director, 'director');
+    required(reason, 'reason');
+    this.db.transaction(() => {
+      const pending = this.db.query("SELECT token FROM spawns WHERE director = ? AND state = 'pending'")
+        .all(director) as { token: string }[];
+      for (const spawn of pending) this.failSpawn(spawn.token, reason);
+      if (!releaseBindings) return;
+      const bindings = this.db.query('SELECT worker, item, role, attempt FROM bindings WHERE director = ?')
+        .all(director) as (WorkerBinding & { worker: string })[];
+      for (const binding of bindings) {
+        const item = this.item(binding.item);
+        if (item.attempt !== binding.attempt) continue;
+        const active = binding.role === 'execute'
+          ? item.state === 'working' && item.owner === binding.worker
+          : item.state === 'reviewing' && item.reviewer === binding.worker;
+        if (active) this.releaseWorker(binding.worker, reason);
+      }
+      this.db.query('UPDATE bindings SET director = NULL WHERE director = ?').run(director);
     }).immediate();
   }
 

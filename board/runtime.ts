@@ -118,6 +118,16 @@ export function promptSpawnToken(prompt: string): string | undefined {
 }
 export function newSpawnToken(): string { return randomUUID(); }
 
+/** 仅 ESRCH 证明实例进程已退出；PID 复用、权限错误和旧格式都保守保留。 */
+export function directorHasExited(instance: string): boolean {
+  const match = /^([1-9]\d*)-[0-9a-f]{32}\.sock$/.exec(instance);
+  if (!match) return false;
+  const pid = Number(match[1]);
+  if (!Number.isSafeInteger(pid) || pid > 2147483647) return false;
+  try { process.kill(pid, 0); return false; }
+  catch (error) { return (error as NodeJS.ErrnoException).code === 'ESRCH'; }
+}
+
 export async function awaitSpawn(root: string, token: string, worker: string, timeoutMs = 20_000): Promise<void> {
   const path = boardPath(root);
   if (!existsSync(path)) throw new Error('Board spawn reservation is unavailable.');
