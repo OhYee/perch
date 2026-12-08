@@ -42,6 +42,7 @@ const hook = event => api.recordNativeHook({
 try {
   if (ACTION === 'init') await hook('SessionStart');
   else if (ACTION === 'recover') { await hook('PreInvocation'); await hook('Stop'); }
+  else if (ACTION === 'stop') await hook('Stop');
   else {
     const [session] = await api.listNative();
     if (!session || session._agy !== 'native') throw Error('synthetic native session unavailable');
@@ -217,4 +218,46 @@ test('a foreground change after text refuses Enter and reports deliveryUnknown',
   assert.equal(result.ok, false);
   assert.equal(result.unknown, true);
   assert.deepEqual(await f.commands(), [['text', 'partial message']]);
+});
+
+test('terminal acknowledgement and Stop alone cannot release a submitted reservation', { timeout: 15000 }, async t => {
+  const f = await fixture(t);
+  assert.deepEqual(await f.run('send', 'unconfirmed turn').done, { ok: true });
+  assert.deepEqual(await f.run('stop').done, { ok: true });
+  for (const action of ['send', 'input', 'key']) {
+    const result = await f.run(action, 'must remain blocked').done;
+    assert.equal(result.ok, false);
+    assert.equal(result.unknown, true);
+  }
+  assert.deepEqual(await f.commands(), [['text', 'unconfirmed turn'], ['keys', 'Enter']]);
+  assert.deepEqual(await f.run('recover').done, { ok: true });
+  assert.deepEqual(await f.run('input', 'editable again').done, { ok: true });
+  assert.deepEqual(await f.run('input', ' next edit').done, { ok: true });
+  assert.deepEqual((await f.commands()).slice(2), [['text', 'editable again'], ['text', ' next edit']]);
+});
+
+test('a known pre-write refusal releases its reservation for a later verified attempt', { timeout: 15000 }, async t => {
+  const f = await fixture(t, { changeAt: 2 });
+  const refused = await f.run('send', 'not delivered').done;
+  assert.equal(refused.ok, false);
+  assert.equal(refused.unknown, false);
+  assert.deepEqual(await f.commands(), []);
+  await writeFile(f.paths.count, '-100');
+  assert.deepEqual(await f.run('send', 'verified retry').done, { ok: true });
+  assert.deepEqual(await f.commands(), [['text', 'verified retry'], ['keys', 'Enter']]);
+});
+
+test('a killed input process also leaves a reservation that blocks send', { timeout: 15000 }, async t => {
+  const f = await fixture(t, { gatedText: 'unfinished edit' });
+  const input = f.run('input', 'unfinished edit');
+  await waitForFile(f.paths.arrived);
+  const concurrent = await f.run('send', 'concurrent send').done;
+  assert.equal(concurrent.ok, false);
+  input.child.kill('SIGKILL');
+  assert.equal((await input.done).signal, 'SIGKILL');
+  await writeFile(f.paths.release, 'release');
+  const later = await f.run('send', 'later send').done;
+  assert.equal(later.ok, false);
+  assert.equal(later.unknown, true);
+  assert.deepEqual(await f.commands(), [['text', 'unfinished edit']]);
 });
