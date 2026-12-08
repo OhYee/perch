@@ -9,7 +9,7 @@ import { promisify } from 'node:util';
 import type { ExtensionAPI, ExtensionContext } from '@oh-my-pi/pi-coding-agent';
 import { systemLanguage } from './locale.mjs';
 import { translateDiagnostic } from './diagnostics.mjs';
-import { loadPerchConfig, renderPerchSystemPromptWithWarnings, renderRolesTable, type PerchModeConfig, type PerchRoleConfig } from './perch-config.ts';
+import { loadPerchConfig, renderPerchSystemPromptWithWarnings, renderRolesTable, buildWorkerPrompt, type PerchModeConfig, type PerchRoleConfig } from './perch-config.ts';
 import { BoardStore, type Command, type ReceiptNotice } from './board/store.ts';
 import { createBoardBridge } from './board/bridge.ts';
 import { DiscussionFailure, summarizeDiscussion, type DiscussionModelContext } from './board/discussion.ts';
@@ -407,28 +407,6 @@ function buildBoardWorkerGuide(commandLine: string, socket: string, token: strin
     ...ops,
     'Use it at real milestones and before handoff, not for routine steps. Your final reply is recorded automatically but never submits or approves.',
   ].join('\n');
-}
-
-function buildWorkerPrompt(
-  rawPrompt: string,
-  config: PerchModeConfig,
-  roleCfg: PerchRoleConfig | undefined,
-  boardContext: string | undefined,
-): string {
-  const parts: string[] = [];
-  if (config.workerPromptPrefix && !rawPrompt.includes(config.workerPromptPrefix.slice(0, 24))) {
-    parts.push(config.workerPromptPrefix);
-  }
-  if (roleCfg) {
-    const roleHints: string[] = [];
-    if (roleCfg.promptPrefix) roleHints.push(roleCfg.promptPrefix);
-    if (roleCfg.write === false) roleHints.push('只读边界：本轮禁止修改源码、配置文件或执行提交/推送。');
-    if (roleCfg.constraints) roleHints.push(`角色约束：${roleCfg.constraints}`);
-    if (roleHints.length) parts.push(`[Role: ${roleCfg.name}${roleCfg.label ? ` / ${roleCfg.label}` : ''}]\n${roleHints.join('\n')}`);
-  }
-  if (boardContext) parts.push(boardContext);
-  parts.push(rawPrompt);
-  return parts.join('\n\n');
 }
 
 function formatNotification(

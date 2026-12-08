@@ -5,6 +5,7 @@ import {
   renderRolesTable as renderRolesTableImpl,
   renderPerchSystemPromptWithWarnings as renderPerchSystemPromptWithWarningsImpl,
   renderPerchSystemPrompt as renderPerchSystemPromptImpl,
+  buildWorkerPrompt as buildWorkerPromptImpl,
 } from './perch-config.mjs';
 export { parseYaml, resolveOmpAgentDir } from './perch-config.mjs';
 
@@ -70,6 +71,12 @@ export type PerchModeConfig = {
 export const DEFAULT_ALLOW_TOOLS: readonly string[] = defaultAllowTools;
 export const resolveModelAlias: (model: string | undefined, modelRoles: Record<string, string>) => string | undefined = resolveAlias;
 export const loadPerchConfig: (options?: { cwd?: string; env?: NodeJS.ProcessEnv }) => PerchModeConfig = loadConfig;
+export const buildWorkerPrompt: (
+  rawPrompt: string,
+  config: PerchModeConfig,
+  roleCfg: PerchRoleConfig | undefined,
+  boardContext: string | undefined,
+) => string = buildWorkerPromptImpl;
 
 export function renderRolesTable(roles: Record<string, PerchRoleConfig>): string {
   return renderRolesTableImpl(roles);

@@ -174,8 +174,10 @@ test('MCP wait_all returns every result without stopping a sibling that is still
   });
   const a = await rt.callTool('perch_start', { provider: 'codex' });
   const b = await rt.callTool('perch_start', { provider: 'codex' });
-  const pending = rt.callTool('perch_wait_all', { ids: [a.id, b.id], timeout: 5 });
+  const controller = new AbortController();
+  const pending = rt.callTool('perch_wait_all', { ids: [a.id, b.id], timeout: 5 }, controller.signal);
   await entered;
+  assert.equal(controller.signal.aborted, false);
   assert.equal(invocations.some(args => args[2] === 'close'), false);
   release();
   assert.deepEqual(await pending, [
