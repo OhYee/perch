@@ -405,10 +405,11 @@ export class BoardStore {
     }).deferred();
   }
 
-  releaseWorker(worker: string, reason: string): boolean {
+  releaseWorker(worker: string, reason: string, director?: string): boolean {
     required(worker, 'worker');
     required(reason, 'reason');
     return this.db.transaction(() => {
+      if (director !== undefined && !this.db.query('SELECT 1 FROM bindings WHERE worker = ? AND director = ?').get(worker, director)) return false;
       const binding = this.bindingForWorker(worker);
       if (!binding) return false;
       const item = this.item(binding.item);

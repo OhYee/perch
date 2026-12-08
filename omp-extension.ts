@@ -685,7 +685,7 @@ export default function (pi: ExtensionAPI) {
   }
 
   // 退出前的归属已经与预留/绑定一起持久化，数据库暂不可写时无需另写清理日志。
-  function recoverBoard(root: string | undefined, reason: string, own?: 'pending' | 'all') {
+  function recoverBoard(root: string | undefined, reason: string, own?: 'pending' | 'all', context = current) {
     if (root?.endsWith('.jsonl')) {
       try {
         withBoard(root, store => {
@@ -695,7 +695,7 @@ export default function (pi: ExtensionAPI) {
           }
         }, false);
       } catch (error) {
-        current?.ui?.notify?.(`Board recovery deferred: ${String(error)}`, 'warning');
+        context?.ui?.notify?.(`Board recovery deferred: ${String(error)}`, 'warning');
       }
     }
   }
@@ -1506,7 +1506,7 @@ export default function (pi: ExtensionAPI) {
     if (task) retireTask(task);
     if (task?.boardRoot) {
       try {
-        withBoard(task.boardRoot, store => store.releaseWorker(id, 'Perch worker closed.'), false);
+        withBoard(task.boardRoot, store => store.releaseWorker(id, 'Perch worker closed.', name), false);
       } catch {}
     }
     updatePerchUi();
@@ -2847,7 +2847,7 @@ export default function (pi: ExtensionAPI) {
       }, 1000);
     } else if (!isManagedWorker) {
       mainRoot = safeSessionFile(ctx);
-      recoverBoard(mainRoot, 'Session restarted before spawn completed.');
+      recoverBoard(mainRoot, 'Session restarted before spawn completed.', undefined, ctx);
       unsubscribeRegistry?.();
       const reg = anyPi.pi?.AgentRegistry?.global?.();
       if (reg && typeof reg.onChange === 'function') {
@@ -2987,8 +2987,8 @@ export default function (pi: ExtensionAPI) {
     if (!isSubAgent(ctx) && !isManagedWorker) {
       receiptContext = undefined;
       mainRoot = safeSessionFile(ctx);
-      recoverBoard((event as { previousSessionFile?: string })?.previousSessionFile, 'Session switched before spawn completed.', 'pending');
-      recoverBoard(mainRoot, 'Session resumed before spawn completed.');
+      recoverBoard((event as { previousSessionFile?: string })?.previousSessionFile, 'Session switched before spawn completed.', 'pending', ctx);
+      recoverBoard(mainRoot, 'Session resumed before spawn completed.', undefined, ctx);
       const config = loadPerchConfig({ cwd: ctx.cwd });
       perchModeEnabled = restorePerchModeFromBranch(ctx, config);
       await syncPerchTools(ctx, config);
@@ -3016,7 +3016,7 @@ export default function (pi: ExtensionAPI) {
     closeWeb();
     unsubscribeRegistry?.();
     unsubscribeRegistry = undefined;
-    for (const root of ownedBoardRoots) recoverBoard(root, 'Director session shut down.', 'all');
+    for (const root of ownedBoardRoots) recoverBoard(root, 'Director session shut down.', 'all', ctx);
     ownedBoardRoots.clear();
 
     const toClose = [...ownedSessions];

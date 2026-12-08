@@ -6,6 +6,7 @@ import { chmod, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { BoardStore } from '../board/store.ts';
+import { directorHasExited } from '../board/runtime.ts';
 
 // 每个主控在独立进程加载真实扩展；所有提供方、窗格和会话都是临时合成资源。
 const director = `
@@ -152,4 +153,42 @@ test('recovery preserves live director and legacy reservations but releases dead
   assert.doesNotThrow(() => f.store(s => s.beginSpawn('recovered-token', own, 'execute')));
   assert.throws(() => f.store(s => s.beginSpawn('must-not-steal-live', live, 'execute')), /pending/);
   assert.equal(f.store(s => s.getSpawn('legacy-token').state), 'pending', 'unowned legacy records are not evidence of a dead director');
+});
+
+test('instance recovery cannot release rebound workers, later attempts or another live director', async t => {
+  const f = await fixture(t);
+  const a = f.item('rebound'), b = f.item('later attempt'), c = f.item('live binding');
+  const old = '100-11111111111111111111111111111111.sock';
+  const live = '200-22222222222222222222222222222222.sock';
+  f.store(s => {
+    s.beginSpawn('a', a, 'execute', old);
+    s.commitSpawn('a', 'old-a');
+    s.beginSpawn('b', b, 'execute', old);
+    s.commitSpawn('b', 'old-b');
+    s.beginSpawn('c', c, 'execute', live);
+    s.commitSpawn('c', 'live-c');
+    s.rebindWorker('old-a', 'new-a', live);
+    s.rebindWorker('new-a', 'old-a', live); // 同 ID 回归也必须属于新实例。
+    assert.equal(s.releaseWorker('old-a', 'stale close', old), false);
+    s.releaseWorker('old-b', 'handoff');
+    s.rebindWorker('old-b', 'new-b', live);
+    const before = s.snapshot();
+    assert.equal(before.items.find(i => i.id === b).attempt, 2);
+    s.recoverDirector(old, 'old director exited');
+    s.recoverDirector(old, 'old director exited');
+    assert.deepEqual(s.snapshot(), before);
+    s.recoverDirector(live, 'live director explicitly shut down');
+    assert.ok(s.snapshot().items.every(i => i.state === 'unassigned'));
+  });
+});
+
+test('process liveness rejects unknown identities, permission errors and reused live PIDs', t => {
+  const instance = `${process.pid}-11111111111111111111111111111111.sock`;
+  assert.equal(directorHasExited(instance), false);
+  assert.equal(directorHasExited('legacy'), false);
+  assert.equal(directorHasExited('-1-11111111111111111111111111111111.sock'), false);
+  t.mock.method(process, 'kill', () => { throw Object.assign(new Error('denied'), { code: 'EPERM' }); });
+  assert.equal(directorHasExited(instance), false);
+  process.kill.mock.mockImplementation(() => { throw Object.assign(new Error('gone'), { code: 'ESRCH' }); });
+  assert.equal(directorHasExited(instance), true);
 });
