@@ -714,6 +714,76 @@ test('query roles preserves symlink parent semantics in relative cwd', async t =
   assert.ok(text(await rt.handleMessage(call(1, 'perch_roles', { cwd: 'link/..' }))).roles.some(role => role.name === 'physical'));
 });
 
+test('query cancellation waits for helper terminal state after guardian close', {
+  timeout: 15000,
+  skip: process.platform !== 'linux' || process.env.PERCH_MCP_EXIT_REGRESSION !== '1',
+}, async t => {
+  const { root, env } = await fixture(t);
+  const barrier = fileURLToPath(new URL('./fixtures/mcp-exit-barrier.py', import.meta.url));
+  const { createInterface } = await import('node:readline');
+  const cp = (await import('node:child_process')).default;
+  const { syncBuiltinESMExports } = await import('node:module');
+  const tracer = spawn('/usr/bin/python3', [barrier, 'trace'], { env, cwd: root });
+  let traceErrors = '';
+  tracer.stderr.on('data', chunk => { traceErrors += chunk; });
+  tracer.stdin.on('error', () => {});
+  const traceClosed = new Promise(resolve => tracer.once('close', code => resolve(code)));
+  const events = createInterface({ input: tracer.stdout })[Symbol.asyncIterator]();
+  // 消费事件握手，不用等待时长制造或隐藏 guardian/helper 的退出顺序。
+  const event = async expected => {
+    const next = await events.next();
+    assert.equal(next.done, false, `tracer ended before ${expected}: ${traceErrors}`);
+    const value = JSON.parse(next.value);
+    assert.equal(value.event, expected);
+    return value;
+  };
+  const controller = new AbortController();
+  t.after(() => { controller.abort(); tracer.stdin.end(); tracer.kill('SIGKILL'); });
+  const marker = join(root, 'barrier-helper.json');
+  const fake = join(root, 'barrier-query.cjs');
+  await writeFile(fake, `require('node:child_process').spawn('/usr/bin/python3', ${JSON.stringify([barrier, 'helper', String(tracer.pid), marker])}, {stdio:'ignore'}); setInterval(()=>{},1000);`);
+  const { runPerchCli } = await import('../mcp.mjs');
+  let guardianClosed;
+  const originalSpawn = cp.spawn;
+  // 只观察真实 ChildProcess 的 close；不替换进程、信号或生产实现。
+  cp.spawn = (...args) => {
+    const child = originalSpawn(...args);
+    guardianClosed = new Promise(resolve => child.once('close', resolve));
+    return child;
+  };
+  syncBuiltinESMExports();
+  let query;
+  try {
+    query = runPerchCli([], { env, cwd: root, signal: controller.signal, timeoutMs: 10000, invocation: [process.execPath, fake] });
+  } finally {
+    cp.spawn = originalSpawn;
+    syncBuiltinESMExports();
+  }
+  let settled = false;
+  const observed = query.then(() => { settled = true; return null; }, error => { settled = true; return error; });
+  const helper = await waitForPidFile(marker);
+  tracer.stdin.write(`${helper}\n`);
+  await event('attached');
+  controller.abort();
+  const held = await event('exit-held');
+  await guardianClosed;
+  await new Promise(resolve => setImmediate(resolve));
+  tracer.stdin.write('probe\n');
+  const probe = await event('probe');
+  const settledBeforeHelperExit = settled;
+  tracer.stdin.write('release\n');
+  const terminal = await event('terminal');
+  const error = await observed;
+  assert.equal(await traceClosed, 0, traceErrors);
+  t.diagnostic(JSON.stringify({ guardianClosed: true, settledBeforeHelperExit, held, probe, terminal }));
+  assert.ok(held.grace >= 0.9, 'SIGTERM must retain its one-second grace period');
+  assert.equal(probe.helperTerminal, false, 'the controlled helper must still be before terminal state');
+  assert.equal(terminal.helperTerminal, true, 'release must allow real helper termination');
+  assert.equal(terminal.signal, 9);
+  assert.equal(error?.name, 'AbortError');
+  assert.equal(settledBeforeHelperExit, false, 'query must not settle at guardian close while the helper is nonterminal');
+});
+
 test('query output allows a slow reader that completes bounded chunks', { timeout: 5000 }, async t => {
   const { root, env } = await fixture(t);
   const { runMcpStdio } = await import('../mcp.mjs');
