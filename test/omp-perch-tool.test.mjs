@@ -310,6 +310,17 @@ test('OMP late-start cleanup with unknown close outcome retains its reserved slo
   await f.call({ op: 'start', provider: 'omp' });
 }));
 
+test('OMP cannot bypass unknown native close through a new process handle for the same conversation', () => withRaceFixture(async f => {
+  const conversation = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const oldId = `agy:native-111.0123456789abcdef-${conversation}`;
+  const newId = `agy:native-222.0123456789abcdef-${conversation}`;
+  await f.plan({ close: { reply: { id: oldId, closed: null } } });
+  await assert.rejects(f.call({ op: 'close', id: oldId }), /unknown/);
+  await f.plan({ wait: { gate: 'background' } });
+  await assert.rejects(f.call({ op: 'send', id: newId, text: 'do not replay' }), /closing|unknown/);
+  assert.equal((await f.calls()).filter(c => c.args[0] === 'send').length, 0);
+}));
+
 for (const delivery of ['steered', 'queued']) {
   test(`OMP full limit still admits an active ${delivery} message`, () => withRaceFixture(async f => {
     await f.plan({ wait: { gate: 'active-turn' } });
