@@ -214,3 +214,100 @@ test('native AGY steer is rejected without a follow-up queue and input reaches t
   assert.ok(calls.at(-1).includes('--key'));
   assert.ok(calls.at(-1).includes('ctrl+enter'));
 });
+
+test('native discovery binds the launched process and does not claim another connection', async () => {
+  const calls = [];
+  const rt = createMcpRuntime({
+    cwd: '/work',
+    discoverTimeoutMs: 40,
+    pollIntervalMs: 5,
+    isTernLive: async () => false,
+    closePane: async () => true,
+    runCli: async args => {
+      calls.push(args.slice());
+      if (args[0] === 'list') return ok([
+        { id: 'omp:foreign', kind: 'session', send: true, cwd: '/work', pid: 99 },
+        { id: 'omp:ours', kind: 'session', send: true, cwd: '/elsewhere', pid: 11 },
+      ]);
+      if (args[0] === 'start') return ok({ provider: 'omp', mode: 'native', pane: { backend: 'tern', id: 'pane-ours' }, pid: 11 });
+      if (args[0] === 'input' || args[0] === 'close') return ok({ accepted: true, id: args[1], closed: true });
+      throw new Error(args.join(' '));
+    },
+  });
+  const started = await rt.callTool('perch_start', { provider: 'omp', native: true, pane: 'right' });
+  assert.equal(started.id, 'omp:ours');
+  await assert.rejects(rt.callTool('perch_input', { id: 'omp:foreign', text: 'no' }), /not owned/);
+  await assert.rejects(rt.callTool('perch_close', { id: 'omp:foreign' }), /not owned/);
+  assert.equal(calls.some(args => args[0] === 'input' || (args[0] === 'close' && args[1] === 'omp:foreign')), false);
+});
+
+test('a foreign session is not claimed when the launched process never appears', async () => {
+  const rt = createMcpRuntime({
+    cwd: '/work',
+    discoverTimeoutMs: 25,
+    pollIntervalMs: 5,
+    isTernLive: async () => false,
+    closePane: async () => true,
+    runCli: async args => {
+      if (args[0] === 'list') return ok([{ id: 'omp:foreign', kind: 'session', send: true, cwd: '/work', pid: 99 }]);
+      if (args[0] === 'start') return ok({ provider: 'omp', mode: 'native', pane: { backend: 'tern', id: 'pane-ours' }, pid: 11 });
+      if (args[0] === 'input') return ok({ accepted: true });
+      throw new Error(args.join(' '));
+    },
+  });
+  await assert.rejects(rt.callTool('perch_start', { provider: 'omp', native: true, pane: 'right' }), /did not register|Orphan pane/);
+  await assert.rejects(rt.callTool('perch_input', { id: 'omp:foreign', text: 'x' }), /not owned/);
+});
+
+test('cancellation before the pane receipt is accepted still closes that pane', async () => {
+  const closed = [];
+  const rt = createMcpRuntime({
+    closePane: async pane => {
+      closed.push(pane);
+      return true;
+    },
+    runCli: async args => {
+      if (args[0] === 'start') return {
+        code: 0,
+        signal: 'SIGTERM',
+        stdout: JSON.stringify({ provider: 'omp', mode: 'native', pane: { backend: 'tern', id: 'pane-cut' }, pid: 11 }),
+        stderr: '',
+      };
+      throw new Error(args.join(' '));
+    },
+  });
+  await assert.rejects(rt.callTool('perch_start', { provider: 'omp', native: true, pane: 'right' }));
+  assert.deepEqual(closed, [{ backend: 'tern', id: 'pane-cut' }]);
+});
+
+test('a failed pane close is not reported as closed and an AGY prompt timeout stays closable', async () => {
+  const closed = [];
+  const rt = createMcpRuntime({
+    cwd: '/work',
+    discoverTimeoutMs: 20,
+    pollIntervalMs: 5,
+    isTernLive: async () => false,
+    closePane: async pane => {
+      closed.push(pane);
+      return pane.id !== 'stuck';
+    },
+    runCli: async args => {
+      if (args[0] === 'list') return ok([]);
+      if (args[0] === 'start') {
+        const provider = args[1];
+        return ok({ provider, mode: 'native', pane: { backend: 'tern', id: provider === 'omp' ? 'stuck' : 'agy-kept' }, pid: 11 });
+      }
+      throw new Error(args.join(' '));
+    },
+  });
+  await assert.rejects(rt.callTool('perch_start', { provider: 'omp', native: true, pane: 'right' }), error => {
+    assert.match(error.message, /could not be closed/);
+    assert.doesNotMatch(error.message, /Orphan pane closed/);
+    return true;
+  });
+  await assert.rejects(rt.callTool('perch_start', { provider: 'agy', native: true, pane: 'right', prompt: 'task' }), /left open/);
+  assert.equal(closed.some(pane => pane.id === 'agy-kept'), false);
+  assert.deepEqual(await rt.callTool('perch_close', { id: 'native-pane:tern:agy-kept' }), { id: 'native-pane:tern:agy-kept', closed: true });
+  assert.deepEqual(closed.at(-1), { backend: 'tern', id: 'agy-kept' });
+});
+
