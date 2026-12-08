@@ -1,11 +1,10 @@
 import { execFile, spawn } from 'node:child_process';
-import { realpathSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { cliInvocation, getVersion } from './portable-runtime.mjs';
 import { buildWorkerPrompt, loadPerchConfig } from './perch-config.mjs';
-import { supportedTerminalKeys } from './terminal-input.mjs';
+import { supportedTerminalKeys, tmuxForegroundPid } from './terminal-input.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -23,7 +22,7 @@ const tools = [
   { name: 'perch_roles', description: 'List configured roles. write=false is advisory, not an enforced security boundary.', inputSchema: { type: 'object', additionalProperties: false, properties: { cwd: { type: 'string' } } } },
   { name: 'perch_list', description: 'List active local agent sessions. Partial discovery is reported as an incomplete result.', inputSchema: { type: 'object', additionalProperties: false, properties: { provider: { type: 'string', enum: [...providers] } } } },
   { name: 'perch_history', description: 'Read conversation history from a session.', inputSchema: { type: 'object', additionalProperties: false, properties: { id: { type: 'string' }, limit: { type: 'integer', minimum: 1, maximum: 500 }, all: { type: 'boolean' } }, required: ['id'] } },
-  { name: 'perch_start', description: 'Start a session owned by this MCP connection. Without native, an optional prompt injects the role prompt around the original user text, plus any configured worker prefix, and sends it after creation. Without prompt, no text is sent. native:true starts a native pane and passes prompt through perch start --prompt. Providers run with full access; use a trusted working directory. Close explicitly when finished.', inputSchema: { type: 'object', additionalProperties: false, properties: { provider: { type: 'string', enum: [...providers] }, role: { type: 'string' }, cwd: { type: 'string' }, model: { type: 'string' }, executable: { type: 'string' }, prompt: { type: 'string' }, native: { type: 'boolean' }, pane: { type: 'string', enum: ['right', 'tern', 'tmux', 'herdr'] }, split: { type: 'string', enum: ['right', 'down'] }, target: { type: 'string' }, workspace: { type: 'string' }, tab: { type: 'string' } } } },
+  { name: 'perch_start', description: 'Start a session owned by this MCP connection. Without native, an optional prompt injects the role prompt around the original user text, plus any configured worker prefix, and sends it after creation. Without prompt, no text is sent. native:true opens a native pane for omp or agy and wraps the role prompt around the user text inside perch start --prompt. Providers run with full access; use a trusted working directory. Close explicitly when finished.', inputSchema: { type: 'object', additionalProperties: false, properties: { provider: { type: 'string', enum: [...providers] }, role: { type: 'string' }, cwd: { type: 'string' }, model: { type: 'string' }, executable: { type: 'string' }, prompt: { type: 'string' }, native: { type: 'boolean' }, pane: { type: 'string', enum: ['right', 'tern', 'tmux', 'herdr'] }, split: { type: 'string', enum: ['right', 'down'] }, target: { type: 'string' }, workspace: { type: 'string' }, tab: { type: 'string' } } } },
   { name: 'perch_send', description: 'Send to an owned session. accepted=null means delivery is unknown: inspect history and never automatically resend. steer is rejected for a native AGY pane.', inputSchema: { type: 'object', additionalProperties: false, properties: { id: idSchema, text: { type: 'string', minLength: 1 }, steer: { type: 'boolean' } }, required: ['id', 'text'] } },
   { name: 'perch_input', description: 'Send terminal text or one key to an owned native pane. key cannot be combined with text or enter. Delivery does not confirm that a command ran.', inputSchema: { type: 'object', additionalProperties: false, properties: { id: idSchema, text: { type: 'string' }, key: { type: 'string' }, enter: { type: 'boolean' } }, required: ['id'] } },
   { name: 'perch_wait', description: 'Wait for an owned session. Timeout does not cancel provider work; needs_input requires human action.', inputSchema: { type: 'object', additionalProperties: false, properties: { id: idSchema, timeout: timeoutSchema }, required: ['id'] } },
@@ -42,11 +41,7 @@ function normalizePaneRef(raw) {
   return id ? { backend: raw.backend, id } : undefined;
 }
 
-// 能解析真实目录就用真实路径，否则保留绝对路径，便于对比新会话目录。
-function canonicalDir(value) {
-  if (!value) return null;
-  try { return realpathSync(value); } catch { return resolve(value); }
-}
+
 
 // 查询 tern 块是否仍标记为 live。命令失败或找不到该块时视为不存活。
 async function defaultIsTernBlockLive(blockId) {
@@ -118,19 +113,7 @@ function validateNativePaneOptions(args) {
   return true;
 }
 
-// 从原生会话 ID 取出可恢复的原 ID。本模块只把它用于发现匹配，不发起恢复。
-function extractNativeResumeId(provider, id) {
-  if (provider === 'agy') {
-    const nativeMatch = /^agy:native-[1-9]\d{0,9}\.[0-9a-f]{16}-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.exec(id);
-    if (nativeMatch) return nativeMatch[1];
-    return /^agy:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.exec(id)?.[1];
-  }
-  if (provider === 'omp') {
-    if (id.startsWith('omp:pid-')) return undefined;
-    return /^omp:([^\s:]+)$/.exec(id)?.[1];
-  }
-  return undefined;
-}
+
 
 // 只接受正整数进程号，避免把 0 或字符串当成可核验身份。
 function positivePid(value) {
@@ -153,12 +136,8 @@ async function defaultPaneProcess(pane) {
       return pid ? { pid } : undefined;
     }
     if (pane?.backend === 'tmux') {
-      const { stdout } = await execFileAsync('tmux', ['list-panes', '-a', '-F', '#{pane_id} #{pane_pid}'], { timeout: 3000, maxBuffer: 1024 * 1024 });
-      const matches = stdout.trim().split('\n').filter(Boolean).flatMap(line => {
-        const match = /^(%\d+) ([1-9]\d*)$/.exec(line);
-        return match && match[1] === String(pane.id) ? [Number(match[2])] : [];
-      }).filter(positivePid);
-      return matches.length === 1 ? { pid: matches[0] } : undefined;
+      const pid = positivePid(await tmuxForegroundPid(pane.id));
+      return pid ? { pid } : undefined;
     }
     if (pane?.backend === 'herdr') {
       const { stdout } = await execFileAsync('herdr', ['pane', 'process-info', '--pane', String(pane.id)], { timeout: 3000, maxBuffer: 1024 * 1024 });
@@ -441,22 +420,29 @@ export function createMcpRuntime({
     } catch { return []; }
   }
 
-  // 只接受进程号与启动身份相同的唯一可发送会话，不按目录或出现顺序猜测。
-  async function waitForProcessSession(provider, pid, timeoutMs, signal) {
-    if (!positivePid(pid)) return undefined;
+  // 1. 回执没有进程号时，每个轮询都重新查窗格前台进程；2. 只接受该进程号的唯一会话；3. 超时前不提前放弃。
+  async function waitForProcessSession(provider, paneRef, fixedPid, timeoutMs, signal) {
     const deadline = Date.now() + timeoutMs;
+    const pinned = positivePid(fixedPid);
     while (Date.now() < deadline) {
       if (signal?.aborted) throw Object.assign(new Error('Query cancelled'), { name: 'AbortError' });
-      const rows = await listProviderSessions(provider, signal);
-      const matches = rows.filter(row => row?.kind === 'session' && row?.send === true && typeof row?.id === 'string' && row.pid === pid);
-      if (matches.length === 1) return matches[0].id;
-      if (matches.length > 1) return undefined;
+      let pid = pinned;
+      if (!pid && paneRef) {
+        try { pid = positivePid((await paneProcess(paneRef))?.pid); } catch { pid = undefined; }
+      }
+      if (pid) {
+        const rows = await listProviderSessions(provider, signal);
+        const matches = rows.filter(row => row?.kind === 'session' && row?.send === true && typeof row?.id === 'string' && row.pid === pid);
+        if (matches.length === 1) return matches[0].id;
+        if (matches.length > 1) return undefined;
+      }
       const remaining = deadline - Date.now();
       if (remaining <= 0) break;
       await delay(Math.min(pollMs, remaining));
     }
     return undefined;
   }
+
 
   // 从启动输出取出窗格。输出被截断或不是 JSON 时不编造窗格。
   function readStartup(stdout) {
@@ -493,6 +479,16 @@ export function createMcpRuntime({
     return row;
   }
 
+  // 统一查表优先级：仍打开的托管身份优先，其次是原生窗格，最后是只能关闭的待登记句柄。
+  function ownedKind(id) {
+    if (typeof id !== 'string') return 'none';
+    const managed = owned.get(id);
+    if (managed && !managed.closed) return 'managed';
+    const native = ownedNative.get(id);
+    if (native?.closed) return 'none';
+    return native ? (native.pending ? 'pending' : 'native') : 'none';
+  }
+
   // 只有已经绑定到真实会话的窗格可以发送、等待和输入。
   function heldLiveNative(id) {
     const row = heldNative(id);
@@ -504,12 +500,10 @@ export function createMcpRuntime({
   // 区分仍打开的托管身份和原生窗格。都没有或已关闭时拒绝。
   function requireOwned(id) {
     validId(id);
-    const managed = owned.get(id);
-    if (managed && !managed.closed) return 'managed';
-    const native = ownedNative.get(id);
-    if (native?.pending) throw new Error('Native session is not registered yet');
-    if (native && !native.closed) return 'native';
-    throw new Error('Session is not owned by this MCP connection or is closed');
+    const kind = ownedKind(id);
+    if (kind === 'pending') throw new Error('Native session is not registered yet');
+    if (kind === 'none') throw new Error('Session is not owned by this MCP connection or is closed');
+    return kind;
   }
 
   // 只接受 true、false 或 null 的发送回执，损坏输出不当作成功。
@@ -542,7 +536,8 @@ export function createMcpRuntime({
     try {
       started = await runOwnedQuery(cliArgs, 45000, signal);
     } catch (error) {
-      if (signal?.aborted || error?.name === 'AbortError') await releaseOpenedPane(readStartup(error?.stdout).paneRef, keepPane, provider, sessionCwd);
+      const recovered = readStartup(error?.stdout);
+      if (recovered.paneRef) await releaseOpenedPane(recovered.paneRef, keepPane, provider, sessionCwd);
       throw error;
     }
     return bindStartedPane({ started, provider, roleCfg, sessionCwd, signal, keepPane });
@@ -561,14 +556,11 @@ export function createMcpRuntime({
     }
     const paneRef = startup.paneRef;
     if (!paneRef) throw new Error('Invalid native startup response');
-    let pid = receiptPid(startup.parsed);
-    if (!pid) pid = positivePid((await paneProcess(paneRef))?.pid);
     let discoveredId;
     try {
-      discoveredId = await waitForProcessSession(provider, pid, discoverMs, signal);
+      discoveredId = await waitForProcessSession(provider, paneRef, receiptPid(startup.parsed), discoverMs, signal);
     } catch (error) {
-      if (signal?.aborted || error?.name === 'AbortError') await releaseOpenedPane(paneRef, keepPane, provider, sessionCwd);
-      else if (!keepPane) await closePane(paneRef);
+      await releaseOpenedPane(paneRef, keepPane, provider, sessionCwd);
       throw error;
     }
     if (!discoveredId) {
@@ -581,8 +573,8 @@ export function createMcpRuntime({
     }
     validId(discoveredId);
     if (owned.has(discoveredId) || ownedNative.has(discoveredId)) {
-      await closePane(paneRef);
-      throw new Error('Native session ID is already owned; refusing rebind');
+      const closed = await closePane(paneRef) === true;
+      throw new Error(closed ? 'Native session ID is already owned; refusing rebind' : `Native session ID is already owned; refusing rebind. Pane ${JSON.stringify(paneRef)} could not be closed.`);
     }
     if (paneRef.backend === 'tern') rightPaneStack.push({ id: paneRef.id, sessionId: discoveredId });
     ownedNative.set(discoveredId, { provider, pane: paneRef, cwd: sessionCwd, closed: false, pending: false });
@@ -601,8 +593,8 @@ export function createMcpRuntime({
     let promptText;
     if (typeof args.role === 'string' || args.prompt !== undefined) {
       const config = loadPerchConfig({ cwd: sessionCwd, env });
+      if (typeof args.role === 'string' && !Object.hasOwn(config.roles, args.role)) throw new Error(`Unknown role: ${args.role}`);
       roleCfg = typeof args.role === 'string' ? config.roles[args.role] : undefined;
-      if (typeof args.role === 'string' && !roleCfg) throw new Error(`Unknown role: ${args.role}`);
       if (args.prompt !== undefined) {
         if (typeof args.prompt !== 'string' || !args.prompt.trim() || args.prompt.includes('\0') || Buffer.byteLength(args.prompt) > 65536) throw new Error('prompt must be non-empty and at most 64 KiB without NUL');
         promptText = buildWorkerPrompt(args.prompt, config, roleCfg, undefined);
@@ -611,12 +603,16 @@ export function createMcpRuntime({
     }
     const provider = args.provider ?? roleCfg?.provider;
     if (!providers.has(provider)) throw new Error('Unsupported provider');
+    if (!['omp', 'agy'].includes(provider)) throw new Error('native panes support only omp and agy');
     if (args.provider && roleCfg && args.provider !== roleCfg.provider) throw new Error(`Provider "${args.provider}" conflicts with role "${args.role}" provider "${roleCfg.provider}"`);
     if (owned.size + ownedNative.size + starting >= 128) throw new Error('Managed session ownership limit reached');
     if (shuttingDown || signal?.aborted) throw Object.assign(new Error('Query cancelled'), { name: 'AbortError' });
     starting++;
     try {
-      return await withNativeLaunchLock(() => launchNativePane({ args, provider, roleCfg, sessionCwd, promptText, signal }));
+      return await withNativeLaunchLock(async () => {
+        if (signal?.aborted) throw Object.assign(new Error('Query cancelled'), { name: 'AbortError' });
+        return launchNativePane({ args, provider, roleCfg, sessionCwd, promptText, signal });
+      });
     } finally { starting--; }
   }
 
@@ -650,9 +646,7 @@ export function createMcpRuntime({
   // 读取本连接原生会话的历史。已关闭 ID 不能改走公开历史。
   async function historyNative(args, signal) {
     heldLiveNative(args.id);
-    if (args.limit !== undefined && (!Number.isSafeInteger(args.limit) || args.limit < 1 || args.limit > 500)) throw new Error('limit must be between 1 and 500');
-    if (args.all !== undefined && typeof args.all !== 'boolean') throw new Error('all must be a boolean');
-    if (args.all && args.limit !== undefined) throw new Error('all and limit cannot be combined');
+    // limit 与 all 的边界由工具入口统一校验。
     const cliArgs = ['history', args.id, '--json', ...(args.all ? ['--all'] : args.limit !== undefined ? ['--limit', String(args.limit)] : [])];
     const result = await runOwnedQuery(cliArgs, 30000, signal);
     if (result.code !== 0 || result.signal) throw new Error(result.stderr.trim() || 'perch history failed');
@@ -676,29 +670,20 @@ export function createMcpRuntime({
       if (args.enter !== undefined && typeof args.enter !== 'boolean') throw new Error('enter must be a boolean');
       cliArgs = ['input', args.id, '--json', ...(args.enter ? ['--enter'] : []), '--', args.text];
     }
-    const result = await runOwnedQuery(cliArgs, 15000, signal);
-    const receipt = deliveryReceipt(result);
-    if (!receipt) throw new Error(result.stderr.trim() || 'perch input failed');
-    return receipt;
+    let result;
+    try { result = await runOwnedQuery(cliArgs, 15000, signal); }
+    catch (error) {
+      if (signal?.aborted) throw error;
+      return { accepted: null };
+    }
+    return deliveryReceipt(result) ?? { accepted: null };
   }
 
-  // 1. 先关闭会话；2. 再关闭窗格；3. 至少一项成功才记下关闭并禁止重绑。
+  // 原生会话没有可关闭的托管进程，只关闭本连接打开的窗格。
   async function closeNative(args, signal) {
     const row = heldNative(args.id);
-    if (row.pending) {
-      const paneClosed = await closePane(row.pane) === true;
-      if (!paneClosed) throw new Error(`Orphan pane could not be closed; pane ${JSON.stringify(row.pane)} may still be open.`);
-      removePaneFromStack(args.id);
-      row.closed = true;
-      row.pane = undefined;
-      return { id: args.id, closed: true };
-    }
-    const result = await runOwnedQuery(['close', args.id, '--json'], 30000, signal);
-    let data;
-    try { data = JSON.parse(result.stdout); } catch { /* 会话回执损坏时仍尝试关窗格 */ }
-    const sessionClosed = !result.signal && result.code === 0 && data?.id === args.id && data.closed === true;
-    const paneClosed = await closePane(row.pane);
-    if (!sessionClosed && paneClosed !== true) throw new Error(result.stderr.trim() || 'perch close failed');
+    const paneClosed = row.pane ? await closePane(row.pane) === true : false;
+    if (!paneClosed) throw new Error(`Pane close failed; pane ${JSON.stringify(row.pane)} may still be open.`);
     removePaneFromStack(args.id);
     row.closed = true;
     row.pane = undefined;
@@ -710,6 +695,7 @@ export function createMcpRuntime({
   async function deliverStartPrompt(identity, args, signal) {
     const cwd = typeof args.cwd !== 'string' ? runtimeCwd : isAbsolute(args.cwd) ? args.cwd : resolve(runtimeCwd, args.cwd);
     const config = loadPerchConfig({ cwd, env });
+    if (typeof args.role === 'string' && !Object.hasOwn(config.roles, args.role)) throw new Error(`Unknown role: ${args.role}`);
     const roleCfg = typeof args.role === 'string' ? config.roles[args.role] : undefined;
     const text = buildWorkerPrompt(args.prompt, config, roleCfg, undefined);
     if (!text.trim() || text.includes('\0') || Buffer.byteLength(text) > 65536) return false;
@@ -734,7 +720,7 @@ export function createMcpRuntime({
         if (args[key] !== undefined && (typeof args[key] !== 'string' || !args[key].trim() || args[key].includes('\0'))) throw new Error(`${key} must be a non-empty string`);
       }
       if (args.prompt !== undefined && (typeof args.prompt !== 'string' || !args.prompt.trim() || args.prompt.includes('\0') || Buffer.byteLength(args.prompt) > 65536)) throw new Error('prompt must be non-empty and at most 64 KiB without NUL');
-      if (args.native === true || ['pane', 'split', 'target', 'workspace', 'tab'].some(key => args[key] !== undefined)) throw new Error('pane options require native: true');
+      if (validateNativePaneOptions(args)) throw new Error('pane options require native: true');
       if (owned.size + ownedNative.size + starting >= 128) throw new Error('Managed session ownership limit reached');
       identity = null;
       cliArgs = ['start', ...(args.provider ? [args.provider] : []), '--json'];
@@ -764,18 +750,14 @@ export function createMcpRuntime({
       catch (error) { if (name === 'perch_send' && !signal?.aborted) return { accepted: null }; throw error; }
       let data;
       try { data = JSON.parse(result.stdout); } catch {}
-      if (name === 'perch_send') {
-        if (!result.signal && isObject(data) && [true, false, null].includes(data.accepted) &&
-            (data.accepted === true ? result.code === 0 : result.code === 1)) return data;
-        return { accepted: null };
-      }
+      if (name === 'perch_send') return deliveryReceipt(result) ?? { accepted: null };
       if (name === 'perch_wait' && !result.signal && isObject(data) && data.id === args.id && Object.hasOwn(waitCodes, data.status) && waitCodes[data.status] === result.code) return data;
       if (result.code !== 0 || result.signal) throw new Error(result.stderr.trim() || `perch ${cliArgs[0]} failed`);
       if (name === 'perch_start') {
         if (!isObject(data) || !providers.has(data.provider) || !isObject(data._identity) || data._identity.id !== data.id || typeof data._identity.generation !== 'string' || !data._identity.generation) throw new Error('Invalid managed startup identity');
         validId(data.id);
-        if (owned.has(data.id)) {
-          if (owned.get(data.id).identity.generation === data._identity.generation) throw new Error('Managed ID is already owned; refusing repeated startup receipt');
+        if (owned.has(data.id) || ownedNative.has(data.id)) {
+          if (owned.get(data.id)?.identity.generation === data._identity.generation) throw new Error('Managed ID is already owned; refusing repeated startup receipt');
           // 只关闭刚返回的代际，绝不使用旧持有者或按 ID 无条件关闭。
           const cleanup = await runCli(['--perch-internal-managed', JSON.stringify(data._identity), 'close', data.id, '--json'], { timeoutMs: 15000, env, cwd: runtimeCwd });
           throw new Error(`Managed ID is already owned; replacement ${cleanup.code === 0 ? 'closed' : 'cleanup failed'}`);
@@ -838,7 +820,8 @@ export function createMcpRuntime({
     if (name === 'perch_input') return inputNative(args, signal);
     if (name === 'perch_start') return validateNativePaneOptions(args) ? startNative(args, signal) : managedTool(name, args, signal);
     if (['perch_send', 'perch_wait', 'perch_close'].includes(name)) {
-      if (typeof args.id === 'string' && ownedNative.has(args.id) && !(owned.get(args.id) && !owned.get(args.id).closed)) {
+      const kind = ownedKind(args.id);
+      if (kind === 'native' || kind === 'pending') {
         if (name === 'perch_send') return sendNative(args, signal);
         if (name === 'perch_wait') return waitNative(args, signal);
         return closeNative(args, signal);
@@ -859,8 +842,8 @@ export function createMcpRuntime({
       if (args.limit !== undefined && (!Number.isSafeInteger(args.limit) || args.limit < 1 || args.limit > 500)) throw new Error('limit must be between 1 and 500');
       if (args.all !== undefined && typeof args.all !== 'boolean') throw new Error('all must be a boolean');
       if (args.all && args.limit !== undefined) throw new Error('all and limit cannot be combined');
-      if (ownedNative.has(args.id)) return historyNative(args, signal);
-      if (owned.has(args.id)) return managedTool(name, args, signal);
+      if (ownedKind(args.id) === 'managed') return managedTool(name, args, signal);
+      if (ownedKind(args.id) === 'native' || ownedKind(args.id) === 'pending') return historyNative(args, signal);
       cliArgs = ['history', args.id, '--json', ...(args.all ? ['--all'] : args.limit !== undefined ? ['--limit', String(args.limit)] : [])];
       timeoutMs = 30000;
     }

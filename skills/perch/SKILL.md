@@ -45,9 +45,9 @@ Actor and viewer strings are self-reported, not authenticated identities.
 
 ## Native pane
 
-`perch_start` accepts `native: true` together with `pane` (`right`, `tern`, `tmux`, or `herdr`). Use `split` and `target` only when `pane` is `right`. `tern`, `tmux`, and `herdr` also need `workspace` and `tab`.
+`perch_start` accepts `native: true` together with `pane` (`right`, `tern`, `tmux`, or `herdr`). Native panes support only `omp` and `agy`. Use `split` and `target` only when `pane` is `right`. `tern`, `tmux`, and `herdr` also need `workspace` and `tab`. The role instructions wrap the task text inside that native startup text.
 
-`perch_input` accepts an owned native id and either `text` with optional `enter`, or `key` alone.
+`perch_input` accepts an owned native id and either `text` with optional `enter`, or `key` alone. `accepted: null` means delivery is unknown.
 
 `perch_close` closes that owned pane. The id cannot be reused on this connection. `steer: true` is rejected for native AGY.
 
