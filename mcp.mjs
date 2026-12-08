@@ -9,10 +9,17 @@ const MAX_FRAMES = 32;
 const MAX_QUERIES = 8;
 const MAX_BATCH = 128;
 const providers = new Set(['omp', 'codex', 'claude', 'agy']);
+const idSchema = { type: 'string', minLength: 1 };
+const timeoutSchema = { type: 'integer', minimum: 0, maximum: 86400, default: 30 };
 const tools = [
   { name: 'perch_roles', description: 'List configured roles. write=false is advisory, not an enforced security boundary.', inputSchema: { type: 'object', additionalProperties: false, properties: { cwd: { type: 'string' } } } },
   { name: 'perch_list', description: 'List active local agent sessions. Partial discovery is reported as an incomplete result.', inputSchema: { type: 'object', additionalProperties: false, properties: { provider: { type: 'string', enum: [...providers] } } } },
   { name: 'perch_history', description: 'Read conversation history from a session.', inputSchema: { type: 'object', additionalProperties: false, properties: { id: { type: 'string' }, limit: { type: 'integer', minimum: 1, maximum: 500 }, all: { type: 'boolean' } }, required: ['id'] } },
+  { name: 'perch_start', description: 'Start a managed session owned by this MCP connection, without sending a prompt. Providers run with full access; use a trusted working directory. Close explicitly when finished.', inputSchema: { type: 'object', additionalProperties: false, properties: { provider: { type: 'string', enum: [...providers] }, role: { type: 'string' }, cwd: { type: 'string' }, model: { type: 'string' }, executable: { type: 'string' } } } },
+  { name: 'perch_send', description: 'Send to an owned session. accepted=null means delivery is unknown: inspect history and never automatically resend.', inputSchema: { type: 'object', additionalProperties: false, properties: { id: idSchema, text: { type: 'string', minLength: 1 }, steer: { type: 'boolean' } }, required: ['id', 'text'] } },
+  { name: 'perch_wait', description: 'Wait for an owned session. Timeout does not cancel provider work; needs_input requires human action.', inputSchema: { type: 'object', additionalProperties: false, properties: { id: idSchema, timeout: timeoutSchema }, required: ['id'] } },
+  { name: 'perch_wait_all', description: 'Wait concurrently for up to eight owned sessions, preserving each status or error. timeout applies to each session.', inputSchema: { type: 'object', additionalProperties: false, properties: { ids: { type: 'array', items: idSchema, minItems: 1, maxItems: MAX_QUERIES, uniqueItems: true }, timeout: timeoutSchema }, required: ['ids'] } },
+  { name: 'perch_close', description: 'Close an owned session, interrupting any remaining work. The ID cannot be rebound in this MCP connection.', inputSchema: { type: 'object', additionalProperties: false, properties: { id: idSchema }, required: ['id'] } },
 ];
 
 export function runPerchCli(args, { timeoutMs, env, signal, cwd, invocation = cliInvocation() }) {
@@ -80,18 +87,122 @@ export function runPerchCli(args, { timeoutMs, env, signal, cwd, invocation = cl
 
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const rpcError = (id, code, message) => ({ jsonrpc: '2.0', id, error: { code, message } });
+const waitCodes = { completed: 0, timeout: 2, needs_input: 3, failed: 1, interrupted: 1 };
+// 校验会话 ID 与有限等待时间，拒绝参数注入和无限后台等待。
+function validId(id) {
+  if (typeof id !== 'string' || !id.trim() || id.startsWith('-') || /[\x00-\x1f\x7f]/.test(id)) throw new Error('id must be a valid session ID');
+}
+function waitSeconds(value = 30) {
+  if (!Number.isSafeInteger(value) || value < 0 || value > 86400) throw new Error('timeout must be between 0 and 86400 seconds');
+  return value;
+}
+// 错误标记保留结构化发送回执和每项等待状态，不丢弃失败条目。
+function toolFailed(name, data) {
+  if (name === 'perch_wait_all' && Array.isArray(data)) return data.some(row => toolFailed('perch_wait', row));
+  return data?.incomplete === true || (isObject(data) && Object.hasOwn(data, 'accepted') && data.accepted !== true) ||
+    (name === 'perch_wait' && ['failed', 'interrupted', 'needs_input'].includes(data?.status));
+}
 
 export function createMcpRuntime({ env = process.env, cwd = process.cwd(), runCli = runPerchCli } = {}) {
   const runtimeCwd = cwd;
   const active = new Map();
+  const owned = new Map();
+  let starting = 0;
   let queryCount = 0, shuttingDown = false;
   const shutdown = () => { shuttingDown = true; for (const controller of active.values()) controller.abort(); };
+
+  // 不删除已关闭的身份，避免同 ID 新会话被旧持有者重新绑定。
+  function held(id) {
+    validId(id);
+    const session = owned.get(id);
+    if (!session || session.closed) throw new Error('Session is not owned by this MCP connection or is closed');
+    return session.identity;
+  }
+
+  // 1. 只用启动回执中的代际；2. 通过 CLI 私有入口传递；3. 保留投递不确定性。
+  async function managedTool(name, args, signal) {
+    let cliArgs, identity, timeoutMs = 45000;
+    if (name === 'perch_start') {
+      if (args.provider !== undefined && !providers.has(args.provider)) throw new Error('Unsupported provider');
+      if (!args.provider && !args.role) throw new Error('provider or role is required');
+      for (const key of ['role', 'cwd', 'model', 'executable']) {
+        if (args[key] !== undefined && (typeof args[key] !== 'string' || !args[key].trim() || args[key].includes('\0'))) throw new Error(`${key} must be a non-empty string`);
+      }
+      if (owned.size + starting >= 128) throw new Error('Managed session ownership limit reached');
+      identity = null;
+      cliArgs = ['start', ...(args.provider ? [args.provider] : []), '--json'];
+      for (const key of ['role', 'cwd', 'model', 'executable']) if (args[key] !== undefined) cliArgs.push(`--${key}=${args[key]}`);
+    } else {
+      identity = held(args.id);
+      cliArgs = [name.slice(6), args.id, '--json'];
+      if (name === 'perch_send') {
+        if (typeof args.text !== 'string' || !args.text.trim() || args.text.includes('\0') || Buffer.byteLength(args.text) > 65536) throw new Error('text must be non-empty and at most 64 KiB without NUL');
+        if (args.steer !== undefined && typeof args.steer !== 'boolean') throw new Error('steer must be a boolean');
+        cliArgs.push(...(args.steer ? ['--steer'] : []), '--', args.text);
+      } else if (name === 'perch_wait') {
+        const seconds = waitSeconds(args.timeout);
+        cliArgs.push('--timeout', String(seconds));
+        timeoutMs = seconds * 1000 + 15000;
+      } else if (name === 'perch_history') {
+        cliArgs.push(...(args.all ? ['--all'] : args.limit !== undefined ? ['--limit', String(args.limit)] : []));
+      }
+    }
+    if (shuttingDown || signal?.aborted) throw Object.assign(new Error('Query cancelled'), { name: 'AbortError' });
+    if (queryCount >= MAX_QUERIES) throw new Error('Perch query concurrency limit reached');
+    queryCount++;
+    if (name === 'perch_start') starting++;
+    try {
+      let result;
+      try { result = await runCli(['--perch-internal-managed', JSON.stringify(identity), ...cliArgs], { timeoutMs, env, signal, cwd: runtimeCwd }); }
+      catch (error) { if (name === 'perch_send' && !signal?.aborted) return { accepted: null }; throw error; }
+      let data;
+      try { data = JSON.parse(result.stdout); } catch {}
+      if (name === 'perch_send') {
+        if (!result.signal && isObject(data) && [true, false, null].includes(data.accepted) &&
+            (data.accepted === true ? result.code === 0 : result.code === 1)) return data;
+        return { accepted: null };
+      }
+      if (name === 'perch_wait' && !result.signal && isObject(data) && data.id === args.id && Object.hasOwn(waitCodes, data.status) && waitCodes[data.status] === result.code) return data;
+      if (result.code !== 0 || result.signal) throw new Error(result.stderr.trim() || `perch ${cliArgs[0]} failed`);
+      if (name === 'perch_start') {
+        if (!isObject(data) || !providers.has(data.provider) || !isObject(data._identity) || data._identity.id !== data.id || typeof data._identity.generation !== 'string' || !data._identity.generation) throw new Error('Invalid managed startup identity');
+        validId(data.id);
+        if (owned.has(data.id)) {
+          if (owned.get(data.id).identity.generation === data._identity.generation) throw new Error('Managed ID is already owned; refusing repeated startup receipt');
+          // 只关闭刚返回的代际，绝不使用旧持有者或按 ID 无条件关闭。
+          const cleanup = await runCli(['--perch-internal-managed', JSON.stringify(data._identity), 'close', data.id, '--json'], { timeoutMs: 15000, env, cwd: runtimeCwd });
+          throw new Error(`Managed ID is already owned; replacement ${cleanup.code === 0 ? 'closed' : 'cleanup failed'}`);
+        }
+        owned.set(data.id, { identity: data._identity, closed: false });
+        const { _identity, ...publicResult } = data;
+        return publicResult;
+      }
+      if (name === 'perch_close') {
+        if (data?.id !== args.id || data.closed !== true) throw new Error('Invalid managed close response');
+        owned.get(args.id).closed = true;
+      } else if (name === 'perch_history' ? !Array.isArray(data) : true) throw new Error('Invalid managed response');
+      return data;
+    } finally { queryCount--; if (name === 'perch_start') starting--; }
+  }
+
+  // 批量等待先验证全部持有关系，再并行收集；失败保留在对应 ID 上。
+  async function waitAll(args, signal) {
+    const seconds = waitSeconds(args.timeout);
+    if (!Array.isArray(args.ids) || !args.ids.length || args.ids.length > MAX_QUERIES || new Set(args.ids).size !== args.ids.length) throw new Error('ids must contain 1 to 8 unique owned session IDs');
+    args.ids.forEach(held);
+    return Promise.all(args.ids.map(async id => {
+      try { return await managedTool('perch_wait', { id, timeout: seconds }, signal); }
+      catch (error) { return { id, status: 'failed', error: error.message }; }
+    }));
+  }
 
   async function callTool(name, args = {}, signal) {
     if (!isObject(args)) throw new Error('Tool arguments must be an object');
     const tool = tools.find(entry => entry.name === name);
     if (!tool) throw new Error(`Unknown MCP tool: ${name}`);
     if (Object.keys(args).some(key => !Object.hasOwn(tool.inputSchema.properties, key))) throw new Error('Unsupported tool argument');
+    if (name === 'perch_wait_all') return waitAll(args, signal);
+    if (['perch_start', 'perch_send', 'perch_wait', 'perch_close'].includes(name)) return managedTool(name, args, signal);
     let cliArgs, timeoutMs;
     if (name === 'perch_roles') {
       if (args.cwd !== undefined && (typeof args.cwd !== 'string' || !args.cwd || args.cwd.includes('\0'))) throw new Error('cwd must be a non-empty path');
@@ -106,6 +217,7 @@ export function createMcpRuntime({ env = process.env, cwd = process.cwd(), runCl
       if (args.limit !== undefined && (!Number.isSafeInteger(args.limit) || args.limit < 1 || args.limit > 500)) throw new Error('limit must be between 1 and 500');
       if (args.all !== undefined && typeof args.all !== 'boolean') throw new Error('all must be a boolean');
       if (args.all && args.limit !== undefined) throw new Error('all and limit cannot be combined');
+      if (owned.has(args.id)) return managedTool(name, args, signal);
       cliArgs = ['history', args.id, '--json', ...(args.all ? ['--all'] : args.limit !== undefined ? ['--limit', String(args.limit)] : [])];
       timeoutMs = 30000;
     }
@@ -168,7 +280,7 @@ export function createMcpRuntime({ env = process.env, cwd = process.cwd(), runCl
         return tracked(id, async signal => {
           try {
             const data = await callTool(msg.params.name, msg.params.arguments ?? {}, signal);
-            return { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }], isError: data?.incomplete === true } };
+            return { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }], isError: toolFailed(msg.params.name, data) } };
           } catch (error) {
             return { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: error instanceof Error ? error.message : String(error) }], isError: true } };
           }

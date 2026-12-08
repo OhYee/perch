@@ -48,13 +48,13 @@ const syntax = {
 const pages = {
   mcp: {
     en: {
-      purpose: 'Serve read-only MCP queries over standard input and output.',
-      details: 'Provides roles, session list, history and the perch://roles resource. Clients can read local session contents as the current user.',
+      purpose: 'Serve MCP queries and managed session operations over standard input and output.',
+      details: 'Provides roles, list, history, start, send, wait, wait_all, close and perch://roles. Clients can read local sessions and start full-access providers. Only this connection owns its started sessions; close them explicitly.',
       examples: 'perch mcp --stdio',
     },
     zh: {
-      purpose: '通过标准输入和输出提供只读 MCP 查询。',
-      details: '提供角色、会话列表、历史和 perch://roles 资源。客户端可读取当前用户的本机会话内容。',
+      purpose: '通过标准输入和输出提供 MCP 查询与托管会话操作。',
+      details: '提供角色、列表、历史、start、send、wait、wait_all、close 和 perch://roles。客户端可读取本机会话并启动全权限提供方；托管操作只针对本连接创建的会话，结束后请显式关闭。',
       examples: 'perch mcp --stdio',
     },
   },
