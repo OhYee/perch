@@ -32,8 +32,9 @@ function paneRuntime({ live = () => true, discoverTimeoutMs = 200, onStart } = {
           id: `omp:native-${sessions.length + 1}`,
           pane: { backend: 'tern', id: `pane-${sessions.length + 1}` },
         };
-        sessions.push({ id: created.id, kind: 'session', send: true, cwd: '/work' });
-        return ok({ provider: args[1], mode: 'native', pane: created.pane });
+        if (!Number.isSafeInteger(created.pid) || created.pid <= 0) created.pid = 1000 + sessions.length + 1;
+        sessions.push({ id: created.id, kind: 'session', send: true, cwd: '/work', pid: created.pid });
+        return ok({ provider: args[1], mode: 'native', pane: created.pane, pid: created.pid });
       }
       if (args[0] === 'send') return ok({ accepted: true, ...(args.includes('--steer') ? { steered: true } : {}) });
       if (args[0] === 'input') return ok({ accepted: true });
@@ -72,9 +73,17 @@ test('invalid native pane combinations and input keys do not call the CLI', asyn
     { provider: 'omp', native: true, pane: 'attach' },
   ]) await assert.rejects(rt.callTool('perch_start', args));
   await assert.rejects(rt.callTool('perch_input', { id: 'omp:unowned', key: 'not-a-key' }));
-  await assert.rejects(rt.callTool('perch_input', { id: 'omp:unowned', key: 'enter', text: 'x' }));
   assert.equal(calls, 0);
 });
+
+test('input key cannot be combined with text on an owned native pane', async () => {
+  const { rt, calls } = paneRuntime();
+  const started = await rt.callTool('perch_start', { provider: 'omp', native: true, pane: 'right' });
+  const before = calls.length;
+  await assert.rejects(rt.callTool('perch_input', { id: started.id, key: 'enter', text: 'x' }), /cannot be combined/);
+  assert.equal(calls.length, before);
+});
+
 
 test('native launches stay serialized and later right panes stack downward', async () => {
   let next = 0;

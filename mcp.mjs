@@ -132,6 +132,46 @@ function extractNativeResumeId(provider, id) {
   return undefined;
 }
 
+// 只接受正整数进程号，避免把 0 或字符串当成可核验身份。
+function positivePid(value) {
+  return Number.isSafeInteger(value) && value > 0 ? value : undefined;
+}
+
+// 启动回执里的进程号可以在顶层、process 或 pane 上，三者都算同一身份。
+function receiptPid(parsed) {
+  return positivePid(parsed?.pid) ?? positivePid(parsed?.process?.pid) ?? positivePid(parsed?.pane?.pid);
+}
+
+// 1. 只查询回执指向的那一个窗格；2. 取出它的前台进程；3. 查不到或有多个候选时不猜测。
+async function defaultPaneProcess(pane) {
+  try {
+    if (pane?.backend === 'tern') {
+      const { stdout } = await execFileAsync('tern', ['process', String(pane.id), '--json'], { timeout: 3000, maxBuffer: 1024 * 1024 });
+      const data = JSON.parse(stdout);
+      if (String(data.pane) !== String(pane.id)) return undefined;
+      const pid = positivePid(data.foreground?.pid);
+      return pid ? { pid } : undefined;
+    }
+    if (pane?.backend === 'tmux') {
+      const { stdout } = await execFileAsync('tmux', ['list-panes', '-a', '-F', '#{pane_id} #{pane_pid}'], { timeout: 3000, maxBuffer: 1024 * 1024 });
+      const matches = stdout.trim().split('\n').filter(Boolean).flatMap(line => {
+        const match = /^(%\d+) ([1-9]\d*)$/.exec(line);
+        return match && match[1] === String(pane.id) ? [Number(match[2])] : [];
+      }).filter(positivePid);
+      return matches.length === 1 ? { pid: matches[0] } : undefined;
+    }
+    if (pane?.backend === 'herdr') {
+      const { stdout } = await execFileAsync('herdr', ['pane', 'process-info', '--pane', String(pane.id)], { timeout: 3000, maxBuffer: 1024 * 1024 });
+      const info = JSON.parse(stdout)?.result?.process_info;
+      if (!info || info.pane_id !== String(pane.id) || !Array.isArray(info.foreground_processes)) return undefined;
+      const pids = info.foreground_processes.map(proc => positivePid(proc?.pid)).filter(Boolean);
+      return pids.length === 1 ? { pid: pids[0] } : undefined;
+    }
+  } catch { return undefined; }
+  return undefined;
+}
+
+
 
 export function runPerchCli(args, { timeoutMs, env, signal, cwd, input, invocation = cliInvocation() }) {
   return new Promise((resolve, reject) => {
@@ -189,12 +229,19 @@ export function runPerchCli(args, { timeoutMs, env, signal, cwd, input, invocati
       child.stdio[4].on('error', () => {});
     }
     const cleanup = () => { clearTimeout(timer); clearTimeout(killTimer); signal?.removeEventListener('abort', abort); };
-    child.once('error', err => { cleanup(); reject(error ?? err); });
-    child.once('close', (code, childSignal) => {
+    const fail = failure => {
       cleanup();
-      if (error) reject(error);
-      else if (isolated && queryCode === undefined) reject(new Error('Query process status unavailable'));
-      else resolve({ code: isolated ? queryCode : code, signal: isolated && released ? null : childSignal, stdout: Buffer.concat(stdout).toString('utf8'), stderr: Buffer.concat(stderr).toString('utf8') });
+      if (failure && failure.stdout === undefined) failure.stdout = Buffer.concat(stdout).toString('utf8');
+      reject(failure);
+    };
+    child.once('error', err => fail(error ?? err));
+    child.once('close', (code, childSignal) => {
+      if (error) fail(error);
+      else {
+        cleanup();
+        if (isolated && queryCode === undefined) reject(new Error('Query process status unavailable'));
+        else resolve({ code: isolated ? queryCode : code, signal: isolated && released ? null : childSignal, stdout: Buffer.concat(stdout).toString('utf8'), stderr: Buffer.concat(stderr).toString('utf8') });
+      }
     });
     // 只有显式 input 才打开管道；默认仍 ignore，不改动进程组、EPIPE 和查询回收。
     if (input !== undefined && child.stdin) {
@@ -318,6 +365,7 @@ export function createMcpRuntime({
   runCli = runPerchCli,
   isTernLive = defaultIsTernBlockLive,
   closePane = defaultClosePaneRef,
+  paneProcess = defaultPaneProcess,
   pollIntervalMs = 250,
   discoverTimeoutMs = 40000,
 } = {}) {
@@ -393,27 +441,49 @@ export function createMcpRuntime({
     } catch { return []; }
   }
 
-  // 1. 只接受启动前不存在的可发送会话；2. 传入 resumeId 时按原 ID 匹配；3. 否则优先同一目录，超时返回空。
-  async function waitForNewNativeSession(provider, targetCwd, beforeIds, timeoutMs, resumeId, signal) {
-    const wantedCwd = canonicalDir(targetCwd);
+  // 只接受进程号与启动身份相同的唯一可发送会话，不按目录或出现顺序猜测。
+  async function waitForProcessSession(provider, pid, timeoutMs, signal) {
+    if (!positivePid(pid)) return undefined;
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
       if (signal?.aborted) throw Object.assign(new Error('Query cancelled'), { name: 'AbortError' });
       const rows = await listProviderSessions(provider, signal);
-      const candidates = rows.filter(row => row?.kind === 'session' && row?.send === true && typeof row?.id === 'string' && !beforeIds.has(row.id));
-      if (resumeId) {
-        const matched = candidates.find(row => extractNativeResumeId(provider, row.id) === resumeId);
-        if (matched) return matched.id;
-      } else {
-        const matched = candidates.find(row => canonicalDir(row.cwd) === wantedCwd) ?? candidates[0];
-        if (matched) return matched.id;
-      }
+      const matches = rows.filter(row => row?.kind === 'session' && row?.send === true && typeof row?.id === 'string' && row.pid === pid);
+      if (matches.length === 1) return matches[0].id;
+      if (matches.length > 1) return undefined;
       const remaining = deadline - Date.now();
       if (remaining <= 0) break;
       await delay(Math.min(pollMs, remaining));
     }
     return undefined;
   }
+
+  // 从启动输出取出窗格。输出被截断或不是 JSON 时不编造窗格。
+  function readStartup(stdout) {
+    try {
+      const parsed = JSON.parse(stdout);
+      return { parsed, paneRef: normalizePaneRef(parsed?.pane) };
+    } catch { return { parsed: undefined, paneRef: undefined }; }
+  }
+
+  // 尚未发现会话时用窗格身份做句柄，关闭后仍禁止同一个句柄重新绑定。
+  function rememberPending(provider, paneRef, sessionCwd) {
+    const id = `native-pane:${paneRef.backend}:${paneRef.id}`;
+    const existing = ownedNative.get(id);
+    if (existing && !existing.closed) return id;
+    if (existing?.closed || owned.has(id)) return undefined;
+    ownedNative.set(id, { provider, pane: paneRef, cwd: sessionCwd, closed: false, pending: true });
+    if (paneRef.backend === 'tern') rightPaneStack.push({ id: paneRef.id, sessionId: id });
+    return id;
+  }
+
+  // 带提示词的 AGY 留待本连接关闭；其余窗格立刻回收，并如实返回是否关掉。
+  async function releaseOpenedPane(paneRef, keepPane, provider, sessionCwd) {
+    if (!paneRef) return { pendingId: undefined, closed: false };
+    if (keepPane) return { pendingId: rememberPending(provider, paneRef, sessionCwd), closed: false };
+    return { pendingId: undefined, closed: await closePane(paneRef) === true };
+  }
+
 
   // 已关闭的原生 ID 仍留在表中，调用时拒绝，避免重新绑定。
   function heldNative(id) {
@@ -423,12 +493,21 @@ export function createMcpRuntime({
     return row;
   }
 
+  // 只有已经绑定到真实会话的窗格可以发送、等待和输入。
+  function heldLiveNative(id) {
+    const row = heldNative(id);
+    if (row.pending) throw new Error('Native session is not registered yet');
+    return row;
+  }
+
+
   // 区分仍打开的托管身份和原生窗格。都没有或已关闭时拒绝。
   function requireOwned(id) {
     validId(id);
     const managed = owned.get(id);
     if (managed && !managed.closed) return 'managed';
     const native = ownedNative.get(id);
+    if (native?.pending) throw new Error('Native session is not registered yet');
     if (native && !native.closed) return 'native';
     throw new Error('Session is not owned by this MCP connection or is closed');
   }
@@ -441,11 +520,9 @@ export function createMcpRuntime({
     return undefined;
   }
 
-  // 1. 先记下启动前的会话；2. 未指定目标的右侧窗格向下堆叠；3. 提示词只通过 --prompt 传给主线。
+  // 1. 未指定目标的右侧窗格向下堆叠；2. 提示词只通过 --prompt 传给主线；3. 取消时也回收已经打开的窗格。
   async function launchNativePane(spec) {
     const { args, provider, roleCfg, sessionCwd, promptText, signal } = spec;
-    const beforeRows = await listProviderSessions(provider, signal);
-    const beforeIds = new Set(beforeRows.filter(row => row?.kind === 'session' && row?.send === true && typeof row?.id === 'string').map(row => row.id));
     const stackTarget = args.pane === 'right' && args.target === undefined && args.split === undefined
       ? await findLiveRightStackTarget() : undefined;
     const cliArgs = ['start', provider, '--native', '--pane', args.pane, '--json', '--cwd', sessionCwd];
@@ -460,24 +537,47 @@ export function createMcpRuntime({
     }
     if (args.workspace !== undefined) cliArgs.push('--workspace', args.workspace);
     if (args.tab !== undefined) cliArgs.push('--tab', args.tab);
-    const started = await runOwnedQuery(cliArgs, 45000, signal);
-    if (started.code !== 0 || started.signal) throw new Error(started.stderr.trim() || 'perch start --native failed');
-    let parsed;
-    try { parsed = JSON.parse(started.stdout); } catch { throw new Error('Invalid native startup response'); }
-    const paneRef = normalizePaneRef(parsed?.pane);
-    if (!paneRef) throw new Error('Invalid native startup response');
     const keepPane = provider === 'agy' && args.prompt !== undefined;
+    let started;
+    try {
+      started = await runOwnedQuery(cliArgs, 45000, signal);
+    } catch (error) {
+      if (signal?.aborted || error?.name === 'AbortError') await releaseOpenedPane(readStartup(error?.stdout).paneRef, keepPane, provider, sessionCwd);
+      throw error;
+    }
+    return bindStartedPane({ started, provider, roleCfg, sessionCwd, signal, keepPane });
+  }
+
+  // 1. 取消或失败时登记或关闭已打开的窗格；2. 只用回执或该窗格的进程号绑定；3. 多个同号会话不猜测。
+  async function bindStartedPane({ started, provider, roleCfg, sessionCwd, signal, keepPane }) {
+    const startup = readStartup(started.stdout);
+    if (started.signal || signal?.aborted) {
+      await releaseOpenedPane(startup.paneRef, keepPane, provider, sessionCwd);
+      throw Object.assign(new Error('Query cancelled'), { name: 'AbortError' });
+    }
+    if (started.code !== 0) {
+      if (startup.paneRef) await releaseOpenedPane(startup.paneRef, false, provider, sessionCwd);
+      throw new Error(started.stderr.trim() || 'perch start --native failed');
+    }
+    const paneRef = startup.paneRef;
+    if (!paneRef) throw new Error('Invalid native startup response');
+    let pid = receiptPid(startup.parsed);
+    if (!pid) pid = positivePid((await paneProcess(paneRef))?.pid);
     let discoveredId;
     try {
-      discoveredId = await waitForNewNativeSession(provider, sessionCwd, beforeIds, discoverMs, undefined, signal);
+      discoveredId = await waitForProcessSession(provider, pid, discoverMs, signal);
     } catch (error) {
-      if (!keepPane) await closePane(paneRef);
+      if (signal?.aborted || error?.name === 'AbortError') await releaseOpenedPane(paneRef, keepPane, provider, sessionCwd);
+      else if (!keepPane) await closePane(paneRef);
       throw error;
     }
     if (!discoveredId) {
-      if (keepPane) throw new Error(`Native ${provider} session did not register in time (${Math.round(discoverMs / 1000)}s). The prompt may already be running; pane ${JSON.stringify(paneRef)} was left open.`);
-      await closePane(paneRef);
-      throw new Error(`Native ${provider} pane opened, but no controllable session registered in time (${Math.round(discoverMs / 1000)}s). Orphan pane closed.`);
+      const released = await releaseOpenedPane(paneRef, keepPane, provider, sessionCwd);
+      const seconds = Math.round(discoverMs / 1000);
+      if (keepPane) throw new Error(`Native ${provider} session did not register in time (${seconds}s). The prompt may already be running; pane ${JSON.stringify(paneRef)} was left open.${released.pendingId ? ` pending ${released.pendingId}` : ''}`);
+      throw new Error(released.closed
+        ? `Native ${provider} pane opened, but no controllable session registered in time (${seconds}s). Orphan pane closed.`
+        : `Native ${provider} pane opened, but no controllable session registered in time (${seconds}s). Orphan pane could not be closed; pane ${JSON.stringify(paneRef)} may still be open.`);
     }
     validId(discoveredId);
     if (owned.has(discoveredId) || ownedNative.has(discoveredId)) {
@@ -485,9 +585,10 @@ export function createMcpRuntime({
       throw new Error('Native session ID is already owned; refusing rebind');
     }
     if (paneRef.backend === 'tern') rightPaneStack.push({ id: paneRef.id, sessionId: discoveredId });
-    ownedNative.set(discoveredId, { provider, pane: paneRef, cwd: sessionCwd, closed: false });
+    ownedNative.set(discoveredId, { provider, pane: paneRef, cwd: sessionCwd, closed: false, pending: false });
     return { id: discoveredId, provider, mode: 'native', ...(roleCfg ? { role: roleCfg.name } : {}), pane: paneRef };
   }
+
 
   // 1. 解析角色和提示词；2. 原生启动不进入托管私有入口；3. 整段发现都放在窗格锁里。
   async function startNative(args, signal) {
@@ -521,7 +622,7 @@ export function createMcpRuntime({
 
   // 原生 AGY 的 steer 在进入 CLI 前拒绝；其他原生会话仍把 --steer 交给主线。
   async function sendNative(args, signal) {
-    const row = heldNative(args.id);
+    const row = heldLiveNative(args.id);
     if (typeof args.text !== 'string' || !args.text.trim() || args.text.includes('\0') || Buffer.byteLength(args.text) > 65536) throw new Error('text must be non-empty and at most 64 KiB without NUL');
     if (args.steer !== undefined && typeof args.steer !== 'boolean') throw new Error('steer must be a boolean');
     if (args.steer === true && row.provider === 'agy') throw new Error('--steer is supported only for OMP, Codex, Claude and managed AGY');
@@ -537,7 +638,7 @@ export function createMcpRuntime({
 
   // 等待本连接的原生会话，不附带托管代际参数。
   async function waitNative(args, signal) {
-    heldNative(args.id);
+    heldLiveNative(args.id);
     const seconds = waitSeconds(args.timeout);
     const result = await runOwnedQuery(['wait', args.id, '--json', '--timeout', String(seconds)], seconds * 1000 + 15000, signal);
     let data;
@@ -548,7 +649,7 @@ export function createMcpRuntime({
 
   // 读取本连接原生会话的历史。已关闭 ID 不能改走公开历史。
   async function historyNative(args, signal) {
-    heldNative(args.id);
+    heldLiveNative(args.id);
     if (args.limit !== undefined && (!Number.isSafeInteger(args.limit) || args.limit < 1 || args.limit > 500)) throw new Error('limit must be between 1 and 500');
     if (args.all !== undefined && typeof args.all !== 'boolean') throw new Error('all must be a boolean');
     if (args.all && args.limit !== undefined) throw new Error('all and limit cannot be combined');
@@ -562,7 +663,7 @@ export function createMcpRuntime({
 
   // 1. 只打到本连接的原生窗格；2. key 不能和文本或 enter 同时使用；3. 参数对齐主线 input。
   async function inputNative(args, signal) {
-    heldNative(args.id);
+    heldLiveNative(args.id);
     let cliArgs;
     if (args.key !== undefined) {
       if (typeof args.key !== 'string' || !supportedTerminalKeys.includes(args.key.toLowerCase())) throw new Error('key must be a supported terminal key');
@@ -584,6 +685,14 @@ export function createMcpRuntime({
   // 1. 先关闭会话；2. 再关闭窗格；3. 至少一项成功才记下关闭并禁止重绑。
   async function closeNative(args, signal) {
     const row = heldNative(args.id);
+    if (row.pending) {
+      const paneClosed = await closePane(row.pane) === true;
+      if (!paneClosed) throw new Error(`Orphan pane could not be closed; pane ${JSON.stringify(row.pane)} may still be open.`);
+      removePaneFromStack(args.id);
+      row.closed = true;
+      row.pane = undefined;
+      return { id: args.id, closed: true };
+    }
     const result = await runOwnedQuery(['close', args.id, '--json'], 30000, signal);
     let data;
     try { data = JSON.parse(result.stdout); } catch { /* 会话回执损坏时仍尝试关窗格 */ }
