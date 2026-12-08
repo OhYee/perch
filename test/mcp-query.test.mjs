@@ -51,11 +51,86 @@ test('query MCP exposes only implemented reads and validates arguments', async t
   assert.equal((await rt.handleMessage(call(6, 'perch_history', { id: 'omp:test', unknown: true }))).result.isError, true);
   assert.equal(calls.length, 3);
   const resources = await rt.handleMessage({ jsonrpc: '2.0', id: 7, method: 'resources/list' });
-  assert.deepEqual(resources.result.resources.map(item => item.uri), ['perch://roles']);
+  assert.deepEqual(resources.result.resources.map(item => item.uri), ['perch://roles', 'perch://system']);
   const roles = await rt.handleMessage({ jsonrpc: '2.0', id: 8, method: 'resources/read', params: { uri: 'perch://roles' } });
   assert.equal(JSON.parse(roles.result.contents[0].text).roles[0].name, 'reviewer');
   assert.equal(await rt.handleMessage({ jsonrpc: '2.0', method: 'notifications/initialized' }), null);
   assert.equal((await rt.handleMessage({ jsonrpc: '2.0', id: 9, method: 'no/such/method' })).error.code, -32601);
+});
+
+test('system resource renders roles and project overrides through the CLI', async t => {
+  const { root, env } = await fixture(t);
+  const { createMcpRuntime } = await import('../mcp.mjs');
+  const rt = createMcpRuntime({ cwd: root, env });
+  const request = { jsonrpc: '2.0', id: 1, method: 'resources/read', params: { uri: 'perch://system' } };
+  const read = async () => {
+    const response = await rt.handleMessage(request);
+    assert.equal(response.error, undefined, JSON.stringify(response));
+    assert.equal(response.result.contents[0].mimeType, 'text/markdown');
+    return response.result.contents[0].text;
+  };
+  assert.match(await read(), /reviewer/);
+  await mkdir(join(root, '.perch'));
+  await writeFile(join(root, '.perch', 'SYSTEM.md'), 'Project instructions\n\n{{roles}}');
+  const overridden = await read();
+  assert.match(overridden, /^Project instructions/);
+  assert.match(overridden, /评审/);
+  assert.doesNotMatch(overridden, /\{\{roles\}\}/);
+  await rm(join(root, '.perch', 'SYSTEM.md'));
+  const outside = await mkdtemp(join(tmpdir(), 'perch-system-outside-'));
+  t.after(() => rm(outside, { recursive: true, force: true }));
+  await writeFile(join(outside, 'secret.md'), 'OUTSIDE_SENTINEL');
+  await symlink(join(outside, 'secret.md'), join(root, '.perch', 'SYSTEM.md'));
+  assert.doesNotMatch(await read(), /OUTSIDE_SENTINEL/);
+  await rm(join(root, '.perch', 'SYSTEM.md'));
+  await symlink(outside, join(root, 'escape'));
+  await writeFile(join(root, '.perch', 'config.yml'), 'systemPromptFiles:\n  - ./escape/secret.md\n');
+  assert.doesNotMatch(await read(), /OUTSIDE_SENTINEL/);
+  await writeFile(join(root, '.perch', 'config.yml'), '');
+  await writeFile(join(root, '.perch', 'SYSTEM.md'), 'OVERSIZED_SENTINEL' + 'x'.repeat(256 * 1024));
+  assert.doesNotMatch(await read(), /OVERSIZED_SENTINEL/);
+});
+
+test('system resource uses cancellable bounded query channel', async t => {
+  const { root, env } = await fixture(t);
+  const { createMcpRuntime } = await import('../mcp.mjs');
+  let received;
+  const rt = createMcpRuntime({ cwd: root, env, runCli: async (args, options) => {
+    received = { args, options };
+    return ok({ prompt: 'Rendered instructions', warnings: [] });
+  } });
+  const response = await rt.handleMessage({ jsonrpc: '2.0', id: 1, method: 'resources/read', params: { uri: 'perch://system' } });
+  assert.equal(response.result?.contents[0].text, 'Rendered instructions');
+  assert.deepEqual(received.args, ['--perch-internal-system']);
+  assert.equal(received.options.cwd, root);
+  assert.equal(received.options.timeoutMs, 15000);
+  assert.ok(received.options.signal);
+});
+
+test('MCP stdio cwd selects and canonicalizes project and rejects invalid paths', { timeout: 15000 }, async t => {
+  const { root, env } = await fixture(t);
+  const project = join(root, ' project ');
+  await mkdir(join(project, '.perch'), { recursive: true });
+  await writeFile(join(project, '.perch', 'SYSTEM.md'), 'CWD_PROJECT_SENTINEL');
+  await symlink(project, join(root, 'project-link'));
+  for (const cwd of [project, join(root, 'project-link')]) {
+    const child = spawn(process.execPath, [cli, 'mcp', '--stdio', '--cwd', cwd], { cwd: root, env });
+    t.after(() => { if (child.exitCode === null) child.kill('SIGKILL'); });
+    let output = '', stderr = '';
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    child.stdin.on('error', () => {});
+    const closed = new Promise(resolve => child.once('close', resolve));
+    child.stdout.on('data', chunk => { output += chunk; if (output.includes('\n')) child.stdin.end(); });
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'resources/read', params: { uri: 'perch://system' } }) + '\n');
+    assert.equal(await closed, 0, stderr);
+    assert.match(JSON.parse(output).result.contents[0].text, /^CWD_PROJECT_SENTINEL/);
+  }
+  await writeFile(join(root, 'file'), 'not a directory');
+  for (const cwd of [join(root, 'missing'), join(root, 'file'), '']) {
+    const result = spawnSync(process.execPath, [cli, 'mcp', '--stdio', '--cwd', cwd], { cwd: root, env, input: '', encoding: 'utf8', timeout: 3000 });
+    assert.equal(result.status, 1, result.stderr);
+    assert.equal(result.stdout, '');
+  }
 });
 
 test('query MCP stdio preserves UTF-8 framing and returns parse errors', async t => {

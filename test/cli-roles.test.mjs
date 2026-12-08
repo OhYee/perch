@@ -52,6 +52,20 @@ test('roles lists merged configuration and sources without launching providers',
   }
 });
 
+test('roles JSON includes effective maxConcurrent without internal configuration', async t => {
+  const f = await fixture(t);
+  const query = () => {
+    const result = f.run('roles', '--cwd', f.project, '--json');
+    assert.equal(result.status, 0, result.stderr);
+    const data = JSON.parse(result.stdout);
+    assert.equal(Object.hasOwn(data, 'guard'), false);
+    return data;
+  };
+  assert.equal(query().maxConcurrent, 0);
+  await writeFile(join(f.project, '.perch', 'config.yml'), 'maxConcurrent: 3\nroles:\n  scout: omp\n');
+  assert.equal(query().maxConcurrent, 3);
+});
+
 test('unknown roles and conflicting providers fail before launching anything', async t => {
   const f = await fixture(t);
   for (const role of ['absent', 'toString', '__proto__']) {
