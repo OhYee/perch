@@ -187,7 +187,7 @@ jobs:
         run: node .github/scripts/release-intent.mjs
 
   release:
-    needs: [test, secret-scan, release-intent, portable-smoke]
+    needs: [test, secret-scan, release-intent, portable-smoke, macos-process-test]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.release-intent.outputs.release == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30

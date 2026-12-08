@@ -1,11 +1,22 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { promisify } from 'node:util';
 
 // Linux 上未回收的僵尸仍能通过 signal 0；确认父进程及内核状态后再接管。
 export function startupChildAvailable(child) {
   if (!Number.isSafeInteger(child?.pid) || child.pid <= 0 || child.exitCode !== null || child.signalCode !== null) return false;
-  // 非 Linux 沿用 ChildProcess 已观测的状态，未验证退出通知之前的竞态。
+  if (process.platform === 'darwin') {
+    if (child.pid === process.pid) return false;
+    try {
+      const probe = spawnSync('/bin/ps', ['-p', String(child.pid), '-o', 'pid=,ppid=,stat='], {
+        encoding: 'utf8', timeout: 1000, killSignal: 'SIGKILL',
+      });
+      if (probe.error || probe.status !== 0 || !Number.isSafeInteger(probe.pid) || probe.pid <= 0 || child.pid === probe.pid || typeof probe.stdout !== 'string') return false;
+      const match = /^\s*(\d+)\s+(\d+)\s+([IRSTU][A-Za-z+<>]*)\s*$/.exec(probe.stdout);
+      return match !== null && match[1] === String(child.pid) && match[2] === String(process.pid) && !match[3].includes('E') && child.exitCode === null && child.signalCode === null;
+    } catch { return false; }
+  }
+  // 其他非 Linux 平台沿用 ChildProcess 已观测的状态。
   if (process.platform !== 'linux') return true;
   try {
     const raw = readFileSync(`/proc/${child.pid}/stat`, 'utf8');
