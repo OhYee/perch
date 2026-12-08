@@ -1,0 +1,35 @@
+# Example: Hybrid Tech Lead (main agent handles small edits, delegates heavy backend/review)
+# Copy to ~/.config/perch/config.yml and replace provider/model values with models available on your machine.
+
+defaults:
+  native: true
+  layout: stack
+  idleCloseSeconds: 300
+  maxConcurrent: 3
+
+disableTools:
+  - task
+
+roles:
+  backend:
+    label: Heavy Backend Worker
+    provider: codex
+    write: true
+    capabilities: Self-contained backend, algorithm, and data-processing modules with frozen interfaces
+    constraints: Follow the specified interface and acceptance tests
+
+  reviewer:
+    label: Pre-Merge Reviewer
+    provider: omp
+    model: reasoning-model
+    write: false
+    capabilities: Independent code review before merge (blocking vs advisory, max 2 rounds)
+    constraints: Strictly read-only
+
+  advisor:
+    label: Second-Opinion Advisor
+    provider: agy
+    model: long-context-model
+    write: false
+    capabilities: Independent blind design proposals, UX/copy review, long-context analysis
+    constraints: Strictly read-only

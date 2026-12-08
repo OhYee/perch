@@ -4,6 +4,12 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { translateDiagnostic } from '../diagnostics.mjs';
 
+test('OMP busy diagnostic offers steering in Chinese and preserves English', () => {
+  const source = 'OMP session is busy';
+  assert.equal(translateDiagnostic(source, 'zh'), 'OMP 会话正在执行上一轮任务（本条消息已拒绝、未入队，请等空闲后重发，或使用 --steer 中途纠偏）');
+  assert.equal(translateDiagnostic(source, 'en'), source);
+});
+
 test('diagnostics non-Claude known adapter reasons and errors', () => {
   const cases = [
     ['OMP session has not enabled the local Perch extension', 'OMP 会话未启用本地 Perch 扩展'],
