@@ -269,6 +269,26 @@ async function fixture(t) {
   return { root, home, cwd, env: { HOME: home } };
 }
 
+for (const [name, idleCloseSeconds, roles] of [
+  ['hybrid-lead', 300, ['backend', 'reviewer', 'advisor']],
+  ['pure-secretary', 600, ['scout', 'architect', 'coder', 'reviewer']],
+]) {
+  test(`standalone ${name} example loads through loadPerchConfig`, async t => {
+    const { home, cwd, env } = await fixture(t);
+    const source = fs.readFileSync(new URL(`../examples/${name}.yml`, import.meta.url), 'utf8');
+    assert.doesNotMatch(source, /guard:/);
+    await writeFile(join(home, '.config', 'perch', 'config.yml'), source);
+    const cfg = loadPerchConfig({ cwd, env });
+    assert.equal(cfg.native, true);
+    assert.equal(cfg.layout, 'stack');
+    assert.equal(cfg.idleCloseSeconds, idleCloseSeconds);
+    assert.equal(cfg.maxConcurrent, 3);
+    assert.deepEqual(Object.keys(cfg.roles), roles);
+    if (name === 'hybrid-lead') assert.deepEqual(cfg.disableTools, ['task']);
+    else assert.deepEqual(cfg.allowTools, ['perch', 'board', 'read', 'ask']);
+  });
+}
+
 test('standalone layers combine with OMP configuration and project roles take precedence', async t => {
   const { home, cwd, env } = await fixture(t);
   const globalOmp = join(home, '.omp', 'agent', 'config.yml');

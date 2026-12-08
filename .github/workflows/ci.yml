@@ -41,6 +41,8 @@ jobs:
         run: npm test
       - name: Verify MCP system and roles independently
         run: node --test --test-concurrency=1 test/cli-roles.test.mjs test/mcp-query.test.mjs
+      - name: Verify standalone examples and busy diagnostics independently
+        run: node --experimental-strip-types --test --test-concurrency=1 test/perch-config.test.mjs test/diagnostics.test.mjs
       - name: Verify pane recovery independently
         run: node --experimental-strip-types --test --test-concurrency=1 test/pane-recovery.test.mjs
       - name: Test Neovim plugin
