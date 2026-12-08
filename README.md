@@ -445,7 +445,7 @@ macOS 使用的进程启动时间精度为秒，同一秒内 PID 被复用时不
 perch integration install agy
 ```
 
-该命令会在 `~/.gemini/config/plugins/perch/` 下写入 `plugin.json` 和 `hooks.json`（注册 `SessionStart`、`PreInvocation`、`Stop` 三个 hook），不会覆盖已有外部文件或符号链接；运行中的 `agy` TUI 需重启后生效。启用后，Perch 在 `agy` 闲置期间也能持续识别对话身份，从 `transcript.jsonl` 读取持久化历史（`history`）、通过 `wait` 等待本轮结束，并在 Tern、Herdr 或 tmux 窗格前台校验通过后支持 `input` 和 `send`（短单行消息直接输入并回车；多行或超长消息写入私有临时文件后注入单行引用指令）。
+该命令会在 `~/.gemini/config/plugins/perch/` 下写入 `plugin.json`、`hooks.json`（注册 `SessionStart`、`PreInvocation`、`Stop` 三个 hook）、`mcp_config.json`（用当前可执行文件启动 Perch MCP，参数以 `mcp --stdio` 结束；工作目录由启动进程决定，需要时再加 `--cwd`）和 `skills/perch/SKILL.md`。已有的 `mcp_config.json` 或其符号链接会原样保留并提示跳过；其他已有外部文件或符号链接不会被覆盖。运行中的 `agy` TUI 需重启后生效。启用后，Perch 在 `agy` 闲置期间也能持续识别对话身份，从 `transcript.jsonl` 读取持久化历史（`history`）、通过 `wait` 等待本轮结束，并在 Tern、Herdr 或 tmux 窗格前台校验通过后支持 `input` 和 `send`（短单行消息直接输入并回车；多行或超长消息写入私有临时文件后注入单行引用指令）。
 
 外部 ACP 客户端也可使用同一 hook 报告对话，前提是该客户端启动的 `agy acp` 实际加载了 hook，且会话开始或后续调用产生报告。Perch 检查回调的进程祖先、可执行文件和进程代际；hook 报告的对话 ID 仍是自报线索，不能排除 agy 的其他后代冒充回调，也**不能证明对话仍在客户端中打开**。同一 ACP 进程可报告多个对话。ACP 观察项不支持 `history`、`input`、`send`、`wait` 或 `close`，状态始终为 `unknown`；进程退出后观察结果失效。托管的 Perch ACP 对话仍使用自己的桥接能力。
 

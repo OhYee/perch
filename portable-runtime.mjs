@@ -18,6 +18,7 @@ export const kind = native ? 'native' : portable ? 'mjs' : 'package';
 export const entry = native ? process.execPath : fileURLToPath(portable ? import.meta.url : new URL('./cli.mjs', import.meta.url));
 
 export const embeddedOmpExtension = typeof __PERCH_OMP_EXTENSION__ === 'string' ? __PERCH_OMP_EXTENSION__ : null;
+export const embeddedAgySkill = typeof __PERCH_AGY_SKILL__ === 'string' ? __PERCH_AGY_SKILL__ : null;
 
 export function cliInvocation() {
   if (native) return [process.execPath];

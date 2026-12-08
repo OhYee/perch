@@ -47,6 +47,7 @@ const banner = target === 'mjs'
   ? `#!/usr/bin/env node\n${licenses}import { createRequire as __perchCreateRequire } from 'node:module';\nconst require = __perchCreateRequire(import.meta.url);\n`
   : licenses;
 await mkdir(dirname(output), { recursive: true });
+const agySkill = await readFile(join(root, 'skills/perch/SKILL.md'), 'utf8');
 const result = await build({
   ...common,
   entrypoints: [join(root, 'scripts/portable-entry.mjs')],
@@ -58,6 +59,7 @@ const result = await build({
     __PERCH_REPOSITORY__: JSON.stringify(repository),
     __PERCH_NATIVE__: String(target !== 'mjs'),
     __PERCH_OMP_EXTENSION__: JSON.stringify(await extension.outputs[0].text()),
+    __PERCH_AGY_SKILL__: JSON.stringify(agySkill),
     'process.env.WS_NO_BUFFER_UTIL': '"1"',
     'process.env.WS_NO_UTF_8_VALIDATE': '"1"',
   },
