@@ -866,17 +866,24 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
+  // 原生 AGY 的进程句柄会变化，名额与关闭屏障按持久对话身份关联。
+  function workerKey(id: string): string {
+    const resumeId = id.startsWith('agy:native-') ? extractNativeResumeId('agy', id) : undefined;
+    return resumeId ? `agy:native:${resumeId.toLowerCase()}` : id;
+  }
+
   // 在首次异步前预留名额；同一运行任务的 steer/queued 共享已有名额。
   function reserveWorker(id: string | undefined, maxConcurrent: number): WorkerOperation {
     if (stopping) throw new Error('Perch session is shutting down.');
-    if (id && (closingWorkers.has(id) || uncertainWorkers.has(id) || uncertainCloses.has(id))) {
+    const key = id ? workerKey(id) : undefined;
+    if (key && [...closingWorkers, ...uncertainWorkers, ...uncertainCloses].some(target => workerKey(target) === key)) {
       throw new Error(`Worker ${id} is closing or its outcome is unknown; inspect it before retrying.`);
     }
-    const active = new Set<string | WorkerOperation>([...uncertainWorkers, ...uncertainCloses]);
-    for (const task of tasks.values()) if (task.state === 'running') active.add(task.id);
-    for (const pending of workerOperations) active.add(pending.id ?? pending);
-    for (const closing of closingWorkers) active.add(closing);
-    if ((!id || !active.has(id)) && maxConcurrent > 0 && active.size >= maxConcurrent) {
+    const active = new Set<string | WorkerOperation>([...uncertainWorkers, ...uncertainCloses].map(workerKey));
+    for (const task of tasks.values()) if (task.state === 'running') active.add(workerKey(task.id));
+    for (const pending of workerOperations) active.add(pending.id ? workerKey(pending.id) : pending);
+    for (const closing of closingWorkers) active.add(workerKey(closing));
+    if ((!key || !active.has(key)) && maxConcurrent > 0 && active.size >= maxConcurrent) {
       throw new Error(`Perch maxConcurrent limit reached (${active.size}/${maxConcurrent}). Wait for or close a worker.`);
     }
     const { promise, resolve } = Promise.withResolvers<void>();
@@ -1585,8 +1592,10 @@ export default function (pi: ExtensionAPI) {
   }
 
   async function closeTrackedWorker(id: string, signal?: AbortSignal): Promise<{ id: string; closed: boolean; paneClosed?: boolean }> {
-    if (closingWorkers.has(id)) throw new Error(`Worker ${id} is already closing.`);
-    const pending = [...workerOperations].filter(op => op.id === id || op.originId === id);
+    const key = workerKey(id);
+    if ([...closingWorkers].some(target => workerKey(target) === key)) throw new Error(`Worker ${id} is already closing.`);
+    const pending = [...workerOperations].filter(op => workerKey(op.id ?? '') === key || workerKey(op.originId ?? '') === key);
+    if (pending.some(op => op.originId && op.originId !== id)) throw new Error('Native worker identity changed; inspect the current handle before closing.');
     if (!tasks.has(id) && retiredWorkers.has(id) && !pending.length && !uncertainWorkers.has(id) && !uncertainCloses.has(id)) {
       return { id, closed: true };
     }
