@@ -145,7 +145,7 @@ perch history "$id" --limit 10
 
 ### MCP 会话服务
 
-在 MCP 客户端中配置命令 `perch`、参数 `mcp --stdio`。服务提供 `perch_roles`、`perch_list`、`perch_history`、`perch_start`、`perch_send`、`perch_wait`、`perch_wait_all`、`perch_close` 和 `perch://roles`，支持换行分隔 JSON 和 Content-Length 帧。客户端可以读取当前系统用户可访问的本机会话内容，并创建全权限托管会话；仅向可信客户端开放，在可信工作目录启动。`write: false` 是角色提示词约束，不提供权限隔离。
+在 MCP 客户端中配置命令 `perch`、参数 `mcp --stdio`。服务提供 `perch_roles`、`perch_list`、`perch_history`、`perch_start`、`perch_send`、`perch_wait`、`perch_wait_all`、`perch_close`、`perch_debate` 和 `perch://roles`，支持换行分隔 JSON 和 Content-Length 帧。`perch_debate` 调用本地 `perch debate`；submit 和 respond 的 JSON 规格经 stdin 传入，不放进进程参数。客户端可以读取当前系统用户可访问的本机会话内容，并创建全权限托管会话；仅向可信客户端开放，在可信工作目录启动。`write: false` 是角色提示词约束，不提供权限隔离。
 
 `perch_start` 接受 `provider` 或 `role`，以及可选的 `cwd`、`model`、`executable`（仅 Claude），只创建会话，不发送提示词。保存返回的 `id`，用 `perch_send({id, text, steer?})` 发送，用 `perch_wait({id, timeout?})` 等待，用 `perch_history({id, limit?})` 读取回复，最后显式 `perch_close({id})`。发送文本最多 64 KiB，支持多行；`accepted: null` 表示投递未知，必须先检查历史，不能自动重发。等待默认 30 秒，范围 0–86400 秒；`perch_wait_all({ids, timeout?})` 并行等待最多 8 个不同 ID，逐项返回状态或错误，超时按每个会话计算。`timeout` 不取消提供方工作，`needs_input` 需要人工处理。
 
