@@ -20,17 +20,20 @@ const tools = [
   { name: 'perch_wait', description: 'Wait for an owned session. Timeout does not cancel provider work; needs_input requires human action.', inputSchema: { type: 'object', additionalProperties: false, properties: { id: idSchema, timeout: timeoutSchema }, required: ['id'] } },
   { name: 'perch_wait_all', description: 'Wait concurrently for up to eight owned sessions, preserving each status or error. timeout applies to each session.', inputSchema: { type: 'object', additionalProperties: false, properties: { ids: { type: 'array', items: idSchema, minItems: 1, maxItems: MAX_QUERIES, uniqueItems: true }, timeout: timeoutSchema }, required: ['ids'] } },
   { name: 'perch_close', description: 'Close an owned session, interrupting any remaining work. The ID cannot be rebound in this MCP connection.', inputSchema: { type: 'object', additionalProperties: false, properties: { id: idSchema }, required: ['id'] } },
+  { name: 'perch_debate', description: 'Run a local perch debate operation. submit and respond send their JSON spec on stdin, not in process arguments. Actor and viewer names are self-reported, not authenticated identities.', inputSchema: { type: 'object', additionalProperties: false, required: ['op'], properties: { op: { type: 'string', enum: ['open', 'submit', 'respond', 'status', 'brief'] }, id: { type: 'string', minLength: 1, maxLength: 64 }, topic: { type: 'string', minLength: 1, maxLength: 500 }, mode: { type: 'string', enum: ['blind', 'open'] }, participants: { type: 'string', minLength: 1, description: 'Comma-separated actor names, matching perch debate open --participants.' }, maxRounds: { type: 'integer', minimum: 1, maximum: 10 }, noEvidence: { type: 'boolean' }, actor: { type: 'string', minLength: 1, maxLength: 64 }, dispute: { type: 'string', minLength: 1, maxLength: 64 }, viewer: { type: 'string', minLength: 1, maxLength: 64 }, stdin: { description: 'JSON claims array for submit, or a response object with only stance, evidence, and summary for respond.', anyOf: [{ type: 'string', minLength: 1 }, { type: 'array', minItems: 1, maxItems: 30, items: { type: 'object' } }, { type: 'object', additionalProperties: false, properties: { stance: { type: 'string' }, evidence: { type: 'string' }, summary: { type: 'string' } } }] } } } },
 ];
 
-export function runPerchCli(args, { timeoutMs, env, signal, cwd, invocation = cliInvocation() }) {
+export function runPerchCli(args, { timeoutMs, env, signal, cwd, input, invocation = cliInvocation() }) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(Object.assign(new Error('Query cancelled'), { name: 'AbortError' }));
+    if (input !== undefined && typeof input !== 'string') return reject(new Error('input must be a string'));
     const [command, ...prefix] = invocation;
     const isolated = process.platform !== 'win32';
     // 组长等待查询及其输出结束，防止 CLI 先退出后组号被复用。
     const guardian = 'trap ":" TERM; (trap "" TERM; IFS= read -r _ <&4 || kill -KILL "-$$") 1>&- 2>&- 3>&- & monitor=$!; "$@" 3>&- 4<&- & query=$!; exec 1>&- 2>&- 4<&-; wait "$query"; status=$?; if [ "$status" -eq 143 ]; then wait "$query" 2>/dev/null || :; fi; printf "%s\\n" "$status" >&3; while :; do wait "$monitor"; status=$?; [ "$status" -ge 128 ] || break; done; kill -KILL "-$$"';
+    const stdin = input === undefined ? 'ignore' : 'pipe';
     const child = spawn(isolated ? '/bin/sh' : command, isolated ? ['-c', guardian, 'perch-query', command, ...prefix, ...args] : [...prefix, ...args], {
-      stdio: isolated ? ['ignore', 'pipe', 'pipe', 'pipe', 'pipe'] : ['ignore', 'pipe', 'pipe'], env, cwd, detached: isolated,
+      stdio: isolated ? [stdin, 'pipe', 'pipe', 'pipe', 'pipe'] : [stdin, 'pipe', 'pipe'], env, cwd, detached: isolated,
     });
     let stdout = [], stdoutSize = 0, stderr = [], stderrSize = 0, error, queryCode, statusText = '', stdoutEnded = false, stderrEnded = false, released = false, killTimer;
     const stop = (sig = 'SIGKILL') => {
@@ -82,6 +85,11 @@ export function runPerchCli(args, { timeoutMs, env, signal, cwd, invocation = cl
       else if (isolated && queryCode === undefined) reject(new Error('Query process status unavailable'));
       else resolve({ code: isolated ? queryCode : code, signal: isolated && released ? null : childSignal, stdout: Buffer.concat(stdout).toString('utf8'), stderr: Buffer.concat(stderr).toString('utf8') });
     });
+    // 只有显式 input 才打开管道；默认仍 ignore，不改动进程组、EPIPE 和查询回收。
+    if (input !== undefined && child.stdin) {
+      child.stdin.on('error', () => {});
+      child.stdin.end(input, 'utf8');
+    }
   });
 }
 
@@ -101,6 +109,96 @@ function toolFailed(name, data) {
   if (name === 'perch_wait_all' && Array.isArray(data)) return data.some(row => toolFailed('perch_wait', row));
   return data?.incomplete === true || (isObject(data) && Object.hasOwn(data, 'accepted') && data.accepted !== true) ||
     (name === 'perch_wait' && ['failed', 'interrupted', 'needs_input'].includes(data?.status));
+}
+
+const debateOps = new Set(['open', 'submit', 'respond', 'status', 'brief']);
+const debateIdPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const debateAllowed = {
+  open: ['topic', 'mode', 'participants', 'maxRounds', 'noEvidence'],
+  submit: ['id', 'actor', 'stdin'],
+  respond: ['id', 'actor', 'dispute', 'stdin'],
+  status: ['id', 'viewer'],
+  brief: ['id'],
+};
+
+// 拒绝空值、NUL、控制字符和会被当成选项的前导短横线。
+function debateText(value, field, required = false, max = 500) {
+  if (value === undefined) {
+    if (required) throw new Error(`${field} is required`);
+    return undefined;
+  }
+  if (typeof value !== 'string' || value.includes('\0')) throw new Error(`${field} must be a string without NUL`);
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > max || trimmed.startsWith('-') || /[\u0000-\u001f\u007f]/.test(trimmed)) {
+    throw new Error(`${field} must be a visible value of at most ${max} characters`);
+  }
+  return trimmed;
+}
+
+// 沿用主线的逗号分隔名单：去掉每段空白，并限制为 2 到 6 个不重复的名字。
+function debateParticipants(value) {
+  const names = debateText(value, 'participants', true, 500).split(',').map(name => name.trim());
+  if (names.some(name => !name) || new Set(names).size !== names.length || names.length < 2 || names.length > 6) {
+    throw new Error('participants must contain 2 to 6 unique actor names');
+  }
+  for (const name of names) debateText(name, 'participant', true, 64);
+  return names.join(',');
+}
+
+// 1. 缺省和空白直接拒绝；2. 字符串原样保留并保证以换行结束；3. 只接受该操作对应的 JSON 形状。
+function debatePayload(op, value) {
+  if (value === undefined || value === null || value === '') throw new Error('stdin is required');
+  let parsed, wire;
+  if (typeof value === 'string') {
+    if (value.includes('\0') || !value.trim()) throw new Error('stdin must be JSON without NUL');
+    if (Buffer.byteLength(value) > 1024 * 1024) throw new Error('Debate payload exceeds 1 MiB');
+    try { parsed = JSON.parse(value); }
+    catch { throw new Error(op === 'respond' ? 'Invalid debate response JSON' : 'Invalid debate claims JSON'); }
+    wire = value.endsWith('\n') ? value : `${value}\n`;
+  } else {
+    parsed = value;
+    wire = `${JSON.stringify(value)}\n`;
+  }
+  if (Buffer.byteLength(wire) > 1024 * 1024) throw new Error('Debate payload exceeds 1 MiB');
+  if (op === 'submit') {
+    if (!Array.isArray(parsed) || parsed.length < 1 || parsed.length > 30) throw new Error('claims must be a non-empty array (max 30)');
+  } else if (!isObject(parsed) || Object.keys(parsed).some(key => !['stance', 'evidence', 'summary'].includes(key))) {
+    throw new Error('Debate response must contain only stance, evidence and summary');
+  }
+  return wire;
+}
+
+// 1. 只接受主线子命令和该子命令的键；2. 组装与 CLI 相同的参数；3. 规格只放进 input。
+function debateCommand(args) {
+  const op = args.op;
+  if (typeof op !== 'string' || !debateOps.has(op)) throw new Error('op must be open, submit, respond, status, or brief');
+  if (args.stdin !== undefined && op !== 'submit' && op !== 'respond') throw new Error(`${op} does not accept stdin`);
+  const allowed = new Set(['op', ...debateAllowed[op]]);
+  for (const key of Object.keys(args)) if (!allowed.has(key)) throw new Error(`Unsupported argument for ${op}: ${key}`);
+  if (op === 'open') {
+    const topic = debateText(args.topic, 'topic', true, 500);
+    const participants = debateParticipants(args.participants);
+    if (args.mode !== undefined && args.mode !== 'blind' && args.mode !== 'open') throw new Error('mode must be "blind" or "open"');
+    if (args.maxRounds !== undefined && (!Number.isSafeInteger(args.maxRounds) || args.maxRounds < 1 || args.maxRounds > 10)) throw new Error('maxRounds must be an integer between 1 and 10');
+    if (args.noEvidence !== undefined && typeof args.noEvidence !== 'boolean') throw new Error('noEvidence must be a boolean');
+    const cliArgs = ['debate', 'open', '--json', `--topic=${topic}`, `--participants=${participants}`];
+    if (args.mode !== undefined) cliArgs.push(`--mode=${args.mode}`);
+    if (args.maxRounds !== undefined) cliArgs.push(`--max-rounds=${args.maxRounds}`);
+    if (args.noEvidence === true) cliArgs.push('--no-evidence');
+    return { cliArgs };
+  }
+  const id = debateText(args.id, 'id', true, 64);
+  if (!debateIdPattern.test(id)) throw new Error('id must be a debate ID');
+  const cliArgs = ['debate', op, id, '--json'];
+  if (op === 'status') {
+    if (args.viewer !== undefined) cliArgs.push(`--viewer=${debateText(args.viewer, 'viewer', true, 64)}`);
+    return { cliArgs };
+  }
+  if (op === 'brief') return { cliArgs };
+  cliArgs.push(`--actor=${debateText(args.actor, 'actor', true, 64)}`);
+  if (op === 'respond') cliArgs.push(`--dispute=${debateText(args.dispute, 'dispute', true, 64)}`);
+  cliArgs.push('--stdin');
+  return { cliArgs, input: debatePayload(op, args.stdin) };
 }
 
 export function createMcpRuntime({ env = process.env, cwd = process.cwd(), runCli = runPerchCli } = {}) {
@@ -196,12 +294,30 @@ export function createMcpRuntime({ env = process.env, cwd = process.cwd(), runCl
     }));
   }
 
+  // 1. 校验完成后再占用并发槽；2. 与只读查询共用取消和上限；3. 只返回对象 JSON。
+  async function runDebate(args, signal) {
+    const { cliArgs, input } = debateCommand(args);
+    if (shuttingDown || signal?.aborted) throw Object.assign(new Error('Query cancelled'), { name: 'AbortError' });
+    if (queryCount >= MAX_QUERIES) throw new Error('Perch query concurrency limit reached');
+    queryCount++;
+    try {
+      const result = await runCli(cliArgs, { timeoutMs: 15000, env, signal, cwd: runtimeCwd, ...(input === undefined ? {} : { input }) });
+      if (signal?.aborted) throw Object.assign(new Error('Query cancelled'), { name: 'AbortError' });
+      if (result.code !== 0 || result.signal) throw new Error(result.stderr.trim() || result.stdout.trim() || 'perch debate failed');
+      let data;
+      try { data = JSON.parse(result.stdout); } catch { throw new Error('Invalid Perch response'); }
+      if (!isObject(data)) throw new Error('Invalid Perch response');
+      return data;
+    } finally { queryCount--; }
+  }
+
   async function callTool(name, args = {}, signal) {
     if (!isObject(args)) throw new Error('Tool arguments must be an object');
     const tool = tools.find(entry => entry.name === name);
     if (!tool) throw new Error(`Unknown MCP tool: ${name}`);
     if (Object.keys(args).some(key => !Object.hasOwn(tool.inputSchema.properties, key))) throw new Error('Unsupported tool argument');
     if (name === 'perch_wait_all') return waitAll(args, signal);
+    if (name === 'perch_debate') return runDebate(args, signal);
     if (['perch_start', 'perch_send', 'perch_wait', 'perch_close'].includes(name)) return managedTool(name, args, signal);
     let cliArgs, timeoutMs;
     if (name === 'perch_roles') {
