@@ -992,7 +992,7 @@ export function createNativeAdapter({
         const confirm = () => confirmNativeTui(session, action);
         await confirm();
         const reservation = await reserveInput(directory, key, original, live);
-        try { await sendInput({ pid: live.pid, ...action, confirm, lang }); }
+        try { await sendInput({ pid: live.pid, ...action, confirm, lang, trackDelivery: true }); }
         catch (error) {
           if (error?.deliveryUnknown === false) await clearInputReservation(directory, key, reservation, original);
           throw error;
@@ -1015,7 +1015,7 @@ export function createNativeAdapter({
         const reservation = await reserveInput(directory, key, original, live);
         try {
           await sendInput({
-            pid: live.pid, mode: 'text', text: delivered, enter: true,
+            pid: live.pid, mode: 'text', text: delivered, enter: true, trackDelivery: true,
             confirm: async () => {
               const current = await lookupNative(session.id);
               if (!current || current._nativeSource !== 'hook') throw new Error(nativeIdentityUnavailable);

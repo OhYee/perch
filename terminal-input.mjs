@@ -139,7 +139,7 @@ function keyIndex(backend) {
 }
 
 // Success means the terminal acknowledged input, not that the application accepted it.
-export async function sendTerminalInput({ pid, mode, text, enter, confirm, lang }) {
+export async function sendTerminalInput({ pid, mode, text, enter, confirm, lang, trackDelivery = false }) {
   const tr = (en, zh) => lang === 'zh' ? zh : en;
   let attempted = false;
   try {
@@ -169,7 +169,8 @@ export async function sendTerminalInput({ pid, mode, text, enter, confirm, lang 
     const error = new Error(attempted
       ? tr('Terminal input may have been partially delivered; do not retry automatically.', '终端输入可能已部分送达；请勿自动重试。')
       : tr('Terminal input refused: could not verify the live foreground session.', '终端输入已拒绝：无法验证当前前台会话。'));
-    error.deliveryUnknown = attempted;
+    // AGY 需要明确的未写入证明以撤销预留；其他调用者保留原有错误字段形态。
+    if (attempted || trackDelivery) error.deliveryUnknown = attempted;
     throw error;
   }
 }
