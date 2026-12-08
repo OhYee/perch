@@ -83,9 +83,9 @@ jobs:
       - name: Install locked dependencies
         run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Test startup and unclaimed cleanup on Node
-        run: node --test --test-concurrency=1 test/processes.test.mjs test/bridge-unclaimed-groups.test.mjs
+        run: node --test --test-concurrency=1 test/processes.test.mjs test/bridge-unclaimed-groups.test.mjs test/bridge-parent-exit.test.mjs
       - name: Test startup and unclaimed cleanup on Bun
-        run: bun test test/processes.test.mjs test/bridge-unclaimed-groups.test.mjs
+        run: bun test test/processes.test.mjs test/bridge-unclaimed-groups.test.mjs test/bridge-parent-exit.test.mjs
 
   portable-smoke:
     name: Portable artifact ${{ matrix.target }}
@@ -120,7 +120,7 @@ jobs:
           fi
       - name: Test unclaimed bridge cleanup on Linux Bun
         if: matrix.target == 'linux-x64'
-        run: bun test test/bridge-unclaimed-groups.test.mjs
+        run: bun test test/bridge-unclaimed-groups.test.mjs test/bridge-parent-exit.test.mjs
       - name: Smoke-test the exact artifacts on their native platform
         env:
           TARGET: ${{ matrix.target }}
