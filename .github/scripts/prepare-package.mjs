@@ -94,7 +94,7 @@ async function main() {
     const initialized = responses.find(response => response.id === 1);
     const tools = responses.find(response => response.id === 2)?.result?.tools;
     if (initialized?.result?.serverInfo?.name !== 'perch' || initialized.result.protocolVersion !== '2024-11-05'
-        || JSON.stringify(tools?.map(tool => tool.name)) !== JSON.stringify(['perch_roles', 'perch_list', 'perch_history', 'perch_start', 'perch_send', 'perch_wait', 'perch_wait_all', 'perch_close', 'perch_debate'])) {
+        || JSON.stringify(tools?.map(tool => tool.name)) !== JSON.stringify(['perch_roles', 'perch_list', 'perch_history', 'perch_start', 'perch_send', 'perch_input', 'perch_wait', 'perch_wait_all', 'perch_close', 'perch_debate'])) {
       throw Error('packaged MCP initialization smoke failed');
     }
     const debate = JSON.parse(run(cli, ['debate', 'open', '--topic', 'Package smoke', '--participants', 'alice,bob', '--json'], { env }));

@@ -39,6 +39,18 @@ async function tmuxPanes() {
   });
 }
 
+// 返回指定 tmux 窗格当前前台进程，而不是窗格后台 pane_pid。
+export async function tmuxForegroundPid(paneId) {
+  const panes = (await tmuxPanes()).filter(pane => pane.id === String(paneId) && !pane.dead && !pane.inMode);
+  if (panes.length !== 1) return undefined;
+  const pane = panes[0];
+  let owner;
+  try { owner = await processInfo(pane.pid); } catch { return undefined; }
+  if (owner.tty !== pane.tty || !Number.isSafeInteger(owner.tpgid) || owner.tpgid <= 0) return undefined;
+  return owner.tpgid;
+}
+
+
 async function ternBlocks() {
   const data = JSON.parse(await command('tern', ['ls', '--json']));
   if (!Array.isArray(data.sessions)) throw Error('invalid Tern listing');
