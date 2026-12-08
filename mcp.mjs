@@ -168,6 +168,7 @@ export function createMcpRuntime({ env = process.env, cwd = process.cwd(), runCl
         if (!isObject(data) || !providers.has(data.provider) || !isObject(data._identity) || data._identity.id !== data.id || typeof data._identity.generation !== 'string' || !data._identity.generation) throw new Error('Invalid managed startup identity');
         validId(data.id);
         if (owned.has(data.id)) {
+          if (owned.get(data.id).identity.generation === data._identity.generation) throw new Error('Managed ID is already owned; refusing repeated startup receipt');
           // 只关闭刚返回的代际，绝不使用旧持有者或按 ID 无条件关闭。
           const cleanup = await runCli(['--perch-internal-managed', JSON.stringify(data._identity), 'close', data.id, '--json'], { timeoutMs: 15000, env, cwd: runtimeCwd });
           throw new Error(`Managed ID is already owned; replacement ${cleanup.code === 0 ? 'closed' : 'cleanup failed'}`);

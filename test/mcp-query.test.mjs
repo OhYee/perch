@@ -144,7 +144,8 @@ test('query MCP help is available in both languages', async t => {
     const child = spawnSync(process.execPath, [cli, 'mcp', '--help', '--lang', lang], { cwd: root, env, encoding: 'utf8', timeout: 5000 });
     assert.equal(child.status, 0, child.stderr);
     assert.match(child.stdout, /perch mcp --stdio/);
-    assert.match(child.stdout, lang === 'en' ? /read-only MCP/ : /只读 MCP/);
+    assert.match(child.stdout, lang === 'en' ? /MCP queries and managed session operations/ : /MCP 查询与托管会话操作/);
+    assert.match(child.stdout, lang === 'en' ? /full-access providers/ : /全权限提供方/);
   }
 });
 
