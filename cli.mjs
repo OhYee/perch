@@ -831,7 +831,9 @@ async function run([command, ...args]) {
     let confirm;
     if (session.provider === 'agy') {
       if (session._agy === 'managed') throw Error(tr('input is not available for managed AGY sessions; use send', 'AGY 托管会话不支持 input，请使用 send'));
-      confirm = () => api.confirmNativeTui(session, action);
+      deliveryAttempted = true;
+      await api.inputNative(session, action, { lang });
+      return values.json ? json({ accepted: true }) : console.log(style(tr('Terminal input delivered; command execution is not confirmed.', '终端输入已送达；不代表命令已执行。'), 32));
     } else {
       if (session.provider !== 'omp' || typeof api.confirmNativeTui !== 'function') {
         throw Error(tr('input requires a live native OMP TUI session with the local extension', 'input 需要启用本地扩展的活动 OMP 原生 TUI 会话'));
