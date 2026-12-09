@@ -9,8 +9,9 @@ import { promisify } from 'node:util';
 import type { ExtensionAPI, ExtensionContext } from '@oh-my-pi/pi-coding-agent';
 import { systemLanguage } from './locale.mjs';
 import { translateDiagnostic } from './diagnostics.mjs';
+import { resolveNodeExecutable } from './portable-runtime.mjs';
 import { loadPerchConfig, renderPerchSystemPromptWithWarnings, renderRolesTable, buildWorkerPrompt, type PerchModeConfig, type PerchRoleConfig } from './perch-config.ts';
-import { BoardStore, type Command, type ReceiptNotice } from './board/store.ts';
+import { BoardStore, sameWorkerIdentity, type Command, type ReceiptNotice } from './board/store.ts';
 import { createBoardBridge } from './board/bridge.ts';
 import { DiscussionFailure, summarizeDiscussion, type DiscussionModelContext } from './board/discussion.ts';
 import { startBoardWeb } from './board/web.ts';
@@ -143,7 +144,9 @@ function resolvePerchInvocation(): [string, string[]] {
     if (typeof url === 'string' && url.startsWith('file:')) {
       const cliPath = join(dirname(fileURLToPath(url)), 'cli.mjs');
       if (existsSync(cliPath)) {
-        const runtime = /node(?:\.exe)?$/i.test(process.execPath) ? process.execPath : 'node';
+        const runtime = /node(?:\.exe)?$/i.test(process.execPath)
+          ? resolveNodeExecutable(process.execPath)
+          : resolveNodeExecutable('');
         return [runtime, [cliPath]];
       }
     }
@@ -1452,7 +1455,15 @@ export default function (pi: ExtensionAPI) {
       ownedBoardRoots.add(boardRoot);
       if (rebindRequest) {
         withBoard(boardRoot, store => {
-          store.apply({ kind: 'main', id: 'main' }, { op: 'assign', item: rebindRequest.item, worker: newWorkerId, role: rebindRequest.role });
+          const existing = store.bindingForWorker(newWorkerId);
+          const item = store.snapshot().items.find(entry => entry.id === rebindRequest.item);
+          const alreadyActive = !!existing && existing.item === rebindRequest.item && existing.role === rebindRequest.role && (
+            (rebindRequest.role === 'execute' && item?.state === 'working' && sameWorkerIdentity(item.owner, newWorkerId))
+            || (rebindRequest.role === 'review' && item?.state === 'reviewing' && sameWorkerIdentity(item.reviewer, newWorkerId))
+          );
+          if (!alreadyActive) {
+            store.apply({ kind: 'main', id: 'main' }, { op: 'assign', item: rebindRequest.item, worker: newWorkerId, role: rebindRequest.role });
+          }
           store.rebindWorker(newWorkerId, newWorkerId, name);
         });
         boardBridge.rebind(oldWorkerId, newWorkerId, rebindRequest.item, rebindRequest.role);
@@ -1542,7 +1553,7 @@ export default function (pi: ExtensionAPI) {
                 const b = store.bindingForWorker(ref.id);
                 if (!b) return undefined;
                 const item = store.snapshot().items.find(entry => entry.id === b.item);
-                if (!item || item.state === 'done' || item.state === 'cancelled') return undefined;
+                if (!item || item.state === 'done' || item.state === 'cancelled' || item.state === 'archived') return undefined;
                 return { item: b.item, role: b.role };
               }, false);
           if (prior) {
@@ -1820,8 +1831,9 @@ export default function (pi: ExtensionAPI) {
     for (const operation of pending) operation.closed = true;
     cancelWatcher(id);
     try {
-      // 1. 等待启动/恢复回执确定身份，禁止其继续发消息。
+      // 1. 等待启动/恢复回执确定身份，以及已连接的 board 请求（如 submit）落库，禁止其继续发消息。
       await Promise.all(pending.map(operation => operation.done));
+      await boardBridge.drain();
       if (stopping || epoch !== sessionEpoch) throw new Error('Perch session changed during close.');
       const task = tasks.get(id);
       const pane = pending.find(operation => operation.pane)?.pane ?? task?.pane;
@@ -1839,7 +1851,8 @@ export default function (pi: ExtensionAPI) {
         }
       }
       if (stopping || epoch !== sessionEpoch) throw new Error('Perch session changed during close.');
-      // 2. 只有确认关闭后才释放账本、名额和 board 绑定。
+      // 2. 只有确认关闭并排空在途 board 写入后才释放账本、名额和 board 绑定，避免已 submit 的 item 被误重置。
+      await boardBridge.drain();
       for (const target of new Set([id, ...pending.flatMap(op => op.id ? [op.id] : [])])) {
         const closedTask = tasks.get(target);
         cancelWatcher(target);
@@ -2164,7 +2177,7 @@ export default function (pi: ExtensionAPI) {
       approval: 'write',
       loadMode: 'essential',
       strict: false,
-      description: 'Inspect and update this root session’s shared work items and decisions.\nCommon ops & exact params:\n- snapshot: list items/decisions (optional item or decision ID for details)\n- create: title (<=80 chars), description, criteria (optional parentId)\n- edit: item, optional title/description/criteria/priority\n- assign: item, worker, role ("execute" | "review")\n- progress: item, text (set handoff=true for durable findings/blockers/next steps)\n- submit / approve / release / cancel: item, text\n- reject: item, target ("same" | "pool"), text\n- decide: title, text (optional items[]) — NOTE: decision body uses "text", NOT "decision"!\n- note_decision: decision (ID), revision, text\n- replace: decision (ID), revision, title, text (optional items[])',
+      description: 'Inspect and update this root session’s shared work items and decisions.\nCommon ops & exact params:\n- snapshot: list items/decisions (optional item or decision ID for details)\n- create: title (<=80 chars), description, criteria (optional parentId)\n- edit: item, optional title/description/criteria/priority\n- assign: item, worker, role ("execute" | "review")\n- progress: item, text (set handoff=true for durable findings/blockers/next steps)\n- submit / release / cancel: item, text\n- approve / accept: item, text (main can directly approve/accept awaiting_review items atomically)\n- archive: item (optional text; archives done or cancelled items)\n- reject: item, target ("same" | "pool"), text\n- decide: title, text (optional items[]) — NOTE: decision body uses "text", NOT "decision"!\n- note_decision: decision (ID), revision, text\n- replace: decision (ID), revision, title, text (optional items[])',
       parameters: type({
         op: 'string > 0',
         'item?': 'string | null',
@@ -2216,6 +2229,16 @@ export default function (pi: ExtensionAPI) {
         }
         if (params.op === 'decide' && !(typeof params.text === 'string' && params.text.trim()) && typeof params.decision === 'string' && params.decision.trim()) {
           throw new Error('board op=decide requires "title" and "text" (use "text" for the decision body, not "decision").');
+        }
+        if (params.op === 'assign' && typeof command.worker === 'string' && command.worker !== 'main' && command.worker !== 'user') {
+          const matched = resolveWorkerTarget(command.worker);
+          if (matched.task || matched.retired) {
+            command.worker = matched.id;
+          } else {
+            const candidates = [...new Set([...tasks.keys(), ...retiredWorkers.keys()])]
+              .filter(knownId => sameWorkerIdentity(knownId, command.worker as string));
+            if (candidates.length === 1) command.worker = candidates[0];
+          }
         }
         const result = mutationSummary(
           runBoardCommand(root, actorFor(ctx as unknown as SessionContext, root, turn?.attempt), command as Command),
@@ -2778,7 +2801,15 @@ export default function (pi: ExtensionAPI) {
           if (rebindRequest) {
             ownedBoardRoots.add(rebindRequest.boardRoot);
             withBoard(rebindRequest.boardRoot, store => {
-              store.apply({ kind: 'main', id: 'main' }, { op: 'assign', item: rebindRequest.item, worker: targetId, role: rebindRequest.role });
+              const existing = store.bindingForWorker(targetId);
+              const item = store.snapshot().items.find(entry => entry.id === rebindRequest.item);
+              const alreadyActive = !!existing && existing.item === rebindRequest.item && existing.role === rebindRequest.role && (
+                (rebindRequest.role === 'execute' && item?.state === 'working' && sameWorkerIdentity(item.owner, targetId))
+                || (rebindRequest.role === 'review' && item?.state === 'reviewing' && sameWorkerIdentity(item.reviewer, targetId))
+              );
+              if (!alreadyActive) {
+                store.apply({ kind: 'main', id: 'main' }, { op: 'assign', item: rebindRequest.item, worker: targetId, role: rebindRequest.role });
+              }
               store.rebindWorker(targetId, targetId, name);
             });
             boardBridge.rebind(targetId, targetId, rebindRequest.item, rebindRequest.role);

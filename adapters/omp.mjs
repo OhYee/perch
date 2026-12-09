@@ -33,7 +33,7 @@ async function request(path, body) {
       socket.destroy();
       if (error) reject(error); else resolve(result);
     };
-    const timeout = body.op === 'send' ? 120000 : body.op === 'wait' ? (body.timeoutMs === null ? 0 : body.timeoutMs + 5000) : 3000;
+    const timeout = body.op === 'send' ? 120000 : body.op === 'wait' ? (body.timeoutMs === null ? 0 : body.timeoutMs + 5000) : body.op === 'close' ? 5000 : 3000;
     socket.setTimeout(timeout, () => finish(body.op === 'send' && submitted ? unknown('OMP delivery timed out') : new Error('OMP local endpoint timed out')));
     socket.on('error', () => finish(body.op === 'send' && submitted ? unknown('OMP transport failed') : new Error('OMP local endpoint unavailable')));
     socket.on('connect', () => { submitted = true; socket.write(JSON.stringify(body) + '\n'); });

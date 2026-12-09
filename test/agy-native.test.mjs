@@ -5,7 +5,7 @@ import { chmod, copyFile, link, lstat, mkdir, mkdtemp, readFile, readdir, realpa
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { createNativeAdapter, macArgv, nativeReceiptDirectory, parseAgyTranscript } from '../adapters/agy-native.mjs';
+import { createNativeAdapter, macArgv, nativeReceiptDirectory, parseAgyTranscript, recordPaneLaunch } from '../adapters/agy-native.mjs';
 
 const firstPid = 61401;
 const secondPid = 61402;
@@ -1029,4 +1029,63 @@ test('AGY waitNative does not emit false interrupted during concurrent hook writ
   const result = await waiting;
   assert.ok(injectedRace >= 1, 'must exercise concurrent receipt race during waitNative');
   assert.deepEqual(result, { status: 'completed' });
+});
+
+test('AGY waitNative recognizes launch-token native sessions during concurrent hook races and clears blocked statusline state', async t => {
+  const f = await fixture(t);
+  const uuid = uuids[0];
+  f.rows.set(firstPid, f.proc(firstPid));
+  const launchToken = await recordPaneLaunch({ backend: 'tern', id: 'pane-launch-wait' });
+  assert.ok(launchToken);
+
+  const launchApi = createNativeAdapter({
+    inspectProcesses: async pid => pid === undefined ? [...f.rows.values()] : f.rows.has(pid) ? [f.rows.get(pid)] : [],
+    inspectStatusSource: async () => f.rows.get(firstPid),
+    inspectHookSource: async () => f.rows.get(firstPid),
+    readAcpMetadataTitles: async () => new Map(),
+    paneForegroundPid: async () => firstPid,
+  });
+
+  // 1. 先让 launch 绑定到 firstPid，再触发 hook 进入 running；此时外部 ID 携带的是 launchToken 而非 uuid。
+  const [launched] = await launchApi.listNative();
+  assert.ok(launched?.id.endsWith(`-${launchToken}`));
+  await f.publishHook(firstPid, hookPayload(f, uuid, 'PreInvocation', { invocationNum: 1 }));
+  const [running] = await launchApi.listNative();
+  assert.equal(running?.status, 'running');
+  assert.equal(running?._launchToken, launchToken);
+
+  // 2. 连续 6 次在 lookupNative 期间注入并发收据抖动；使用 launchToken 的会话绝不能因 conversation !== launchToken 被误判 interrupted。
+  let injectedRace = 0;
+  f.rows.set(secondPid, f.proc(secondPid, { tty: '/dev/ttys002', birth: '2026-04-06T00:01:00Z' }));
+  const acpPid = secondPid + 1;
+  f.rows.set(acpPid, f.proc(acpPid, { tty: '?', argv: [f.executable, 'acp'], birth: '2026-04-06T00:02:00Z' }));
+  await f.publishHook(acpPid, hookPayload(f, uuids[1], 'SessionStart'));
+  const racingApi = createNativeAdapter({
+    inspectProcesses: async pid => {
+      const rows = pid === undefined ? [...f.rows.values()] : f.rows.has(pid) ? [f.rows.get(pid)] : [];
+      if (pid === acpPid && injectedRace < 6) {
+        injectedRace += 1;
+        await f.publishHook(secondPid, hookPayload(f, uuids[2], 'PreInvocation', { invocationNum: injectedRace }));
+      }
+      return rows;
+    },
+    inspectStatusSource: async () => f.rows.get(firstPid),
+    inspectHookSource: async () => f.rows.get(firstPid),
+    readAcpMetadataTitles: async () => new Map(),
+    paneForegroundPid: async () => firstPid,
+  });
+
+  const waiting = racingApi.waitNative(running, 4000);
+  await sleep(1100);
+  await f.publishHook(firstPid, hookPayload(f, uuid, 'Stop', { fullyIdle: true }));
+  const result = await waiting;
+  assert.ok(injectedRace >= 6, 'must survive more than 5 concurrent receipt races on a launch-token session');
+  assert.deepEqual(result, { status: 'completed' });
+
+  // 3. statusline 先上报 blocked，再上报 idle 时必须解除 blocked 锁存，避免 waitNative 永久停留在 needs_input。
+  await f.publishHook(firstPid, hookPayload(f, uuid, 'PreInvocation', { invocationNum: 2 }));
+  await launchApi.recordNativeStatus(report(f, uuid, 'blocked-title', { agent_state: 'tool_use', tool_confirmation_pending: true }));
+  assert.equal((await launchApi.lookupNative(running.id))?.status, 'blocked');
+  await launchApi.recordNativeStatus(report(f, uuid, 'idle-title', { agent_state: 'idle', tool_confirmation_pending: false }));
+  assert.equal((await launchApi.lookupNative(running.id))?.status, 'idle');
 });

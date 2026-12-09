@@ -1,18 +1,23 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createMcpRuntime } from '../mcp.mjs';
 
 const ok = value => ({ code: 0, signal: null, stdout: JSON.stringify(value), stderr: '' });
+const isolatedEnv = { HOME: '/nonexistent-perch-test-home', PERCH_CONFIG_DIR: '/nonexistent-perch-test-home', PI_CODING_AGENT_DIR: '/nonexistent-perch-test-home', OMP_PROFILE: '', PI_PROFILE: '', PATH: process.env.PATH };
 
 // 合成 CLI 只回放启动回执和列表；窗格存活用注入替身，不连接真实终端。
-function paneRuntime({ live = () => true, discoverTimeoutMs = 200, onStart } = {}) {
+function paneRuntime({ live = () => true, discoverTimeoutMs = 200, onStart, cwd = '/work', env = isolatedEnv } = {}) {
   const calls = [];
   const closed = [];
   const sessions = [];
   let activeStarts = 0;
   let maxActiveStarts = 0;
   const rt = createMcpRuntime({
-    cwd: '/work',
+    cwd,
+    env,
     discoverTimeoutMs,
     pollIntervalMs: 5,
     isTernLive: async id => live(id),
@@ -49,7 +54,7 @@ function paneRuntime({ live = () => true, discoverTimeoutMs = 200, onStart } = {
 
 test('managed start stays behind the internal managed boundary', async () => {
   const calls = [];
-  const rt = createMcpRuntime({ runCli: async args => {
+  const rt = createMcpRuntime({ env: isolatedEnv, runCli: async args => {
     calls.push(args.slice());
     const id = 'codex:managed-1';
     return ok({ id, provider: 'codex', _identity: { id, generation: 'generation-1' } });
@@ -62,7 +67,7 @@ test('managed start stays behind the internal managed boundary', async () => {
 
 test('invalid native pane combinations and input keys do not call the CLI', async () => {
   let calls = 0;
-  const rt = createMcpRuntime({ runCli: async () => { calls += 1; return ok({}); } });
+  const rt = createMcpRuntime({ env: isolatedEnv, runCli: async () => { calls += 1; return ok({}); } });
   for (const args of [
     { provider: 'codex', native: true },
     { provider: 'codex', pane: 'right' },
@@ -129,6 +134,7 @@ test('AGY prompt discovery timeout leaves the pane and an empty pane is closed',
   const closed = [];
   const rt = createMcpRuntime({
     cwd: '/work',
+    env: isolatedEnv,
     discoverTimeoutMs: 20,
     pollIntervalMs: 5,
     isTernLive: async () => false,
@@ -194,7 +200,7 @@ test('unowned native commands are rejected and a closed pane id cannot be reboun
 
 test('a closed managed id cannot fall back to public history', async () => {
   const calls = [];
-  const rt = createMcpRuntime({ runCli: async args => {
+  const rt = createMcpRuntime({ env: isolatedEnv, runCli: async args => {
     calls.push(args.slice());
     if (args[2] === 'start') {
       const id = 'codex:managed-1';
@@ -248,6 +254,7 @@ test('native discovery binds the launched process and does not claim another con
   const calls = [];
   const rt = createMcpRuntime({
     cwd: '/work',
+    env: isolatedEnv,
     discoverTimeoutMs: 40,
     pollIntervalMs: 5,
     isTernLive: async () => false,
@@ -278,6 +285,7 @@ test('a foreign session is not claimed when the launched process never appears',
   let lists = 0;
   const rt = createMcpRuntime({
     cwd: '/work',
+    env: isolatedEnv,
     discoverTimeoutMs: 25,
     pollIntervalMs: 5,
     isTernLive: async () => false,
@@ -300,6 +308,7 @@ test('a foreign session is not claimed when the launched process never appears',
 test('cancellation before the pane receipt is accepted still closes that pane', async () => {
   const closed = [];
   const rt = createMcpRuntime({
+    env: isolatedEnv,
     closePane: async pane => {
       closed.push(pane);
       return true;
@@ -322,6 +331,7 @@ test('a failed pane close is not reported as closed and an AGY prompt timeout st
   const closed = [];
   const rt = createMcpRuntime({
     cwd: '/work',
+    env: isolatedEnv,
     discoverTimeoutMs: 20,
     pollIntervalMs: 5,
     isTernLive: async () => false,
@@ -353,6 +363,7 @@ test('discovery keeps polling when the startup receipt has no process id', async
   let lookups = 0;
   const rt = createMcpRuntime({
     cwd: '/work',
+    env: isolatedEnv,
     discoverTimeoutMs: 80,
     pollIntervalMs: 5,
     isTernLive: async () => false,
@@ -374,7 +385,7 @@ test('discovery keeps polling when the startup receipt has no process id', async
 
 test('codex and claude native panes are rejected before a pane is opened', async () => {
   const calls = [];
-  const rt = createMcpRuntime({ runCli: async args => { calls.push(args.slice()); return ok({}); } });
+  const rt = createMcpRuntime({ env: isolatedEnv, runCli: async args => { calls.push(args.slice()); return ok({}); } });
   for (const provider of ['codex', 'claude']) {
     await assert.rejects(rt.callTool('perch_start', { provider, native: true, pane: 'right' }), /only omp and agy/);
   }
@@ -383,7 +394,7 @@ test('codex and claude native panes are rejected before a pane is opened', async
 
 test('prototype role names are rejected before native launch', async () => {
   const calls = [];
-  const rt = createMcpRuntime({ cwd: '/work', runCli: async args => { calls.push(args.slice()); return ok({}); } });
+  const rt = createMcpRuntime({ cwd: '/work', env: isolatedEnv, runCli: async args => { calls.push(args.slice()); return ok({}); } });
   await assert.rejects(rt.callTool('perch_start', { role: 'toString', native: true, pane: 'right' }), /Unknown role/);
   await assert.rejects(rt.callTool('perch_start', { role: '__proto__', native: true, pane: 'right' }), /Unknown role/);
   assert.equal(calls.length, 0);
@@ -405,6 +416,37 @@ test('perch_close refuses to close a running native pane unless force is true', 
   assert.equal(closed.length, 0, 'running native pane must not be closed without force');
   assert.deepEqual(await rt.callTool('perch_close', { id: started.id, force: true }), { id: started.id, closed: true });
   assert.deepEqual(closed.at(-1), { backend: 'tern', id: 'pane-running-agy' });
+});
+
+test('native perch_start enforces configured role guardrail and injects workerPromptPrefix once on first perch_send when started without prompt', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'mcp-native-role-prefix-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(join(root, '.perch'));
+  await writeFile(join(root, '.perch', 'config.yml'), [
+    'workerPromptPrefix: "[Worker] Stay scoped."',
+    'roles:',
+    '  coder:',
+    '    provider: omp',
+    '    promptPrefix: Edit carefully',
+    '',
+  ].join('\n'));
+  const env = { HOME: root, PERCH_CONFIG_DIR: join(root, 'no-global'), PI_CODING_AGENT_DIR: join(root, 'no-agent'), OMP_PROFILE: '', PI_PROFILE: '', PATH: process.env.PATH };
+  const { rt, calls } = paneRuntime({ cwd: root, env });
+
+  await assert.rejects(
+    rt.callTool('perch_start', { provider: 'omp', native: true, pane: 'right' }),
+    /role is required/i,
+  );
+  const started = await rt.callTool('perch_start', { role: 'coder', native: true, pane: 'right' });
+  await rt.callTool('perch_send', { id: started.id, text: 'turn 1' });
+  const firstSend = calls.filter(args => args[0] === 'send').at(-1);
+  assert.ok(firstSend.at(-1).startsWith('[Worker] Stay scoped.'));
+  assert.ok(firstSend.at(-1).includes('[Role: coder]\nEdit carefully'));
+  assert.ok(firstSend.at(-1).endsWith('turn 1'));
+
+  await rt.callTool('perch_send', { id: started.id, text: 'turn 2' });
+  const secondSend = calls.filter(args => args[0] === 'send').at(-1);
+  assert.equal(secondSend.at(-1), 'turn 2');
 });
 
 

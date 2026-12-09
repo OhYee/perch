@@ -61,7 +61,7 @@ OTHER DEALINGS IN THE SOFTWARE.
 
   const stateLabels = {
     unassigned: '待分配', working: '进行中', awaiting_review: '待验收',
-    reviewing: '验收中', done: '已完成', cancelled: '已取消',
+    reviewing: '验收中', done: '已完成', cancelled: '已取消', archived: '已归档',
   };
   const errorLabels = {
     'Forbidden': '请求来源不被允许。',
@@ -97,6 +97,8 @@ OTHER DEALINGS IN THE SOFTWARE.
     'there is no executor to resume': '没有可继续工作的执行者。',
     'item has no active assignment to release': '工作项没有可释放的进行中分配。',
     'item is already closed': '工作项已结束，请刷新看板。',
+    'item is already archived': '工作项已归档。',
+    'only done or cancelled items can be archived': '只能归档已完成或已取消的工作项。',
     'decision revision has changed': '决策版本已变化，请刷新后重试。',
     'decision is already superseded': '决策已被替代，请刷新看板。',
     'Decision is not current': '决策版本已变化或已被替代，请刷新看板。',
@@ -129,7 +131,7 @@ OTHER DEALINGS IN THE SOFTWARE.
       create: ['Created: ', '已创建：'], edit: ['Edited: ', '已修改：'],
       progress: ['Progress: ', '进展：'], progress_handoff: ['Progress: ', '交接进展：'], submit: ['Submitted: ', '已提交审核：'],
       approve: ['Approved: ', '已通过：'], release: ['Released: ', '已释放：'],
-      cancel: ['Cancelled: ', '已取消：'], decide: ['Decided: ', '已决策：'],
+      cancel: ['Cancelled: ', '已取消：'], archive: ['Archived: ', '已归档：'], decide: ['Decided: ', '已决策：'],
       note_decision: ['Discussion note: ', '讨论记录：'], replace: ['Superseded by ', '已被替代，新决策：'],
       spawn_failed: ['Spawn failed: ', '启动失败：'],
     };
@@ -145,6 +147,7 @@ OTHER DEALINGS IN THE SOFTWARE.
       const match = /^(Stale return|Return) \(attempt (\d+)\): ([\s\S]*)$/.exec(entry.text);
       if (match) return `${match[1] === 'Return' ? '返回结果' : '过期返回结果'}（第 ${match[2]} 次尝试）：${match[3]}`;
     }
+    if (entry.kind === 'archive' && entry.text === 'Archived') return '已归档';
     if (entry.kind === 'read' && entry.text === 'Marked read') return '已确认此版本';
     const prefix = prefixes[entry.kind];
     return prefix && entry.text.startsWith(prefix[0]) ? prefix[1] + entry.text.slice(prefix[0].length) : entry.text;
@@ -178,7 +181,7 @@ OTHER DEALINGS IN THE SOFTWARE.
     const prefixes = {
       progress: ['Progress: ', '进展'], progress_handoff: ['Progress: ', '交接进展'],
       submit: ['Submitted: ', '提交审核'], approve: ['Approved: ', '验收通过'],
-      release: ['Released: ', '释放'], cancel: ['Cancelled: ', '取消'],
+      release: ['Released: ', '释放'], cancel: ['Cancelled: ', '取消'], archive: ['Archived: ', '归档'],
       note_decision: ['Discussion note: ', '讨论记录'],
     };
     const prefix = prefixes[entry.kind];
@@ -685,8 +688,8 @@ OTHER DEALINGS IN THE SOFTWARE.
     pending = null;
     pendingNotice.hidden = true;
     renderedSnapshot = snapshotKey;
-    const states = { reviewing: 0, awaiting_review: 1, working: 2, unassigned: 3, done: 4, cancelled: 5 };
-    const items = [...snapshot.items].sort((a, b) => (states[a.state] ?? 6) - (states[b.state] ?? 6) || b.priority - a.priority || a.title.localeCompare(b.title));
+    const states = { reviewing: 0, awaiting_review: 1, working: 2, unassigned: 3, done: 4, cancelled: 5, archived: 6 };
+    const items = [...snapshot.items].sort((a, b) => (states[a.state] ?? 7) - (states[b.state] ?? 7) || b.priority - a.priority || a.title.localeCompare(b.title));
     const decisions = [...snapshot.decisions];
     itemsById = new Map(items.map(item => [item.id, item]));
     decisionsById = new Map(decisions.map(decision => [decision.id, decision]));

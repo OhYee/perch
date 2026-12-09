@@ -1,9 +1,9 @@
-import { createServer, type Server } from 'node:net';
+import { createServer, type Server, type Socket } from 'node:net';
 import { chmodSync, lstatSync, mkdirSync, unlinkSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
-import { mutationSummary, perchWorkerBoardPrompt, runBoardCommand, withBoard } from './runtime.ts';
-import type { Actor, Command, Role } from './store.ts';
+import { mutationSummary, perchWorkerBoardPrompt, withBoard } from './runtime.ts';
+import { sameWorkerIdentity, type Actor, type Command, type Role } from './store.ts';
 
 /**
  * Worker -> board write channel.
@@ -62,24 +62,34 @@ export function handleBoardRequest(grants: Map<string, BoardGrant>, request: unk
     const req = request as Record<string, unknown>;
     const grant = typeof req.token === 'string' ? grants.get(req.token) : undefined;
     if (!grant) throw new Error('invalid or expired board token');
-    if (!grant.worker || !grant.item) throw new Error('board token is not bound to a worker yet; retry in a few seconds');
+    if (!grant.worker) throw new Error('board token is not bound to a worker yet; retry in a few seconds');
     const op = typeof req.op === 'string' ? req.op : '';
     if (!WORKER_OPS.has(op)) {
       throw new Error(`board op "${op}" is not available to workers (allowed: ${[...WORKER_OPS].join(', ')})`);
     }
-    // The live binding is authoritative (the item can change after a rebind); grant.item only gates readiness.
-    const binding = withBoard(grant.root, store => store.bindingForWorker(grant.worker!), false);
-    if (!binding) throw new Error('worker has no current board binding (item was released or reassigned)');
-    const current: BoardGrant = { ...grant, item: binding.item, role: binding.role };
     if (op === 'snapshot') {
-      const text = perchWorkerBoardPrompt(current.root, current.item, current.role);
+      const binding = withBoard(grant.root, store => store.bindingForWorker(grant.worker!), false);
+      if (!binding) throw new Error('worker has no current board binding (item was released or reassigned)');
+      grant.item = binding.item;
+      grant.role = binding.role;
+      const text = perchWorkerBoardPrompt(grant.root, binding.item, binding.role);
       if (!text) throw new Error('board item is unavailable');
       return { ok: true, result: { text } };
     }
-    const actor: Actor = { kind: 'worker', id: grant.worker, attempt: binding.attempt };
-    const command = pickCommand(current, req);
-    const snapshot = runBoardCommand(grant.root, actor, command);
-    return { ok: true, result: mutationSummary(snapshot, command) };
+    // 单次 withBoard 打开中原子读取最新绑定并执行写入，避免与 close/release 产生 TOCTOU 竞态。
+    const result = withBoard(grant.root, store => {
+      const binding = store.bindingForWorker(grant.worker!);
+      if (!binding) throw new Error('worker has no current board binding (item was released or reassigned)');
+      grant.item = binding.item;
+      grant.role = binding.role;
+      const current: BoardGrant = { ...grant, item: binding.item, role: binding.role };
+      const actor: Actor = { kind: 'worker', id: grant.worker!, attempt: binding.attempt };
+      const command = pickCommand(current, req);
+      const snapshot = store.apply(actor, command);
+      return mutationSummary(snapshot, command);
+    }, false);
+    if (!result) throw new Error('board is unavailable');
+    return { ok: true, result };
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) };
   }
@@ -87,10 +97,18 @@ export function handleBoardRequest(grants: Map<string, BoardGrant>, request: unk
 
 export function createBoardBridge(uid: number) {
   const grants = new Map<string, BoardGrant>();
+  const inFlight = new Set<Socket>();
+  const drainWaiters = new Set<() => void>();
   let server: Server | undefined;
   let socketPath: string | undefined;
   let starting: Promise<string> | undefined;
   let closed = false;
+
+  const notifyDrain = () => {
+    if (inFlight.size > 0) return;
+    for (const waiter of drainWaiters) waiter();
+    drainWaiters.clear();
+  };
 
   function start(): Promise<string> {
     return new Promise((resolve, reject) => {
@@ -98,6 +116,11 @@ export function createBoardBridge(uid: number) {
       try { ensurePrivateDirectory(dir, uid); } catch (error) { reject(error); return; }
       const path = join(dir, `board-${randomBytes(12).toString('hex')}.sock`);
       const srv = createServer(socket => {
+        inFlight.add(socket);
+        socket.once('close', () => {
+          inFlight.delete(socket);
+          notifyDrain();
+        });
         socket.setEncoding('utf8');
         socket.setTimeout(30000, () => socket.destroy());
         socket.on('error', () => {});
@@ -162,13 +185,27 @@ export function createBoardBridge(uid: number) {
     rebind(oldWorker: string, newWorker: string, item?: string, role?: Role): boolean {
       let updated = false;
       for (const grant of grants.values()) {
-        if (grant.worker !== oldWorker) continue;
+        if (!sameWorkerIdentity(grant.worker, oldWorker)) continue;
         grant.worker = newWorker;
         if (item) grant.item = item;
         if (role) grant.role = role;
         updated = true;
       }
       return updated;
+    },
+    // 等待已连接的 worker board 请求（如 submit）落库完成后再释放或关闭，消除 close 与 submit 的时序竞态。
+    drain(timeoutMs = 2000): Promise<void> {
+      if (inFlight.size === 0) return Promise.resolve();
+      return new Promise(resolve => {
+        const done = () => {
+          clearTimeout(timer);
+          drainWaiters.delete(done);
+          resolve();
+        };
+        const timer = setTimeout(done, timeoutMs);
+        timer.unref?.();
+        drainWaiters.add(done);
+      });
     },
     revoke(token: string): void {
       grants.delete(token);

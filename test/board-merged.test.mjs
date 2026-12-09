@@ -147,3 +147,79 @@ test('perchWorkerBoardPrompt preserves longer criteria, decisions, and progress_
   assert.equal(parsed.decisions?.[0]?.text, longDecision, 'decision text up to 3000 chars must not be truncated');
   assert.ok(parsed.recent?.some(entry => entry.text.includes('HANDOFF-END')), 'progress_handoff entry up to 2400 chars must be preserved in recent');
 });
+
+test('main can atomically approve or accept awaiting_review items while preserving self-review and worker guards', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'perch-board-atomic-approve-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new BoardStore(join(dir, 'board.sqlite'));
+  t.after(() => store.close());
+
+  const main = { kind: 'main', id: 'main' };
+  const workerId = 'omp:11111111-1111-4111-8111-111111111111';
+
+  // 1. Worker submits -> main directly calls approve on awaiting_review -> atomically done with reviewer=main
+  const item1 = store.apply(main, { op: 'create', title: 'Direct approve', criteria: 'c1' }).items[0];
+  store.apply(main, { op: 'assign', item: item1.id, worker: workerId, role: 'execute' });
+  store.apply({ kind: 'worker', id: workerId, attempt: 1 }, { op: 'submit', item: item1.id, text: 'ready' });
+  // Worker still cannot approve awaiting_review without being assigned as reviewer
+  assert.throws(
+    () => store.apply({ kind: 'worker', id: 'omp:22222222-2222-4222-8222-222222222222', attempt: 1 }, { op: 'approve', item: item1.id, text: 'unauthorized' }),
+    /item is not being reviewed/,
+  );
+  const done1 = store.apply(main, { op: 'approve', item: item1.id, text: 'verified by main' }).items.find(i => i.id === item1.id);
+  assert.equal(done1.state, 'done');
+  assert.equal(done1.reviewer, 'main');
+
+  // 2. Atomic `accept` op also works for main on awaiting_review
+  const item2 = store.apply(main, { op: 'create', title: 'Accept op', criteria: 'c2' }).items.find(i => i.title === 'Accept op');
+  store.apply(main, { op: 'assign', item: item2.id, worker: workerId, role: 'execute' });
+  store.apply({ kind: 'worker', id: workerId, attempt: 1 }, { op: 'submit', item: item2.id, text: 'ready 2' });
+  const done2 = store.apply(main, { op: 'accept', item: item2.id, text: 'accepted by main' }).items.find(i => i.id === item2.id);
+  assert.equal(done2.state, 'done');
+  assert.equal(done2.reviewer, 'main');
+
+  // 3. Main still cannot self-approve an item that main executed
+  const item3 = store.apply(main, { op: 'create', title: 'Self exec', criteria: 'c3' }).items.find(i => i.title === 'Self exec');
+  store.apply(main, { op: 'assign', item: item3.id, worker: 'main', role: 'execute' });
+  store.apply(main, { op: 'submit', item: item3.id, text: 'main did it' });
+  assert.throws(
+    () => store.apply(main, { op: 'approve', item: item3.id, text: 'self approve' }),
+    /cannot review their own item/,
+  );
+});
+
+test('archive transitions done and cancelled items to archived without polluting active states', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'perch-board-archive-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new BoardStore(join(dir, 'board.sqlite'));
+  t.after(() => store.close());
+
+  const main = { kind: 'main', id: 'main' };
+  const itemDone = store.apply(main, { op: 'create', title: 'Done item', criteria: 'c1' }).items[0];
+  store.apply(main, { op: 'assign', item: itemDone.id, worker: 'omp:exec-a', role: 'execute' });
+  store.apply({ kind: 'worker', id: 'omp:exec-a', attempt: 1 }, { op: 'submit', item: itemDone.id, text: 'ok' });
+  store.apply(main, { op: 'approve', item: itemDone.id, text: 'good' });
+
+  const itemCancelled = store.apply(main, { op: 'create', title: 'Cancelled item', criteria: 'c2' }).items.find(i => i.title === 'Cancelled item');
+  store.apply(main, { op: 'cancel', item: itemCancelled.id, text: 'obsolete' });
+
+  const itemActive = store.apply(main, { op: 'create', title: 'Active item', criteria: 'c3' }).items.find(i => i.title === 'Active item');
+  assert.throws(
+    () => store.apply(main, { op: 'archive', item: itemActive.id }),
+    /only done or cancelled items can be archived/,
+  );
+
+  // Archive done (no text required) and cancelled (with note)
+  const snap1 = store.apply(main, { op: 'archive', item: itemDone.id });
+  assert.equal(snap1.items.find(i => i.id === itemDone.id)?.state, 'archived');
+  const snap2 = store.apply(main, { op: 'archive', item: itemCancelled.id, text: 'sprint cleanup' });
+  const archivedCancelled = snap2.items.find(i => i.id === itemCancelled.id);
+  assert.equal(archivedCancelled?.state, 'archived');
+  assert.ok(archivedCancelled.history.some(h => h.kind === 'archive' && h.text.includes('sprint cleanup')));
+
+  // Archived items cannot be re-archived, edited, updated, or cancelled
+  assert.throws(() => store.apply(main, { op: 'archive', item: itemDone.id }), /already archived/);
+  assert.throws(() => store.apply(main, { op: 'edit', item: itemDone.id, title: 'x' }), /closed item/);
+  assert.throws(() => store.apply(main, { op: 'progress', item: itemDone.id, text: 'x' }), /closed item/);
+  assert.throws(() => store.apply(main, { op: 'cancel', item: itemDone.id, text: 'x' }), /already closed/);
+});

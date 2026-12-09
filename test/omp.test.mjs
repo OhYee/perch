@@ -993,3 +993,63 @@ createInterface({ input: process.stdin }).on('line', line => {
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('closing a managed OMP session terminates omp-rpc-bridge and removes its socket even when wait is open or omp hangs get_state', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'agent-session-omp-orphan-'));
+  const before = { PATH: process.env.PATH, XDG_STATE_HOME: process.env.XDG_STATE_HOME };
+  const bridgePidFile = join(dir, 'bridge.pid');
+  const hungOmp = `#!${process.execPath}
+const { randomUUID } = require('node:crypto');
+const { writeFileSync } = require('node:fs');
+const { join } = require('node:path');
+const { createInterface } = require('node:readline');
+const sessionDir = process.argv[process.argv.indexOf('--session-dir') + 1];
+const sessionId = randomUUID();
+const sessionFile = join(sessionDir, '2026-01-01_' + sessionId + '.jsonl');
+writeFileSync(${JSON.stringify(bridgePidFile)}, String(process.ppid));
+let hangState = false;
+process.stdout.write(JSON.stringify({ type: 'ready', supportedProtocolVersions: [2] }) + '\\n');
+createInterface({ input: process.stdin }).on('line', line => {
+  const msg = JSON.parse(line);
+  if (msg.type === 'negotiate_protocol') {
+    process.stdout.write(JSON.stringify({ type: 'response', id: msg.id, command: 'negotiate_protocol', success: true, data: { protocolVersion: 2 } }) + '\\n');
+  } else if (msg.type === 'get_state') {
+    if (hangState) return;
+    process.stdout.write(JSON.stringify({ type: 'response', id: msg.id, command: 'get_state', success: true, data: { sessionId, sessionFile, isSettled: true, messageCount: 0 } }) + '\\n');
+  } else if (msg.type === 'prompt') {
+    hangState = true;
+    process.stdout.write(JSON.stringify({ type: 'response', id: msg.id, command: 'prompt', success: true, data: { agentInvoked: true } }) + '\\n');
+  }
+});
+`;
+  let session;
+  let bridgePid;
+  try {
+    await writeFile(join(dir, 'omp'), hungOmp);
+    await chmod(join(dir, 'omp'), 0o700);
+    process.env.PATH = `${dir}:${before.PATH}`;
+    process.env.XDG_STATE_HOME = dir;
+    session = await start({ cwd: dir });
+    bridgePid = Number((await readFile(bridgePidFile, 'utf8')).trim());
+    assert.ok(Number.isSafeInteger(bridgePid) && bridgePid > 0);
+    await send(session, 'trigger hang');
+    // 打开并发 wait 连接，同时 child 不再响应 get_state；close 必须仍成功退出并清理 bridge 与 socket。
+    const waiter = waitIdle(session, 30000).catch(() => null);
+    await close(session);
+    await waiter;
+    const deadline = Date.now() + 3000;
+    let bridgeAlive = true;
+    while (Date.now() < deadline) {
+      try { process.kill(bridgePid, 0); } catch (error) { if (error.code === 'ESRCH') { bridgeAlive = false; break; } }
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    assert.equal(bridgeAlive, false, 'omp-rpc-bridge must exit promptly after close instead of remaining orphaned');
+    await assert.rejects(() => readFile(session._path), { code: 'ENOENT' });
+    session = null;
+  } finally {
+    if (session) { try { await close(session); } catch { try { process.kill(session.pid, 'SIGKILL'); } catch {} } }
+    if (bridgePid) { try { process.kill(bridgePid, 'SIGKILL'); } catch {} }
+    for (const [key, value] of Object.entries(before)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+    await rm(dir, { recursive: true, force: true });
+  }
+});
