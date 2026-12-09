@@ -8,7 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { processes } from './processes.mjs';
 import { entry } from '../portable-runtime.mjs';
-import { sendTerminalInput } from '../terminal-input.mjs';
+import { paneForegroundPid as defaultPaneForegroundPid, sendTerminalInput } from '../terminal-input.mjs';
 
 const exec = promisify(execFile);
 const uid = process.getuid();
@@ -107,11 +107,34 @@ async function installation() {
 
 function sameFile(a, b) { return a.dev === b.dev && a.ino === b.ino; }
 
+// 以 - 开头的词都是新参数，包括不在白名单里的短标志。
+function startsNewArg(token) {
+  return typeof token === 'string' && token.startsWith('-');
+}
+
+// 1. ps 用单个空格拼平 argv；2. 只有 --prompt-interactive= 的自由文本继续拼后面的非标志词；
+// 3. 其它等号参数不吞后续词，以 - 开头的词一律另起参数。
+function assembleFlattenedArgs(rest) {
+  const tokens = rest.split(' ');
+  const argv = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    const eq = token.indexOf('=');
+    if (eq > 0 && token.slice(0, eq) === '--prompt-interactive') {
+      const parts = [token];
+      while (i + 1 < tokens.length && !startsNewArg(tokens[i + 1])) parts.push(tokens[++i]);
+      argv.push(parts.join(' '));
+      continue;
+    }
+    argv.push(token);
+  }
+  return argv;
+}
+
 export function macArgv(args, names) {
   const executable = names.find(name => args === name || args.startsWith(`${name} `));
   if (!executable) return null;
-  // ps 会展平 argv；只接受可明确判定为交互启动的形式，空格歧义不猜测。
-  return args === executable ? [executable] : [executable, ...args.slice(executable.length + 1).split(' ')];
+  return args === executable ? [executable] : [executable, ...assembleFlattenedArgs(args.slice(executable.length + 1))];
 }
 
 async function macOsInfo(pids, all = false) {
@@ -264,6 +287,140 @@ function processRow(row) {
   return { id: `agy:pid-${row.pid}`, _agy: 'process', kind: 'process', provider: 'agy', pid: row.pid, cwd: row.cwd ?? null, title: null,
     status: 'unknown', send: false, history: false, wait: false, close: false, sendReason: nativeIdentityUnavailable, historyReason: nativeHistoryUnavailable };
 }
+
+const paneClaimName = new RegExp(`^pane-(${uuid})\\.json$`, 'u');
+const processClaimName = /^launch-([1-9]\d{0,9})\.json$/u;
+const paneClaimTtlMs = 180000;
+
+// hook 回执和本次窗格登记都表示这个原生会话可以发送。
+function nativeControllable(session) {
+  return session?._agy === 'native' && (session._nativeSource === 'hook' || session._nativeSource === 'launch');
+}
+
+// 对外 id 使用进程代际和本次启动令牌，不占用还没出现的对话 UUID。
+function launchId(row, claim) {
+  return `agy:native-${row.pid}.${generation(row)}-${claim.token}`;
+}
+
+// 只接受仍是同一个前台交互 TUI 的登记，ACP 和后台进程都不算。
+function claimMatches(claim, row) {
+  return !!row && claim?.pid === row.pid && claim.birth === row.birth && claim.tty === row.tty
+    && conversationId.test(claim.token ?? '') && row.foreground !== false && !acp(row) && interactive(row);
+}
+
+// 还没有 hook 对话时，用本次窗格登记把前台 TUI 标成可发送；不写入任何提示词。
+function launchedSessionRow(row, claim) {
+  return {
+    ...processRow(row), id: launchId(row, claim), kind: 'session', _agy: 'native', _nativeSource: 'launch',
+    status: 'idle', send: true, sendReason: undefined,
+  };
+}
+
+// 只读当前用户的普通收据文件，链接、权限或并发替换都视为无效。
+async function readPrivateJson(directory, name) {
+  try {
+    const path = join(directory, name);
+    const before = await lstat(path);
+    if (!privateReceipt(before)) return null;
+    const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const info = await file.stat();
+      if (!privateReceipt(info) || !sameFile(before, info) || info.size !== before.size) return null;
+      return JSON.parse(await file.readFile('utf8'));
+    } finally { await file.close(); }
+  } catch { return null; }
+}
+
+// 把窗格登记绑定到进程代际，之后列表不必再查询窗格。
+async function writeProcessClaim(directory, row, token) {
+  const temporary = join(directory, `.launch-${randomUUID()}`);
+  const file = await open(temporary, 'wx', 0o600);
+  try {
+    await file.chmod(0o600);
+    await file.writeFile(JSON.stringify({ version: 1, token, pid: row.pid, birth: row.birth, tty: row.tty }));
+  } finally { await file.close(); }
+  try { await rename(temporary, join(directory, `launch-${row.pid}.json`)); }
+  finally { await unlink(temporary).catch(() => {}); }
+}
+
+// 1. 记下本次 start 打开的窗格，不改 agy 参数，也不写入提示词；2. 目录和文件都只给当前用户读写。
+export async function recordPaneLaunch(pane) {
+  const id = pane?.id === undefined || pane?.id === null ? '' : String(pane.id);
+  if (!['tern', 'tmux', 'herdr'].includes(pane?.backend) || !id || id.length > 256 || /[\x00-\x1f\x7f]/u.test(id)) return null;
+  const directory = nativeReceiptDirectory();
+  try {
+    try { await mkdir(directory, { mode: 0o700 }); } catch (error) { if (error.code !== 'EEXIST') throw error; }
+    await privateReceiptDirectory(directory);
+    const token = randomUUID();
+    const path = join(directory, `pane-${token}.json`);
+    const file = await open(path, 'wx', 0o600);
+    try {
+      await file.chmod(0o600);
+      await file.writeFile(JSON.stringify({ version: 1, token, backend: pane.backend, pane: id, createdAt: Date.now() }));
+    } finally { await file.close(); }
+    return token;
+  } catch { return null; }
+}
+
+// 1. 已绑定的进程必须仍是同一个前台 TUI；2. 未绑定的窗格只解析自己的前台进程；3. 同一进程有两份登记时不猜测。
+async function activeLaunches(rows, panePid) {
+  const directory = nativeReceiptDirectory();
+  let names;
+  try {
+    await privateReceiptDirectory(directory);
+    names = await readdir(directory);
+  } catch { return new Map(); }
+  const byPid = new Map();
+  const take = (pid, claim) => {
+    const existing = byPid.get(pid);
+    if (existing === null || (existing && existing.token !== claim.token)) byPid.set(pid, null);
+    else if (!existing) byPid.set(pid, claim);
+  };
+  for (const name of names) {
+    const match = processClaimName.exec(name);
+    if (!match) continue;
+    const claim = await readPrivateJson(directory, name);
+    if (claim?.version !== 1 || claim.pid !== Number(match[1]) || !claimMatches(claim, rows.get(claim.pid))) continue;
+    take(claim.pid, claim);
+  }
+  const known = new Set([...byPid.values()].filter(Boolean).map(claim => claim.token));
+  const now = Date.now();
+  const fresh = [];
+  for (const name of names) {
+    const token = paneClaimName.exec(name)?.[1];
+    if (!token || known.has(token)) continue;
+    const claim = await readPrivateJson(directory, name);
+    if (!claim || claim.version !== 1 || claim.token !== token || !['tern', 'tmux', 'herdr'].includes(claim.backend)
+      || typeof claim.pane !== 'string' || !Number.isSafeInteger(claim.createdAt) || claim.createdAt > now || now - claim.createdAt > paneClaimTtlMs) continue;
+    let pid;
+    try { pid = await panePid({ backend: claim.backend, id: claim.pane }); } catch { pid = undefined; }
+    const row = rows.get(pid);
+    const bound = { version: 1, token, pid, birth: row?.birth, tty: row?.tty };
+    if (!claimMatches(bound, row)) continue;
+    fresh.push(bound);
+    take(pid, bound);
+  }
+  for (const bound of fresh) {
+    if (byPid.get(bound.pid)?.token !== bound.token) continue;
+    const name = `launch-${bound.pid}.json`;
+    const current = names.includes(name) ? await readPrivateJson(directory, name) : null;
+    if (current?.token === bound.token && current.birth === bound.birth && current.tty === bound.tty && current.pid === bound.pid) continue;
+    try { await writeProcessClaim(directory, rows.get(bound.pid), bound.token); }
+    catch { byPid.delete(bound.pid); }
+  }
+  for (const [pid, claim] of byPid) if (!claim) byPid.delete(pid);
+  return byPid;
+}
+
+// 启动令牌和后来的对话 UUID 不同，但同一进程代际上的预留仍对得上这次发送。
+async function acceptedReservationIds(directory, report) {
+  const ids = new Set([`agy:native-${report.pid}.${report.generation}-${report.conversation}`]);
+  const claim = await readPrivateJson(directory, `launch-${report.pid}.json`);
+  if (claim?.version !== 1 || !conversationId.test(claim.token ?? '') || typeof claim.birth !== 'string' || typeof claim.tty !== 'string') return ids;
+  if (generation({ pid: report.pid, birth: claim.birth, tty: claim.tty }) === report.generation) ids.add(`agy:native-${report.pid}.${report.generation}-${claim.token}`);
+  return ids;
+}
+
 
 export function nativeReceiptDirectory() {
   const scope = createHash('sha256').update(resolve(homedir())).digest('hex').slice(0, 16);
@@ -577,7 +734,8 @@ async function clearInputReservation(directory, key, reservation, original) {
 async function confirmInputReservation(directory, report, original) {
   const key = inputKey(report.tty);
   const reservation = await readInputReservation(directory, key).catch(() => null);
-  if (!reservation || reservation.id !== `agy:native-${report.pid}.${report.generation}-${report.conversation}`
+  const ids = await acceptedReservationIds(directory, report);
+  if (!reservation || !ids.has(reservation.id)
     || report.turnSeq <= reservation.seq || report.observedAt <= reservation.createdAt) return;
   if (!sameFile(original, await privateReceiptDirectory(directory))) throw new Error(nativeInputUnavailable);
   try {
@@ -704,6 +862,7 @@ export function createNativeAdapter({
   inspectHookSource: verifyHookSource,
   sendInput = sendTerminalInput,
   readAcpMetadataTitles = acpMetadataTitles,
+  paneForegroundPid: resolvePane = defaultPaneForegroundPid,
   confirmTurnMs = 500,
 } = {}) {
   const canObserveStatus = process.platform === 'darwin' || verifySource !== inspectStatusSource;
@@ -859,9 +1018,15 @@ export function createNativeAdapter({
       return sessionRow(owner, { ...candidate.report, title: safeTitle(candidate.report.title) ?? titles.get(candidate.report.conversation) ?? null });
     }
     const report = reports.get(pid);
-    if (!report || !rows.has(pid) || !stable.tui || acpClaims.tuiConflicts?.has(report.conversation)) return undefined;
-    const session = sessionRow(rows.get(pid), report);
-    return session.id === id ? session : undefined;
+    const launch = (await activeLaunches(rows, resolvePane)).get(pid);
+    const hookOk = !!report && rows.has(pid) && stable.tui && !acpClaims.tuiConflicts?.has(report.conversation);
+    if (hookOk) {
+      const session = sessionRow(rows.get(pid), report);
+      if (session.id === id) return session;
+      if (launch && id === launchId(row, launch)) return { ...session, id, _launchToken: launch.token };
+      return undefined;
+    }
+    return launch && id === launchId(row, launch) ? launchedSessionRow(row, launch) : undefined;
   }
 
   // 在锁内重新核实身份并检查上次投递；竞争者直接拒绝，避免编辑器拼接。
@@ -880,7 +1045,7 @@ export function createNativeAdapter({
       if (!sameFile(original, await privateReceiptDirectory(directory))) throw new Error(nativeInputUnavailable);
       const live = await lookupNative(session.id);
       const owner = (await currentRows(session.pid)).get(session.pid);
-      if (!live || live._nativeSource !== 'hook' || !owner || !interactive(owner)
+      if (!live || !nativeControllable(live) || !owner || !interactive(owner)
         || generation(owner) !== generation(row) || owner.tty !== row.tty) throw new Error(nativeIdentityUnavailable);
       const previous = await readInputReservation(directory, key);
       if (previous && !await hasInputConfirmation(directory, key, previous, original)) {
@@ -914,9 +1079,16 @@ export function createNativeAdapter({
       const titles = await readAcpMetadataTitles(claims.sessions);
       const owners = claims.sessions.length ? await currentRows() : new Map();
       const stable = await stableClaims(claims, reports);
+      const launches = await activeLaunches(tuiRows, resolvePane);
       const tui = [...tuiRows.values()].map(row => {
         const report = reports.get(row.pid);
-        return report && stable.tui && !claims.tuiConflicts?.has(report.conversation) ? sessionRow(row, report) : processRow(row);
+        const launch = launches.get(row.pid);
+        if (report && stable.tui && !claims.tuiConflicts?.has(report.conversation)) {
+          const session = sessionRow(row, report);
+          // 调用方已经记下的窗格 id 不能被后来的 hook 对话 UUID 换掉。
+          return launch ? { ...session, id: launchId(row, launch), _launchToken: launch.token } : session;
+        }
+        return launch ? launchedSessionRow(row, launch) : processRow(row);
       });
       const acpSessions = stable.acp ? claims.sessions.filter(({ owner, report }) => {
         const current = owners.get(owner.pid);
@@ -1032,7 +1204,7 @@ export function createNativeAdapter({
     async sendNative(session, text, { lang = 'en' } = {}) {
       if (typeof text !== 'string' || !text.trim()) throw new Error('Message must not be empty');
       if (session?._agy === 'process') throw new Error(nativeIdentityUnavailable);
-      if (session?._agy !== 'native' || session._nativeSource !== 'hook') throw new Error(hintOnly);
+      if (!nativeControllable(session)) throw new Error(hintOnly);
       return withNativeInput(session, async (live, { directory, key, original }) => {
         if (['running', 'blocked'].includes(live.status)) throw new Error(nativeBusySend);
         const beforeTurnSeq = live._turnSeq ?? 0;
@@ -1044,7 +1216,12 @@ export function createNativeAdapter({
             pid: live.pid, mode: 'text', text: delivered, enter: true, trackDelivery: true,
             confirm: async () => {
               const current = await lookupNative(session.id);
-              if (!current || current._nativeSource !== 'hook') throw new Error(nativeIdentityUnavailable);
+              if (!current || !nativeControllable(current)) throw new Error(nativeIdentityUnavailable);
+              // 还没有对话回执时只复核这次窗格登记的进程，不把空闲 TUI 当成忙碌。
+              if (current._nativeSource === 'launch') {
+                if (current.pid !== live.pid || current.id !== session.id) throw new Error(nativeIdentityUnavailable);
+                return;
+              }
               if ((current._turnSeq ?? 0) !== beforeTurnSeq) throw new Error('AGY native turn changed before terminal input');
               if (['running', 'blocked'].includes(current.status)) throw new Error(nativeBusySend);
             },

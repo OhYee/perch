@@ -781,6 +781,10 @@ async function run([command, ...args]) {
       let executable = await resolveExecutable(values.executable ?? id);
       if (id === 'claude') executable = await api.validateNativeExecutable(executable);
       const pane = await launchPane(values, null, id, cwd, executable, argument, providerArgs);
+      if (id === 'agy') {
+        const { recordPaneLaunch } = await import('./adapters/agy-native.mjs');
+        await recordPaneLaunch(pane);
+      }
       return values.json ? json({ provider: id, ...(roleCfg ? { role: roleCfg.name } : {}), mode: 'native', pane }) : console.log(`${tr('Native pane created', '已创建原生窗格')}: ${quote(pane.backend)} ${quote(pane.id)}`);
     }
     const session = await api.start({ cwd, model: values.model, executable: values.executable, providerArgs });

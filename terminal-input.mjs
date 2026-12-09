@@ -50,6 +50,24 @@ export async function tmuxForegroundPid(paneId) {
   return owner.tpgid;
 }
 
+// 1. 只查调用方给出的那一个窗格；2. 取出它的前台进程号；3. 没有或有多个候选时不猜测。
+export async function paneForegroundPid(pane) {
+  const id = pane?.id === undefined || pane?.id === null ? '' : String(pane.id);
+  if (!id || !['tern', 'tmux', 'herdr'].includes(pane?.backend)) return undefined;
+  try {
+    if (pane.backend === 'tmux') return await tmuxForegroundPid(id);
+    if (pane.backend === 'tern') {
+      const data = await ternProcess(id);
+      const pid = data.foreground?.pid;
+      return String(data.pane) === id && Number.isSafeInteger(pid) && pid > 0 ? pid : undefined;
+    }
+    const info = await herdrProcess(id);
+    if (!info || info.pane_id !== id || !Array.isArray(info.foreground_processes)) return undefined;
+    const pids = info.foreground_processes.map(proc => proc?.pid).filter(pid => Number.isSafeInteger(pid) && pid > 0);
+    return pids.length === 1 ? pids[0] : undefined;
+  } catch { return undefined; }
+}
+
 
 async function ternBlocks() {
   const data = JSON.parse(await command('tern', ['ls', '--json']));

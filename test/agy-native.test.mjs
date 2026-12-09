@@ -135,10 +135,8 @@ test('AGY macOS flattened argv rejects ambiguous prompt or path values for both 
   const executable = join(f.home, 'AGY install', 'agy');
   const names = [executable, 'agy'];
   const ambiguous = [
-    `${executable} --prompt-interactive=Summarize this repo`,
     `${executable} -i Summarize this repo`,
     `${executable} --settings /synthetic/with spaces/settings.json`,
-    `${executable} --log-file=/synthetic/with spaces/agy.log`,
     `${executable} --prompt-interactive=summary --print`,
   ];
   f.rows.set(firstPid, f.proc(firstPid, { argv: macArgv(`${executable} --prompt-interactive=Summary`, names) }));
@@ -153,6 +151,79 @@ test('AGY macOS flattened argv rejects ambiguous prompt or path values for both 
   await assert.rejects(lstat(f.receipts), { code: 'ENOENT' });
   assert.equal(await f.publish(firstPid, report(f, uuids[0], 'Unambiguous')), 'Perch: AGY conversation observed');
 });
+
+test('AGY macOS equals-form values keep internal spaces and the hook accepts that TUI', async t => {
+  const f = await fixture(t);
+  const executable = join(f.home, 'AGY install', 'agy');
+  const names = [executable, 'agy'];
+  const prompt = '请总结 这个 仓库';
+  const argv = macArgv(`${executable} --dangerously-skip-permissions --prompt-interactive=${prompt}`, names);
+  assert.deepEqual(argv, [executable, '--dangerously-skip-permissions', `--prompt-interactive=${prompt}`]);
+  f.rows.set(firstPid, f.proc(firstPid, { argv }));
+  const started = await f.publishHook(firstPid, hookPayload(f, uuids[0], 'SessionStart', { lastUserInput: prompt }));
+  assert.equal(started.conversation, uuids[0]);
+  const [row] = await f.api.listNative();
+  assert.equal(row.kind, 'session');
+  assert.equal(row.send, true);
+  assert.equal(row.pid, firstPid);
+});
+
+test('AGY macOS argv does not swallow an unknown short flag into --log-file', async t => {
+  const f = await fixture(t);
+  const executable = join(f.home, 'AGY install', 'agy');
+  const names = [executable, 'agy'];
+  const prompt = '请只回复 一个 字';
+  assert.deepEqual(macArgv(`${executable} --prompt-interactive=${prompt}`, names), [executable, `--prompt-interactive=${prompt}`]);
+  assert.deepEqual(macArgv(`${executable} --log-file=x -p query`, names), [executable, '--log-file=x', '-p', 'query']);
+  f.rows.set(firstPid, f.proc(firstPid, { argv: macArgv(`${executable} --prompt-interactive=${prompt}`, names) }));
+  f.rows.set(secondPid, f.proc(secondPid, { argv: macArgv(`${executable} --log-file=x -p query`, names) }));
+  const rows = await f.api.listNative();
+  assert.deepEqual(rows.map(row => row.pid), [firstPid]);
+});
+
+test('AGY macOS argv does not swallow a spaced path into --log-file', async t => {
+  const f = await fixture(t);
+  const executable = join(f.home, 'AGY install', 'agy');
+  const names = [executable, 'agy'];
+  assert.deepEqual(
+    macArgv(`${executable} --log-file=x /with spaces/settings.json`, names),
+    [executable, '--log-file=x', '/with', 'spaces/settings.json'],
+  );
+  f.rows.set(firstPid, f.proc(firstPid, { argv: macArgv(`${executable} --log-file=x /with spaces/settings.json`, names) }));
+  assert.deepEqual(await f.api.listNative(), []);
+});
+
+
+
+test('AGY registers only the pane process perch opened and send reaches it without a prompt', async t => {
+  const f = await fixture(t, {
+    async paneForegroundPid(pane) {
+      return pane?.backend === 'tern' && pane.id === 'block-7' ? firstPid : undefined;
+    },
+  });
+  f.rows.set(firstPid, f.proc(firstPid, { argv: [f.executable, '--dangerously-skip-permissions'] }));
+  f.rows.set(secondPid, f.proc(secondPid, { argv: [f.executable, '--dangerously-skip-permissions'] }));
+  const acpPid = secondPid + 1;
+  f.rows.set(acpPid, f.proc(acpPid, { tty: '?', argv: [f.executable, 'acp'] }));
+  const token = uuids[2];
+  await mkdir(f.receipts, { recursive: true, mode: 0o700 });
+  await chmod(f.receipts, 0o700);
+  const claimPath = join(f.receipts, `pane-${token}.json`);
+  await writeFile(claimPath, JSON.stringify({ version: 1, token, backend: 'tern', pane: 'block-7', createdAt: Date.now() }), { mode: 0o600 });
+  await chmod(claimPath, 0o600);
+  const rows = await f.api.listNative();
+  const launched = rows.find(row => row.pid === firstPid);
+  const other = rows.find(row => row.pid === secondPid);
+  assert.equal(launched.kind, 'session');
+  assert.equal(launched.send, true);
+  assert.equal(launched._nativeSource, 'launch');
+  assert.equal(other.kind, 'process');
+  assert.equal(other.send, false);
+  assert.equal(rows.some(row => row.pid === acpPid && row.send === true), false);
+  await f.api.sendNative(launched, '你好 世界');
+  assert.deepEqual(f.sent.at(-1), { pid: firstPid, mode: 'text', text: '你好 世界', enter: true, lang: 'en' });
+});
+
 
 test('AGY targeted clue lookup does not infer a conversation from a PID and drops exited processes', async t => {
   const f = await fixture(t);
