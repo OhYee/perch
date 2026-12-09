@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { lstat, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const cli = fileURLToPath(new URL('../cli.mjs', import.meta.url));
@@ -136,4 +137,21 @@ test('AGY native launches an interactive argv with an optional literal prompt an
     assert.ok(argv.every(arg => !/^(?:OMP_PROFILE|CLAUDE_CONFIG_DIR)(?:=|$)/.test(arg)));
   }
   await assert.rejects(readFile(marker), { code: 'ENOENT' });
+});
+
+test('AGY native start records the opened pane without adding a prompt', async t => {
+  const f = await fixture(t);
+  const result = f.run('start', 'agy', '--native', '--pane', 'right', '--json');
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(await f.providers(), [['--dangerously-skip-permissions']]);
+  const scope = createHash('sha256').update(resolve(f.dir)).digest('hex').slice(0, 16);
+  const receipts = join(process.platform === 'darwin' ? '/private/tmp' : '/tmp', `agent-session-agy-native-${process.getuid()}-${scope}`);
+  t.after(() => rm(receipts, { recursive: true, force: true }));
+  const names = (await readdir(receipts)).filter(name => /^pane-[0-9a-f-]{36}\.json$/u.test(name));
+  assert.equal(names.length, 1);
+  const claim = JSON.parse(await readFile(join(receipts, names[0]), 'utf8'));
+  assert.equal(claim.backend, 'tern');
+  assert.equal(claim.pane, 'test-pane');
+  assert.equal(claim.version, 1);
+  assert.equal((await lstat(receipts)).isDirectory(), true);
 });
