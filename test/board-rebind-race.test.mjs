@@ -99,3 +99,42 @@ test('concurrent board rebinds cannot claim one worker for two items', async t =
     await Promise.allSettled(workers.map(worker => worker.terminate()));
   }
 });
+
+test('hot-reused worker can bind a new item after its previous item is closed or released, while keeping active and independent-review guards', async t => {
+  const { store } = await board(t);
+  const first = assign(store, 'first-item', 'omp:reusable-1');
+  const second = store.apply(main, { op: 'create', title: 'second-item', criteria: 'second done' }).items.find(i => i.title === 'second-item').id;
+
+  // 仍在执行 first-item 时不能重复分配到 second-item
+  assert.throws(
+    () => store.apply(main, { op: 'assign', item: second, worker: 'omp:reusable-1', role: 'execute' }),
+    /worker ID was already assigned/,
+  );
+
+  // 提交 first-item 后，执行者热复用去执行 second-item 应成功
+  store.apply({ kind: 'worker', id: 'omp:reusable-1', attempt: 1 }, { op: 'submit', item: first, text: 'done 1' });
+  store.apply(main, { op: 'assign', item: second, worker: 'omp:reusable-1', role: 'execute' });
+  assert.equal(store.bindingForWorker('omp:reusable-1')?.item, second);
+
+  // 即使已切换到 second-item，也不能回头审查自己执行过的 first-item
+  store.apply({ kind: 'worker', id: 'omp:reusable-1', attempt: 1 }, { op: 'submit', item: second, text: 'done 2' });
+  assert.throws(
+    () => store.apply(main, { op: 'assign', item: first, worker: 'omp:reusable-1', role: 'review' }),
+    /cannot review their own item/,
+  );
+
+  // 独立审查员审批完成 first-item 后，审查员本人也可热复用到新 item
+  store.apply(main, { op: 'assign', item: first, worker: 'agy:reviewer-1', role: 'review' });
+  store.apply({ kind: 'worker', id: 'agy:reviewer-1', attempt: 1 }, { op: 'approve', item: first, text: 'ok' });
+  store.apply(main, { op: 'assign', item: second, worker: 'agy:reviewer-1', role: 'review' });
+  assert.equal(store.bindingForWorker('agy:reviewer-1')?.item, second);
+});
+
+test('rebindWorker succeeds when managed worker auto-resumes with the same worker ID after release', async t => {
+  const { store } = await board(t);
+  const item = assign(store, 'resume-item', 'omp:same-id');
+  assert.equal(store.releaseWorker('omp:same-id', 'closed'), true);
+  assert.equal(store.rebindWorker('omp:same-id', 'omp:same-id'), item);
+  assert.equal(store.snapshot().items.find(i => i.id === item).owner, 'omp:same-id');
+  assert.equal(store.bindingForWorker('omp:same-id')?.item, item);
+});

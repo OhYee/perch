@@ -389,4 +389,22 @@ test('prototype role names are rejected before native launch', async () => {
   assert.equal(calls.length, 0);
 });
 
+test('perch_close refuses to close a running native pane unless force is true', async () => {
+  const { rt, closed, sessions } = paneRuntime({
+    onStart: () => ({
+      id: 'agy:native-1001.0123456789abcdef-11111111-1111-4111-8111-111111111111',
+      pane: { backend: 'tern', id: 'pane-running-agy' },
+    }),
+  });
+  const started = await rt.callTool('perch_start', { provider: 'agy', native: true, pane: 'right' });
+  sessions[0].status = 'running';
+  await assert.rejects(
+    rt.callTool('perch_close', { id: started.id }),
+    /running.*force/i,
+  );
+  assert.equal(closed.length, 0, 'running native pane must not be closed without force');
+  assert.deepEqual(await rt.callTool('perch_close', { id: started.id, force: true }), { id: started.id, closed: true });
+  assert.deepEqual(closed.at(-1), { backend: 'tern', id: 'pane-running-agy' });
+});
+
 

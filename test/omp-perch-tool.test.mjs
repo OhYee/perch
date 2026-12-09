@@ -1043,3 +1043,114 @@ test('OMP perch start rejects executable for non-claude providers before reservi
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('OMP watcher suppresses false interrupted while liveStatus is running, close guards running workers, and events report actual thinkingLevel', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'perch-omp-guard-'));
+  const home = join(dir, 'home');
+  const bin = join(dir, 'fake-perch');
+  const firstWaitMarker = join(dir, 'first-wait');
+  const releaseGate = join(dir, 'release-wait');
+  const forceRunningFlag = join(dir, 'force-running');
+  await mkdir(join(home, '.config', 'perch'), { recursive: true });
+  const script = `#!${process.execPath}
+const { existsSync, writeFileSync } = require('node:fs');
+const args = process.argv.slice(2);
+const cmd = args[0];
+const firstMarker = process.env.PERCH_FIRST_WAIT;
+const releaseGate = process.env.PERCH_RELEASE_WAIT;
+const forceRunning = process.env.PERCH_FORCE_RUNNING;
+const liveStatus = () => (existsSync(forceRunning) || !existsSync(releaseGate)) ? 'running' : 'idle';
+if (cmd === 'start') {
+  console.log(JSON.stringify({ id: 'omp:44444444-4444-4444-8444-444444444444', provider: 'omp', thinkingLevel: 'high' }));
+} else if (cmd === 'send') {
+  console.log(JSON.stringify({ accepted: true }));
+} else if (cmd === 'list') {
+  console.log(JSON.stringify([{ id: 'omp:44444444-4444-4444-8444-444444444444', provider: 'omp', kind: 'session', status: liveStatus(), thinkingLevel: 'high', send: true, history: true, wait: true, close: true }]));
+} else if (cmd === 'wait') {
+  if (!existsSync(firstMarker)) {
+    writeFileSync(firstMarker, '1');
+    console.log(JSON.stringify({ id: args[1], status: 'interrupted', error: 'Antigravity CLI stopped unexpectedly' }));
+    process.exit(1);
+  }
+  const deadline = Date.now() + 5000;
+  const poll = () => {
+    if (existsSync(releaseGate) || Date.now() >= deadline) {
+      console.log(JSON.stringify({ id: args[1], status: 'completed' }));
+      return;
+    }
+    setTimeout(poll, 15);
+  };
+  poll();
+} else if (cmd === 'history') {
+  console.log(JSON.stringify([{ role: 'assistant', text: 'Real completion output' }]));
+} else if (cmd === 'close') {
+  if (liveStatus() === 'running' && !args.includes('--force')) {
+    console.error(JSON.stringify({ error: 'Session is still running; pass --force' }));
+    process.exit(1);
+  }
+  console.log(JSON.stringify({ id: args[1], closed: true }));
+}
+`;
+  const previous = {
+    HOME: process.env.HOME,
+    PERCH_CONFIG_DIR: process.env.PERCH_CONFIG_DIR,
+    PERCH_BIN: process.env.PERCH_BIN,
+    PERCH_FIRST_WAIT: process.env.PERCH_FIRST_WAIT,
+    PERCH_RELEASE_WAIT: process.env.PERCH_RELEASE_WAIT,
+    PERCH_FORCE_RUNNING: process.env.PERCH_FORCE_RUNNING,
+    PERCH_HEARTBEAT_MS: process.env.PERCH_HEARTBEAT_MS,
+  };
+  await writeFile(bin, script, { mode: 0o700 });
+  process.env.HOME = home;
+  process.env.PERCH_CONFIG_DIR = join(home, '.config', 'perch');
+  process.env.PERCH_BIN = bin;
+  process.env.PERCH_FIRST_WAIT = firstWaitMarker;
+  process.env.PERCH_RELEASE_WAIT = releaseGate;
+  process.env.PERCH_FORCE_RUNNING = forceRunningFlag;
+  process.env.PERCH_HEARTBEAT_MS = '0';
+
+  const h = createHarness(dir);
+  try {
+    const perch = h.tools.get('perch');
+    const started = await perch.execute('s-1', {
+      op: 'start',
+      provider: 'omp',
+      native: false,
+      name: 'coder-1',
+      model: 'magpie/group/medium:xhigh',
+      prompt: 'Implement feature',
+      notify: true,
+    }, undefined, undefined, h.ctx);
+    assert.equal(started.details.thinkingLevel, 'high');
+    assert.equal(started.details.model, 'magpie/group/medium:high');
+    assert.equal(started.details.requestedModel, 'magpie/group/medium:xhigh');
+
+    // 等待首次假 interrupted 被 watcher 拦截；在释放门闩前 liveStatus 保持 running，op=close 未传 force 必须拒杀。
+    await until(() => readFile(firstWaitMarker, 'utf8').then(() => true, () => false));
+    await assert.rejects(
+      perch.execute('c-deny', { op: 'close', id: started.details.id }, undefined, undefined, h.ctx),
+      /running.*force/i,
+    );
+
+    await writeFile(releaseGate, 'done');
+    await until(() => h.sentMessages.some(entry => entry.message?.customType === 'perch-worker-event'));
+    const workerEvents = h.sentMessages.filter(entry => entry.message?.customType === 'perch-worker-event');
+    assert.equal(workerEvents.some(e => e.message?.details?.status === 'interrupted'), false, 'must never emit false interrupted when liveStatus is running');
+    assert.equal(workerEvents.at(-1)?.message?.details?.status, 'completed');
+    assert.equal(workerEvents.at(-1)?.message?.details?.thinkingLevel, 'high');
+    assert.equal(workerEvents.at(-1)?.message?.details?.model, 'magpie/group/medium:high');
+    assert.equal(workerEvents.at(-1)?.message?.details?.requestedModel, 'magpie/group/medium:xhigh');
+
+    // 切回 running 后，传 force: true 应允许强制关闭。
+    await writeFile(forceRunningFlag, '1');
+    const forced = await perch.execute('c-force', { op: 'close', id: started.details.id, force: true }, undefined, undefined, h.ctx);
+    assert.equal(forced.details.closed, true);
+  } finally {
+    await h.handlers.get('session_shutdown')?.({}, h.ctx).catch(() => {});
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await rm(dir, { recursive: true, force: true });
+  }
+});

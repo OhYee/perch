@@ -937,3 +937,59 @@ test('managed OMP refuses a native session switch instead of rebinding', async (
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('managed OMP exposes actual effective thinkingLevel from get_state and CLI close protects running sessions', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'agent-session-omp-thinking-'));
+  const before = { PATH: process.env.PATH, XDG_STATE_HOME: process.env.XDG_STATE_HOME };
+  const cliPath = fileURLToPath(new URL('../cli.mjs', import.meta.url));
+  const clampedOmp = `#!${process.execPath}
+const { randomUUID } = require('node:crypto');
+const { join } = require('node:path');
+const { createInterface } = require('node:readline');
+const sessionDir = process.argv[process.argv.indexOf('--session-dir') + 1];
+const modelArg = process.argv[process.argv.indexOf('--model') + 1] || '';
+const sessionId = randomUUID();
+const sessionFile = join(sessionDir, '2026-01-01_' + sessionId + '.jsonl');
+// 模拟 OMP 依据模型 efforts 将 :xhigh 静默钳制到 high。
+const thinkingLevel = modelArg.endsWith(':xhigh') ? 'high' : 'low';
+let isSettled = true;
+const send = frame => process.stdout.write(JSON.stringify(frame) + '\\n');
+send({ type: 'ready', supportedProtocolVersions: [1, 2] });
+createInterface({ input: process.stdin }).on('line', line => {
+  const req = JSON.parse(line);
+  if (req.type === 'negotiate_protocol') return send({ type: 'response', id: req.id, command: req.type, success: true, data: { protocolVersion: 2 } });
+  if (req.type === 'get_state') return send({
+    type: 'response', id: req.id, command: req.type, success: true,
+    data: { sessionId, sessionFile, messageCount: 0, isSettled, thinkingLevel, model: { provider: 'magpie', id: 'group/medium' } },
+  });
+  if (req.type === 'prompt') {
+    isSettled = false;
+    return send({ type: 'response', id: req.id, command: 'prompt', success: true, data: { agentInvoked: true } });
+  }
+});
+`;
+  let session;
+  try {
+    await writeFile(join(dir, 'omp'), clampedOmp, { mode: 0o700 });
+    process.env.PATH = `${dir}:${before.PATH}`;
+    process.env.XDG_STATE_HOME = dir;
+    session = await start({ cwd: dir, model: 'magpie/group/medium:xhigh' });
+    assert.equal(session.thinkingLevel, 'high', 'start receipt must expose actual thinkingLevel from OMP get_state');
+    const listed = (await list()).find(row => row.id === session.id);
+    assert.equal(listed?.thinkingLevel, 'high', 'list must expose actual thinkingLevel from OMP info');
+
+    // 启动中发送任务使其进入 running 状态，验证公开 CLI perch close 默认拒杀、--force 放行。
+    await send(session, 'hold-running');
+    await assert.rejects(
+      runFile(process.execPath, [cliPath, 'close', session.id, '--json'], { env: process.env }),
+      /running|--force/i,
+    );
+    const forced = await runFile(process.execPath, [cliPath, 'close', session.id, '--force', '--json'], { env: process.env });
+    assert.deepEqual(JSON.parse(forced.stdout), { id: session.id, closed: true });
+    session = null;
+  } finally {
+    if (session) { try { await close(session); } catch { try { process.kill(session.pid, 'SIGKILL'); } catch {} } }
+    for (const [key, value] of Object.entries(before)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+    await rm(dir, { recursive: true, force: true });
+  }
+});

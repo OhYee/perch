@@ -25,7 +25,7 @@ const syntax = {
   history: ['perch history <id> [--limit N | --all] [--json] [--lang zh|en]'],
   view: ['perch view <id> [--lang zh|en]'],
   wait: ['perch wait <id> [--timeout seconds] [--json] [--lang zh|en]'],
-  close: ['perch close <id> [--json] [--lang zh|en]'],
+  close: ['perch close <id> [--force] [--json] [--lang zh|en]'],
   board: ['perch board <snapshot|progress|submit|approve|reject|decide|note_decision|replace> [--socket path] [--token token] [--text text | --stdin] [--item id] [--handoff] [--title title] [--decision id] [--revision N] [--target same|pool] [--items id,id] [--json] [--lang zh|en]'],
   debate: [
     'perch debate open --topic text --participants actor,actor [--mode blind|open] [--max-rounds N] [--no-evidence] [--json]',
@@ -499,7 +499,7 @@ perch board progress --socket "$sock" --token "$token" --text "已排除缓存" 
   close: {
     en: {
       purpose: 'Close a session managed by this tool.',
-      details: 'Closing may interrupt unfinished work. --json returns the ID and close result.',
+      details: 'Running sessions refuse close by default unless --force is passed. --json returns the ID and close result.',
       examples: `# Set id to an existing managed session ID from start first.
 perch close "$id"`,
     },

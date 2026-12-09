@@ -75,7 +75,7 @@ async function endpoints(live) {
       if (!stat.isSocket() || stat.uid !== process.getuid() || (stat.mode & 0o077)) return null;
       const info = await request(path, { op: 'info' });
       if (info.pid !== Number(match[1]) || typeof info.sessionId !== 'string' || !info.sessionId || !new RegExp(`^omp:${info.pid}:[a-f0-9]{32}$`).test(info.id) || typeof info.cwd !== 'string') return null;
-      return { id: `omp:${info.sessionId}`, _runtimeId: info.id, provider: 'omp', pid: info.pid, cwd: info.cwd, title: typeof info.title === 'string' && info.title ? info.title : undefined, status: status(info.status), send: true, history: true, historyMode: 'live', wait: info.waitIdle === true || info.managed === true, close: info.managed === true, _path: path, _sessionId: info.sessionId };
+      return { id: `omp:${info.sessionId}`, _runtimeId: info.id, provider: 'omp', pid: info.pid, cwd: info.cwd, title: typeof info.title === 'string' && info.title ? info.title : undefined, status: status(info.status), ...(typeof info.thinkingLevel === 'string' && info.thinkingLevel ? { thinkingLevel: info.thinkingLevel } : {}), ...(typeof info.model === 'string' && info.model ? { model: info.model } : {}), send: true, history: true, historyMode: 'live', wait: info.waitIdle === true || info.managed === true, close: info.managed === true, _path: path, _sessionId: info.sessionId };
     } catch { return null; }
   }))).filter(Boolean);
 }

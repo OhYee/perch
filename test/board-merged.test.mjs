@@ -121,3 +121,29 @@ test('BoardWeb serves assets with security headers, handles snapshot, confirmati
   assert.equal(discussed.length, 1);
   assert.match(discussed[0].message, /Review design/);
 });
+
+test('perchWorkerBoardPrompt preserves longer criteria, decisions, and progress_handoff entries without premature truncation', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'perch-board-ctx-limit-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const sessionFile = join(dir, 'main.jsonl');
+  const { mkdir } = await import('node:fs/promises');
+  await mkdir(join(dir, 'main'), { recursive: true });
+  const store = new BoardStore(join(dir, 'main', 'board.sqlite'));
+  t.after(() => store.close());
+
+  const main = { kind: 'main', id: 'main' };
+  const longCriteria = `${'C'.repeat(2400)}-CRITERIA-END`;
+  const longDecision = `${'D'.repeat(1800)}-DECISION-END`;
+  const longHandoff = `${'H'.repeat(1400)}-HANDOFF-END`;
+  const item = store.apply(main, { op: 'create', title: 'Long context item', criteria: longCriteria }).items[0];
+  store.apply(main, { op: 'assign', item: item.id, worker: 'omp:w-long', role: 'execute' });
+  store.apply(main, { op: 'decide', title: 'Long decision', text: longDecision, items: [item.id] });
+  store.apply({ kind: 'worker', id: 'omp:w-long', attempt: 1 }, { op: 'progress', item: item.id, text: longHandoff, handoff: true });
+
+  const block = perchWorkerBoardPrompt(sessionFile, item.id, 'execute');
+  assert.ok(block?.startsWith('[Session Board Context]\n'));
+  const parsed = JSON.parse(block.slice('[Session Board Context]\n'.length));
+  assert.equal(parsed.item.criteria, longCriteria, 'criteria up to 4000 chars must not be truncated');
+  assert.equal(parsed.decisions?.[0]?.text, longDecision, 'decision text up to 3000 chars must not be truncated');
+  assert.ok(parsed.recent?.some(entry => entry.text.includes('HANDOFF-END')), 'progress_handoff entry up to 2400 chars must be preserved in recent');
+});

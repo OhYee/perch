@@ -634,10 +634,24 @@ export class BoardStore {
     }
   }
 
+  // 判断某条 worker 绑定是否仍处于活跃占用态；已完成、已取消或已释放的旧绑定允许热复用改绑新项。
+  private isActiveBinding(binding: WorkerBinding, worker: string): boolean {
+    const item = this.db.query('SELECT state, owner, reviewer FROM items WHERE id = ?').get(binding.item) as Pick<ItemRow, 'state' | 'owner' | 'reviewer'> | null;
+    if (!item) return false;
+    return (binding.role === 'execute' && item.state === 'working' && item.owner === worker)
+      || (binding.role === 'review' && item.state === 'reviewing' && item.reviewer === worker);
+  }
+
   private requireIndependentReviewer(actor: Actor, item: ItemRow): void {
-    const previous = this.db.query("SELECT 1 FROM bindings WHERE item = ? AND worker = ? AND role = 'execute' LIMIT 1")
+    if (item.owner === actor.id) throw new Error('an executor cannot review their own item');
+    const previousBinding = this.db.query("SELECT 1 FROM bindings WHERE item = ? AND worker = ? AND role = 'execute' LIMIT 1")
       .get(item.id, actor.id);
-    if (previous) throw new Error('an executor cannot review their own item');
+    if (previousBinding) throw new Error('an executor cannot review their own item');
+    // 即使执行者后续热复用并改绑到了其他工作项，仍须通过历史记录禁止其回头审查自己执行过的项。
+    const previousHistory = this.db.query(
+      "SELECT 1 FROM history WHERE target = 'item' AND target_id = ? AND ((kind = 'submit' AND actor = ?) OR (kind = 'assign' AND text = ?)) LIMIT 1",
+    ).get(item.id, actor.id, `Assigned ${actor.id} to execute`);
+    if (previousHistory) throw new Error('an executor cannot review their own item');
   }
 
   private decisionItems(value: unknown, actor: Actor): string[] {
@@ -711,11 +725,16 @@ export class BoardStore {
         if (cmd.role !== 'execute' && cmd.role !== 'review') throw new Error('role must be execute or review');
         if (cmd.role === 'execute' && item.state !== 'unassigned') throw new Error('item is not unassigned');
         if (cmd.role === 'review' && item.state !== 'awaiting_review') throw new Error('item is not awaiting review');
-        if (worker !== 'main' && worker !== 'user' && this.hasWorker(worker)) throw new Error('worker ID was already assigned');
+        if (worker !== 'main' && worker !== 'user') {
+          const existing = this.bindingForWorker(worker);
+          if (existing && this.isActiveBinding(existing, worker)) throw new Error('worker ID was already assigned');
+        }
         if (cmd.role === 'review') this.requireIndependentReviewer({ kind: worker === 'main' ? 'main' : worker === 'user' ? 'user' : 'worker', id: worker }, item);
         const attempt = cmd.role === 'execute' ? item.attempt + 1 : item.attempt;
-        this.db.query('INSERT INTO bindings(worker,item,role,attempt,initial_attempt) VALUES(?,?,?,?,?)')
-          .run(worker, item.id, cmd.role, attempt, attempt);
+        // 复用已结束或已释放旧项的 worker 时覆盖绑定；若为同项重绑则保留更早的 initial_attempt 以便延迟回执归档。
+        this.db.query(
+          "INSERT INTO bindings(worker,item,role,attempt,initial_attempt) VALUES(?,?,?,?,?) ON CONFLICT(worker) WHERE worker NOT IN ('main', 'user') DO UPDATE SET item=excluded.item, role=excluded.role, attempt=excluded.attempt, initial_attempt=CASE WHEN bindings.item = excluded.item THEN MIN(bindings.initial_attempt, excluded.initial_attempt) ELSE excluded.initial_attempt END, director=NULL",
+        ).run(worker, item.id, cmd.role, attempt, attempt);
         if (cmd.role === 'execute') {
           this.db.query("UPDATE items SET state = 'working', owner = ?, reviewer = NULL, attempt = ? WHERE id = ?")
             .run(worker, attempt, item.id);

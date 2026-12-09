@@ -918,3 +918,44 @@ test('AGY verifies a real non-TTY ACP hook ancestor before exposing the session'
   assert.equal(session.history, false);
   await assert.rejects(() => api.confirmNativeTui(session, { mode: 'key', text: 'Escape', enter: false }), /unavailable|cannot/i);
 });
+
+test('AGY waitNative does not emit false interrupted during concurrent hook writes while process is still running', async t => {
+  const f = await fixture(t);
+  const uuid = uuids[0];
+  f.rows.set(firstPid, f.proc(firstPid));
+  await f.publishHook(firstPid, hookPayload(f, uuid, 'SessionStart', { lastUserInput: 'Audit diff' }));
+  await f.publishHook(firstPid, hookPayload(f, uuid, 'PreInvocation', { invocationNum: 1 }));
+  const [running] = await f.api.listNative();
+  assert.equal(running?.status, 'running');
+
+  // 在 waitNative 轮询期间，由 inspectProcesses 注入与另一会话并发写入收据的窗口，
+  // 触发 lookupNative 的 stableClaims 抖动（返回 undefined），但目标进程和 running 收据仍存活。
+  let injectedRace = 0;
+  const secondRow = f.proc(secondPid, { tty: '/dev/ttys002', birth: '2026-04-06T00:01:00Z' });
+  f.rows.set(secondPid, secondRow);
+  const acpPid = secondPid + 1;
+  const acpRow = f.proc(acpPid, { tty: '?', argv: [f.executable, 'acp'], birth: '2026-04-06T00:02:00Z' });
+  f.rows.set(acpPid, acpRow);
+  await f.publishHook(acpPid, hookPayload(f, uuids[1], 'SessionStart'));
+  const racingApi = createNativeAdapter({
+    inspectProcesses: async pid => {
+      const rows = pid === undefined ? [...f.rows.values()] : f.rows.has(pid) ? [f.rows.get(pid)] : [];
+      if (pid === acpPid && injectedRace < 2) {
+        injectedRace += 1;
+        // 在 acpReports 枚举期间并发写入 TUI 收据，使本次 lookupNative 的 stableClaims 返回 tui=false。
+        await f.publishHook(secondPid, hookPayload(f, uuids[2], 'PreInvocation', { invocationNum: injectedRace }));
+      }
+      return rows;
+    },
+    inspectStatusSource: async () => undefined,
+    inspectHookSource: async () => f.rows.get(firstPid),
+    readAcpMetadataTitles: async () => new Map(),
+  });
+
+  const waiting = racingApi.waitNative(running, 3000);
+  await sleep(220);
+  await f.publishHook(firstPid, hookPayload(f, uuid, 'Stop', { fullyIdle: true }));
+  const result = await waiting;
+  assert.ok(injectedRace >= 1, 'must exercise concurrent receipt race during waitNative');
+  assert.deepEqual(result, { status: 'completed' });
+});
