@@ -237,8 +237,20 @@ function liveStatus(state) {
   return state.isSettled === true ? 'idle' : 'unknown';
 }
 
+// 提取 OMP 运行时真实生效的思考档位与模型标识，仅在非空时透传。
+function runtimeMeta(state) {
+  const thinkingLevel = typeof state?.thinkingLevel === 'string' && state.thinkingLevel ? state.thinkingLevel : undefined;
+  const modelProvider = typeof state?.model?.provider === 'string' && state.model.provider ? state.model.provider : undefined;
+  const modelId = typeof state?.model?.id === 'string' && state.model.id ? state.model.id : undefined;
+  const model = modelProvider && modelId ? `${modelProvider}/${modelId}` : modelId;
+  return {
+    ...(thinkingLevel ? { thinkingLevel } : {}),
+    ...(model ? { model } : {}),
+  };
+}
+
 function row(state) {
-  return { id: `omp:${sessionId}`, _runtimeId: identity, provider: 'omp', pid: child.pid, cwd: process.cwd(), title: typeof state.sessionName === 'string' && state.sessionName ? state.sessionName : undefined, status: liveStatus(state), send: true, history: true, historyMode: 'live', wait: true, close: true, _path: socketPath, _sessionId: sessionId };
+  return { id: `omp:${sessionId}`, _runtimeId: identity, provider: 'omp', pid: child.pid, cwd: process.cwd(), title: typeof state.sessionName === 'string' && state.sessionName ? state.sessionName : undefined, status: liveStatus(state), ...runtimeMeta(state), send: true, history: true, historyMode: 'live', wait: true, close: true, _path: socketPath, _sessionId: sessionId };
 }
 
 async function waitForIdle(timeoutMs, socket) {
@@ -300,7 +312,7 @@ async function handleRequest(req, socket) {
     }
   }
   const state = await checkedState();
-  if (req.op === 'info') return { id: identity, pid: child.pid, cwd: process.cwd(), sessionId, title: state.sessionName, status: liveStatus(state), managed: true };
+  if (req.op === 'info') return { id: identity, pid: child.pid, cwd: process.cwd(), sessionId, title: state.sessionName, status: liveStatus(state), ...runtimeMeta(state), managed: true };
   if (req.op === 'history') {
     if (req.limit !== null && (!Number.isSafeInteger(req.limit) || req.limit <= 0)) throw new Error('Invalid history limit');
     const result = await rpc('get_messages');

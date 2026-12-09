@@ -304,8 +304,8 @@ async function launchPane(values, session, provider, cwd, nativeExecutable, init
   }
   return { backend: result.backend, id: result.pane };
 }
-function publicSession({ id, provider, kind = 'session', pid, cwd, title, status, send, history, wait = false, close = false, sendReason, historyReason, historyMode }) {
-  return { id, provider, kind, pid, cwd, title: typeof title === 'string' && title.trim() ? title : null, status: typeof status === 'string' && Object.hasOwn(sessionStatus, status) ? status : 'unknown', send, history, wait, close, sendReason, historyReason, historyMode };
+function publicSession({ id, provider, kind = 'session', pid, cwd, title, status, thinkingLevel, send, history, wait = false, close = false, sendReason, historyReason, historyMode }) {
+  return { id, provider, kind, pid, cwd, title: typeof title === 'string' && title.trim() ? title : null, status: typeof status === 'string' && Object.hasOwn(sessionStatus, status) ? status : 'unknown', ...(typeof thinkingLevel === 'string' && thinkingLevel ? { thinkingLevel } : {}), send, history, wait, close, sendReason, historyReason, historyMode };
 }
 
 async function readStdin(limit, tooLarge) {
@@ -498,7 +498,8 @@ async function run([command, ...args]) {
   else if (command === 'wait') options.timeout = opt('string');
   else if (command === 'debate') Object.assign(options, { topic: opt('string'), mode: opt('string'), participants: opt('string'), 'max-rounds': opt('string'), 'no-evidence': opt(), actor: opt('string'), claim: opt('string'), claims: opt('string'), dispute: opt('string'), stance: opt('string'), summary: opt('string'), evidence: opt('string'), viewer: opt('string'), stdin: opt() });
   else if (command === 'board') Object.assign(options, { socket: opt('string'), token: opt('string'), item: opt('string'), text: opt('string'), stdin: opt(), handoff: opt(), title: opt('string'), decision: opt('string'), revision: opt('string'), target: opt('string'), items: opt('string') });
-  else if (!['resume', 'close', 'integration', 'view', 'version', 'update'].includes(command)) throw Error(tr(`Unknown command: ${quote(command)}\n${rootHelp}`, `未知命令：${quote(command)}\n${rootHelp}`));
+  else if (command === 'close') options.force = opt();
+  else if (!['resume', 'integration', 'view', 'version', 'update'].includes(command)) throw Error(tr(`Unknown command: ${quote(command)}\n${rootHelp}`, `未知命令：${quote(command)}\n${rootHelp}`));
   let values, positionals;
   try { ({ values, positionals } = parseArgs({ args: command === 'start' ? beforeBoundary : args, options, allowPositionals: true })); }
   catch (error) { throw argumentError(error); }
@@ -783,14 +784,15 @@ async function run([command, ...args]) {
       return values.json ? json({ provider: id, ...(roleCfg ? { role: roleCfg.name } : {}), mode: 'native', pane }) : console.log(`${tr('Native pane created', '已创建原生窗格')}: ${quote(pane.backend)} ${quote(pane.id)}`);
     }
     const session = await api.start({ cwd, model: values.model, executable: values.executable, providerArgs });
-    if (heldIdentity === null) return json({ id: session.id, provider: id, ...(roleCfg ? { role: roleCfg.name } : {}), _identity: managedIdentity(session) });
-    if (values.pane === undefined) return values.json ? json({ id: session.id, provider: id, ...(roleCfg ? { role: roleCfg.name } : {}) }) : console.log(`${style(tr('Started', '已启动'), 32)}: ${style(quote(session.id), 36)}`);
+    const thinking = typeof session.thinkingLevel === 'string' && session.thinkingLevel ? { thinkingLevel: session.thinkingLevel } : {};
+    if (heldIdentity === null) return json({ id: session.id, provider: id, ...(roleCfg ? { role: roleCfg.name } : {}), ...thinking, _identity: managedIdentity(session) });
+    if (values.pane === undefined) return values.json ? json({ id: session.id, provider: id, ...(roleCfg ? { role: roleCfg.name } : {}), ...thinking }) : console.log(`${style(tr('Started', '已启动'), 32)}: ${style(quote(session.id), 36)}`);
     try {
       const pane = await launchPane(values, session, id, cwd);
-      return values.json ? json({ id: session.id, provider: id, ...(roleCfg ? { role: roleCfg.name } : {}), pane }) : console.log(`${style(tr('Started', '已启动'), 32)}: ${style(quote(session.id), 36)}\n${tr('Pane', '窗格')}: ${quote(pane.backend)} ${quote(pane.id)}`);
+      return values.json ? json({ id: session.id, provider: id, ...(roleCfg ? { role: roleCfg.name } : {}), ...thinking, pane }) : console.log(`${style(tr('Started', '已启动'), 32)}: ${style(quote(session.id), 36)}\n${tr('Pane', '窗格')}: ${quote(pane.backend)} ${quote(pane.id)}`);
     } catch (error) {
       const message = diagnostic(error.message);
-      if (values.json) json({ id: session.id, provider: id, ...(roleCfg ? { role: roleCfg.name } : {}), pane: null, error: message });
+      if (values.json) json({ id: session.id, provider: id, ...(roleCfg ? { role: roleCfg.name } : {}), ...thinking, pane: null, error: message });
       else console.log(`${style(tr('Started', '已启动'), 32)}: ${style(quote(session.id), 36)}`);
       console.error(style(`${tr('Pane launch failed', '窗格启动失败')}: ${multiline(message)}`, 31, process.stderr));
       process.exitCode = 1;
@@ -904,6 +906,10 @@ async function run([command, ...args]) {
     return console.log(style(result?.steered ? tr('Accepted (steered).', '已接收（中途纠偏）。') : result?.queued ? tr('Accepted (queued).', '已接收（已排队）。') : tr('Accepted.', '已接收。'), 32));
   }
   if (command === 'close') {
+    // 仍在运行中的会话默认拒绝关闭，避免误杀健康 worker；显式传入 --force 才允许强行终止。
+    if (session.status === 'running' && !values.force) {
+      throw Error(tr('Session is still running; inspect it or pass --force to close it', '会话仍在运行中；请先检查或传入 --force 强制关闭'));
+    }
     await api.close(session);
     return values.json ? json({ id, closed: true }) : console.log(`${style(tr('Closed', '已关闭'), 32)}: ${style(quote(id), 36)}`);
   }

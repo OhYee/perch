@@ -970,16 +970,42 @@ export function createNativeAdapter({
         return parseAgyTranscript(text, limit);
       } finally { await file.close(); }
     },
+    // 1. 优先用完整稳定校验的 lookupNative 判定终态；
+    // 2. lookupNative 返回 undefined 时核实进程代际与收据，避免并发 hook 刷新导致误报 interrupted。
     async waitNative(session, timeoutMs = null) {
       if (timeoutMs !== null && (!Number.isSafeInteger(timeoutMs) || timeoutMs < 0)) throw new Error('Invalid wait timeout');
       if (session?._agy !== 'native' || session._nativeSource !== 'hook') throw new Error(nativeIdentityUnavailable);
+      const parsed = nativeId.exec(session.id);
+      const pid = pidFrom(parsed);
+      const expectedGen = parsed?.[2];
+      const expectedConv = parsed?.[3];
       const deadline = timeoutMs === null ? Infinity : performance.now() + timeoutMs;
+      let missingReceiptPolls = 0;
       for (;;) {
         const current = await lookupNative(session.id);
-        if (!current) return { status: 'interrupted', error: 'Antigravity CLI stopped unexpectedly' };
-        if (current.status === 'idle') return { status: 'completed' };
-        if (current.status === 'blocked') return { status: 'needs_input' };
-        if (current.status === 'failed') return { status: 'failed' };
+        if (current) {
+          missingReceiptPolls = 0;
+          if (current.status === 'idle') return { status: 'completed' };
+          if (current.status === 'blocked') return { status: 'needs_input' };
+          if (current.status === 'failed') return { status: 'failed' };
+        } else {
+          // 仅当底层进程确实退出或代际变化时立刻判定 interrupted。
+          const row = pid === undefined ? undefined : (await currentRows(pid)).get(pid);
+          if (!row || generation(row) !== expectedGen) {
+            return { status: 'interrupted', error: 'Antigravity CLI stopped unexpectedly' };
+          }
+          // 进程存活时直接核对本 PID 收据：仍绑定同一对话则属于并发写入抖动，绝不误报中断。
+          const report = await readReceipt(nativeReceiptDirectory(), pid);
+          if (report && ownsReport(report, row) && report.conversation === expectedConv) {
+            missingReceiptPolls = 0;
+          } else {
+            missingReceiptPolls += 1;
+            // 收据可能正处于原子替换中；连续多次未匹配才确认对话切换或撤销。
+            if (missingReceiptPolls >= 5) {
+              return { status: 'interrupted', error: 'Antigravity CLI stopped unexpectedly' };
+            }
+          }
+        }
         if (performance.now() >= deadline) return { status: 'timeout' };
         await delay(Math.min(150, Math.max(0, deadline - performance.now())));
       }

@@ -27,7 +27,7 @@ const tools = [
   { name: 'perch_input', description: 'Send terminal text or one key to an owned native pane. key cannot be combined with text or enter. Delivery does not confirm that a command ran.', inputSchema: { type: 'object', additionalProperties: false, properties: { id: idSchema, text: { type: 'string' }, key: { type: 'string' }, enter: { type: 'boolean' } }, required: ['id'] } },
   { name: 'perch_wait', description: 'Wait for an owned session. Timeout does not cancel provider work; needs_input requires human action.', inputSchema: { type: 'object', additionalProperties: false, properties: { id: idSchema, timeout: timeoutSchema }, required: ['id'] } },
   { name: 'perch_wait_all', description: 'Wait concurrently for up to eight owned sessions. One failure does not stop the others. Each success, failure, or interruption is returned. Cancelling does not close sessions that are still running.', inputSchema: { type: 'object', additionalProperties: false, properties: { ids: { type: 'array', items: idSchema, minItems: 1, maxItems: MAX_QUERIES, uniqueItems: true }, timeout: timeoutSchema }, required: ['ids'] } },
-  { name: 'perch_close', description: 'Close an owned session and its native pane, interrupting any remaining work. The ID cannot be rebound in this MCP connection.', inputSchema: { type: 'object', additionalProperties: false, properties: { id: idSchema }, required: ['id'] } },
+  { name: 'perch_close', description: 'Close an owned session and its native pane. Running native panes refuse close unless force: true is passed. The ID cannot be rebound in this MCP connection.', inputSchema: { type: 'object', additionalProperties: false, properties: { id: idSchema, force: { type: 'boolean' } }, required: ['id'] } },
   { name: 'perch_debate', description: 'Run a local perch debate operation. submit and respond send their JSON spec on stdin, not in process arguments. Actor and viewer names are self-reported, not authenticated identities.', inputSchema: { type: 'object', additionalProperties: false, required: ['op'], properties: { op: { type: 'string', enum: ['open', 'submit', 'respond', 'status', 'brief'] }, id: { type: 'string', minLength: 1, maxLength: 64 }, topic: { type: 'string', minLength: 1, maxLength: 500 }, mode: { type: 'string', enum: ['blind', 'open'] }, participants: { type: 'string', minLength: 1, description: 'Comma-separated actor names, matching perch debate open --participants.' }, maxRounds: { type: 'integer', minimum: 1, maximum: 10 }, noEvidence: { type: 'boolean' }, actor: { type: 'string', minLength: 1, maxLength: 64 }, dispute: { type: 'string', minLength: 1, maxLength: 64 }, viewer: { type: 'string', minLength: 1, maxLength: 64 }, stdin: { description: 'JSON claims array for submit, or a response object with only stance, evidence, and summary for respond.', anyOf: [{ type: 'string', minLength: 1 }, { type: 'array', minItems: 1, maxItems: 30, items: { type: 'object' } }, { type: 'object', additionalProperties: false, properties: { stance: { type: 'string' }, evidence: { type: 'string' }, summary: { type: 'string' } } }] } } } },
 ];
 const paneNames = new Set(['right', 'tern', 'tmux', 'herdr']);
@@ -679,9 +679,17 @@ export function createMcpRuntime({
     return deliveryReceipt(result) ?? { accepted: null };
   }
 
-  // 原生会话没有可关闭的托管进程，只关闭本连接打开的窗格。
+  // 1. 校验 force 参数；2. 非挂起原生窗格未显式传 force 时检查 liveStatus，仍在 running 则拒杀；3. 关闭本连接打开的窗格。
   async function closeNative(args, signal) {
+    if (args.force !== undefined && typeof args.force !== 'boolean') throw new Error('force must be a boolean');
     const row = heldNative(args.id);
+    if (!row.pending && args.force !== true) {
+      const liveRows = await listProviderSessions(row.provider, signal).catch(() => []);
+      const live = liveRows.find(entry => entry?.id === args.id);
+      if (live?.status === 'running') {
+        throw new Error(`Session ${args.id} is still running (liveStatus: running); inspect it or pass force: true to close it.`);
+      }
+    }
     const paneClosed = row.pane ? await closePane(row.pane) === true : false;
     if (!paneClosed) throw new Error(`Pane close failed; pane ${JSON.stringify(row.pane)} may still be open.`);
     removePaneFromStack(args.id);
@@ -738,6 +746,10 @@ export function createMcpRuntime({
         timeoutMs = seconds * 1000 + 15000;
       } else if (name === 'perch_history') {
         cliArgs.push(...(args.all ? ['--all'] : args.limit !== undefined ? ['--limit', String(args.limit)] : []));
+      } else if (name === 'perch_close') {
+        if (args.force !== undefined && typeof args.force !== 'boolean') throw new Error('force must be a boolean');
+        // 托管会话默认沿用既有 MCP 契约允许中断关闭；显式传 force: false 时启用运行态拒杀保护。
+        if (args.force !== false) cliArgs.push('--force');
       }
     }
     if (shuttingDown || signal?.aborted) throw Object.assign(new Error('Query cancelled'), { name: 'AbortError' });
@@ -759,7 +771,7 @@ export function createMcpRuntime({
         if (owned.has(data.id) || ownedNative.has(data.id)) {
           if (owned.get(data.id)?.identity.generation === data._identity.generation) throw new Error('Managed ID is already owned; refusing repeated startup receipt');
           // 只关闭刚返回的代际，绝不使用旧持有者或按 ID 无条件关闭。
-          const cleanup = await runCli(['--perch-internal-managed', JSON.stringify(data._identity), 'close', data.id, '--json'], { timeoutMs: 15000, env, cwd: runtimeCwd });
+          const cleanup = await runCli(['--perch-internal-managed', JSON.stringify(data._identity), 'close', data.id, '--force', '--json'], { timeoutMs: 15000, env, cwd: runtimeCwd });
           throw new Error(`Managed ID is already owned; replacement ${cleanup.code === 0 ? 'closed' : 'cleanup failed'}`);
         }
         owned.set(data.id, { identity: data._identity, closed: false });

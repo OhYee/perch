@@ -159,13 +159,20 @@ export function captureTurn(ctx: SessionContext): CapturedTurn | undefined {
   return { root, worker: ctx.agent.id, attempt, priorMessages };
 }
 
+// 放宽看板上下文注入字段的截断上限，降低 [Session Board Context] JSON 字段内容被过早截断的概率。
+const BOARD_DECISION_BODY_LIMIT = 12;
+const BOARD_DECISION_TEXT_CLIP_LIMIT = 3000;
+const BOARD_CRITERIA_CLIP_LIMIT = 4000;
+const BOARD_RECENT_TEXT_CLIP_LIMIT = 2400;
+const BOARD_PERCH_RECENT_COUNT = 10;
+
 function clip(text: string, limit: number): string {
   return text.length > limit ? `${text.slice(0, limit)}…` : text;
 }
 
 function summarizeDecisions(decisions: WorkerDecision[]) {
   return decisions.map(({ id, title, text }, index) =>
-    index < 8 ? { id, title, text: clip(text, 1000) } : { id, title });
+    index < BOARD_DECISION_BODY_LIMIT ? { id, title, text: clip(text, BOARD_DECISION_TEXT_CLIP_LIMIT) } : { id, title });
 }
 
 function decisionVersion(decisions: WorkerDecision[]): string {
@@ -188,16 +195,16 @@ export function workerContext(root: string, worker: string): { text: string; att
     if (!item) throw new Error('Board binding refers to a missing item.');
     const effectiveDecisions = store.workerDecisions(worker);
     const decisions = summarizeDecisions(effectiveDecisions);
-    const recent = item.history.map(({ kind, actor, attempt, text }) => ({ kind, actor, attempt, text: clip(text, 800) }));
+    const recent = item.history.map(({ kind, actor, attempt, text }) => ({ kind, actor, attempt, text: clip(text, BOARD_RECENT_TEXT_CLIP_LIMIT) }));
     const assigned = binding.role === 'execute' ? item.state === 'working' && item.owner === worker : item.state === 'reviewing' && item.reviewer === worker;
     const actions = assigned
       ? binding.role === 'execute' ? 'When Board writes are permitted, submit with evidence when ready for review.' : 'When Board writes are permitted, approve or reject with evidence.'
       : 'This binding is not currently assigned; do not submit, approve, or change the item.';
-    const current = { id: item.id, parentId: item.parentId, title: item.title, description: item.description, criteria: clip(item.criteria, 1200), state: item.state, owner: item.owner, reviewer: item.reviewer, attempt: item.attempt };
+    const current = { id: item.id, parentId: item.parentId, title: item.title, description: item.description, criteria: clip(item.criteria, BOARD_CRITERIA_CLIP_LIMIT), state: item.state, owner: item.owner, reviewer: item.reviewer, attempt: item.attempt };
     return {
       attempt: binding.attempt,
       decisions: decisionVersion(effectiveDecisions),
-      text: `Shared board item ${item.id}; your role is ${binding.role}. ${actions} Follow higher-priority and explicit task tool restrictions, including instructions not to use tools; do not call Board if forbidden. If permitted, at important milestones, blockers and before handoff, record useful findings confirmed or ruled out, evidence and next steps with board op=progress and item=${item.id}; set handoff=true when the next worker must retain them. Do not post routine investigation steps. If Board writes are forbidden or unavailable, report relevant facts through permitted channels and do not claim they were recorded. Your final reply is recorded automatically but never submits or approves. Current item, acceptance criteria, handoff evidence and effective related decisions (at most eight bodies are clipped; remaining IDs and titles are listed; use board op=snapshot with a decision ID for full details):\n${JSON.stringify({ item: current, recent, decisions })}`,
+      text: `Shared board item ${item.id}; your role is ${binding.role}. ${actions} Follow higher-priority and explicit task tool restrictions, including instructions not to use tools; do not call Board if forbidden. If permitted, at important milestones, blockers and before handoff, record useful findings confirmed or ruled out, evidence and next steps with board op=progress and item=${item.id}; set handoff=true when the next worker must retain them. Do not post routine investigation steps. If Board writes are forbidden or unavailable, report relevant facts through permitted channels and do not claim they were recorded. Your final reply is recorded automatically but never submits or approves. Current item, acceptance criteria, handoff evidence and effective related decisions (at most twelve bodies are clipped; remaining IDs and titles are listed; use board op=snapshot with a decision ID for full details):\n${JSON.stringify({ item: current, recent, decisions })}`,
     };
   }, false);
 }
@@ -213,14 +220,14 @@ export function perchWorkerBoardPrompt(root: string, itemId: string, role: 'exec
       .sort((a, b) => Number(b.items.includes(itemId)) - Number(a.items.includes(itemId)));
     const related = summarizeDecisions(decisions.map(({ id, revision, title, text }) => ({ id, revision, title, text })));
     const recent = item.history
-      .filter(h => h.kind === 'handoff' || h.kind === 'submit' || h.kind === 'reject' || h.kind === 'discussion')
-      .slice(-6)
-      .map(({ kind, actor, attempt, text }) => ({ kind, actor, attempt, text: clip(text, 600) }));
+      .filter(h => h.kind === 'progress_handoff' || h.kind === 'handoff' || h.kind === 'submit' || h.kind === 'reject' || h.kind === 'discussion')
+      .slice(-BOARD_PERCH_RECENT_COUNT)
+      .map(({ kind, actor, attempt, text }) => ({ kind, actor, attempt, text: clip(text, BOARD_RECENT_TEXT_CLIP_LIMIT) }));
     const payload = {
       item: {
         id: item.id,
         title: item.title,
-        criteria: clip(item.criteria, 1200),
+        criteria: clip(item.criteria, BOARD_CRITERIA_CLIP_LIMIT),
         state: item.state,
         role,
         attempt: item.attempt,

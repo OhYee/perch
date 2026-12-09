@@ -152,8 +152,23 @@ export function createBoardBridge(uid: number) {
       grant.worker = worker;
       if (item) grant.item = item;
     },
-    rebind(oldWorker: string, newWorker: string): void {
-      for (const grant of grants.values()) if (grant.worker === oldWorker) grant.worker = newWorker;
+    // 热复用或 autoResumed 时为已确定身份的 worker 立即签发并绑定新 token。
+    mintForWorker(root: string, worker: string, item: string, role: Role): string {
+      const token = randomBytes(24).toString('hex');
+      grants.set(token, { root, item, role, worker });
+      return token;
+    },
+    // 将旧 worker 的有效授权迁移到新 worker，并同步最新绑定的 item/role。
+    rebind(oldWorker: string, newWorker: string, item?: string, role?: Role): boolean {
+      let updated = false;
+      for (const grant of grants.values()) {
+        if (grant.worker !== oldWorker) continue;
+        grant.worker = newWorker;
+        if (item) grant.item = item;
+        if (role) grant.role = role;
+        updated = true;
+      }
+      return updated;
     },
     revoke(token: string): void {
       grants.delete(token);
