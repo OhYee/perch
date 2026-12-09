@@ -1,0 +1,20 @@
+name: MCP controlled exit regression
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  exit-barrier:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22.13.0'
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Controlled synthetic regression on disposable runner
+        run: |
+          fixture_home=$(mktemp -d)
+          env -i HOME="$fixture_home" PATH="$PATH" PERCH_MCP_EXIT_REGRESSION=1 node --test --test-concurrency=1 --test-name-pattern='query cancellation waits for helper terminal state' test/mcp-query.test.mjs
