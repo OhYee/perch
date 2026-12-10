@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { chmod, lstat, mkdir, mkdtemp, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, mkdtemp, unlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative } from 'node:path';
@@ -25,7 +25,21 @@ let chunked = null;
 const pending = new Map();
 const pendingSteers = new Set();
 const unclaimedConnections = new Set();
+const activeConnections = new Set();
+let closeRequester = null;
+let socketCleanup = null;
 let steerGeneration = 0;
+
+function cleanupSocket() {
+  if (!socketPath) return Promise.resolve();
+  return (socketCleanup ??= unlink(socketPath).catch(() => {}));
+}
+
+function destroyOtherConnections(except = null) {
+  for (const conn of activeConnections) {
+    if (conn !== except) conn.destroy();
+  }
+}
 const decoder = new TextDecoder('utf-8', { fatal: true });
 const handoff = bridgeHandoff(() => failStartup('OMP startup disconnected'), {
   canAccept: () => !stopped && startupChildAvailable(child) && server?.listening === true,
@@ -45,7 +59,9 @@ function failStartup(message) {
   child?.stdin.destroy();
   child?.stdout.destroy();
   for (const socket of unclaimedConnections) socket.destroy();
+  destroyOtherConnections();
   if (server?.listening) server.close();
+  void cleanupSocket();
   process.exitCode = 1;
   terminateUnclaimedGroup();
 }
@@ -62,16 +78,18 @@ function needsInput(turn) {
   turn.result = { turnId: turn.id, status: 'needs_input' };
 }
 
-function rpc(type, fields = {}, id = randomUUID()) {
+function rpc(type, fields = {}, id = randomUUID(), timeoutMs) {
   if (stopped || !child?.stdin.writable) return Promise.reject(new Error('OMP RPC process unavailable'));
   const isDelivery = type === 'prompt' || type === 'steer';
+  const effectiveTimeout = timeoutMs ?? (isDelivery ? 110000 : 15000);
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       pending.delete(id);
       const error = new Error(isDelivery ? 'OMP prompt admission timed out; delivery status is unknown' : 'OMP RPC request timed out');
       if (isDelivery) error.deliveryUnknown = true;
       reject(error);
-    }, isDelivery ? 110000 : 15000);
+    }, effectiveTimeout);
+    timer.unref?.();
     if (type === 'steer') { pendingSteers.add(id); steerGeneration++; }
     pending.set(id, { type, resolve, reject, timer });
     child.stdin.write(JSON.stringify({ id, type, ...fields }) + '\n', error => {
@@ -87,9 +105,9 @@ function rpc(type, fields = {}, id = randomUUID()) {
   });
 }
 
-async function checkedState() {
+async function checkedState(timeoutMs) {
   if (invalid) throw new Error('OMP session identity changed');
-  const state = (await rpc('get_state')).data;
+  const state = (await rpc('get_state', {}, randomUUID(), timeoutMs)).data;
   if (!state || state.sessionId !== sessionId || state.sessionFile !== sessionFile) {
     invalid = true;
     if (active) endTurn(active, { turnId: active.id, status: 'failed', error: 'OMP session identity changed' });
@@ -311,6 +329,40 @@ async function handleRequest(req, socket) {
       throw error;
     }
   }
+  if (req.op === 'close') {
+    if (invalid) throw new Error('OMP session identity changed');
+    let state = null;
+    if (!stopped && !active && child.exitCode === null && child.signalCode === null) {
+      try { state = await checkedState(800); }
+      catch (error) {
+        if (error?.message === 'OMP session identity changed') throw error;
+      }
+    }
+    stopped = true;
+    closeRequester = socket;
+    if (server?.listening) server.close();
+    destroyOtherConnections(socket);
+    if (child.exitCode === null && child.signalCode === null) {
+      const exited = new Promise(resolve => child.once('exit', resolve));
+      if (state?.isSettled) child.stdin.end();
+      else child.kill('SIGTERM');
+      const force = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, 1000);
+      force.unref?.();
+      await exited;
+      clearTimeout(force);
+    }
+    child.stdin.destroy();
+    child.stdout.destroy();
+    child.unref?.();
+    // OMP lazily writes its journal after the first turn. Preserve an empty
+    // conversation on explicit close, never replace or truncate an existing journal.
+    if (state?.messageCount === 0 && state?.isSettled) {
+      const header = { type: 'session', version: 3, id: sessionId, cwd: process.cwd(), timestamp: new Date().toISOString() };
+      await writeFile(sessionFile, JSON.stringify(header) + '\n', { flag: 'wx', mode: 0o600 }).catch(error => { if (error.code !== 'EEXIST') throw error; });
+    }
+    await cleanupSocket();
+    return {};
+  }
   const state = await checkedState();
   if (req.op === 'info') return { id: identity, pid: child.pid, cwd: process.cwd(), sessionId, title: state.sessionName, status: liveStatus(state), ...runtimeMeta(state), managed: true };
   if (req.op === 'history') {
@@ -332,27 +384,13 @@ async function handleRequest(req, socket) {
     if (req.timeoutMs !== null && (!Number.isSafeInteger(req.timeoutMs) || req.timeoutMs < 0 || req.timeoutMs > 2147470000)) throw new Error('Invalid wait request');
     return waitForIdle(req.timeoutMs, socket);
   }
-  if (req.op === 'close') {
-    stopped = true;
-    const exited = new Promise(resolve => child.once('exit', resolve));
-    if (state.isSettled) child.stdin.end();
-    else child.kill('SIGTERM');
-    const force = setTimeout(() => child.kill('SIGKILL'), 1000);
-    await exited;
-    clearTimeout(force);
-    // OMP lazily writes its journal after the first turn. Preserve an empty
-    // conversation on explicit close, never replace or truncate an existing journal.
-    if (state.messageCount === 0 && state.isSettled) {
-      const header = { type: 'session', version: 3, id: sessionId, cwd: process.cwd(), timestamp: new Date().toISOString() };
-      await writeFile(sessionFile, JSON.stringify(header) + '\n', { flag: 'wx', mode: 0o600 }).catch(error => { if (error.code !== 'EEXIST') throw error; });
-    }
-    return {};
-  }
   throw new Error('Unsupported OMP operation');
 }
 
 function handleSocket(socket) {
   if (handoff.cancelled || (stopped && !handoff.claimed)) return socket.destroy();
+  activeConnections.add(socket);
+  socket.once('close', () => activeConnections.delete(socket));
   if (!handoff.claimed) {
     unclaimedConnections.add(socket);
     socket.once('close', () => unclaimedConnections.delete(socket));
@@ -367,7 +405,13 @@ function handleSocket(socket) {
     if (end < 0) return;
     socket.removeAllListeners('data');
     Promise.resolve().then(() => handleRequest(JSON.parse(data.slice(0, end)), socket)).then(result => {
-      if (result !== null && !socket.destroyed) socket.end(JSON.stringify({ ok: true, ...result }) + '\n');
+      if (result !== null && !socket.destroyed) {
+        socket.end(JSON.stringify({ ok: true, ...result }) + '\n');
+        if (socket === closeRequester) {
+          const doneTimer = setTimeout(() => socket.destroy(), 1000);
+          doneTimer.unref?.();
+        }
+      }
     }, error => {
       if (!socket.destroyed) socket.end(JSON.stringify({ ok: false, error: typeof error.message === 'string' ? error.message.slice(0, 512) : 'OMP request rejected', ...(error.deliveryUnknown ? { deliveryUnknown: true } : {}) }) + '\n');
     });
@@ -409,6 +453,8 @@ try {
     pendingSteers.clear();
     if (active) endTurn(active, { turnId: active.id, status: 'interrupted' });
     if (server?.listening) server.close();
+    destroyOtherConnections(closeRequester);
+    void cleanupSocket();
     if (!ready) failStartup('OMP RPC process exited during startup');
   });
   createInterface({ input: child.stdout, crlfDelay: Infinity }).on('line', line => {
@@ -417,5 +463,11 @@ try {
       acceptFrame(JSON.parse(line));
     } catch { if (!ready) failStartup('Invalid OMP RPC protocol'); else { stopped = true; child.kill('SIGTERM'); } }
   });
-  for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => { stopped = true; child?.kill('SIGTERM'); if (server?.listening) server.close(); });
+  for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => {
+    stopped = true;
+    child?.kill('SIGTERM');
+    if (server?.listening) server.close();
+    destroyOtherConnections(closeRequester);
+    void cleanupSocket();
+  });
 } catch (error) { failStartup(error.message || 'OMP bridge startup failed'); }

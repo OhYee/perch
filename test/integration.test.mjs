@@ -5,6 +5,7 @@ import { lstat, mkdir, mkdtemp, readFile, readlink, readdir, rm, symlink, writeF
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { resolveNodeExecutable } from '../portable-runtime.mjs';
 
 const cli = fileURLToPath(new URL('../cli.mjs', import.meta.url));
 
@@ -164,7 +165,7 @@ test('AGY install writes valid mcp_config.json and a neutral two-step SKILL.md',
     assert.fail(`mcp_config.json was not written: ${error.code}`);
   }
   const mcpCfg = JSON.parse(mcpRaw);
-  assert.equal(mcpCfg.mcpServers.perch.command, process.execPath);
+  assert.equal(mcpCfg.mcpServers.perch.command, resolveNodeExecutable(process.execPath));
   assert.deepEqual(mcpCfg.mcpServers.perch.args, [cli, 'mcp', '--stdio']);
   const skillPath = join(dir, 'skills', 'perch', 'SKILL.md');
   const skill = await readFile(skillPath, 'utf8');

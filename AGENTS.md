@@ -2,7 +2,7 @@
 
 先阅读 [README](README.md)、[贡献指南](CONTRIBUTING.md) 和 [安全报告](SECURITY.md)。保留本地 CLI、会话协议及现有用户数据的行为，变更以实际需求为边界。
 
-所有改动都在主题分支提交，通过 GitHub PR 合入 `main`。文档、CI 和版本发布也不例外。等待 PR 检查通过后再合并，不直接向 `main` 提交或推送，不使用管理员绕过。
+所有改动都在主题分支提交，通过 GitHub PR 合入 `main`。文档、CI 和版本发布也不例外。`main` 已启用分支保护规则，直接向 `main` 提交或推送会被 GitHub 拒绝（`GH013`）；务必先创建主题分支并等待 PR 检查通过后再合并，不使用管理员绕过。
 
 ## 信任与验证
 
@@ -15,7 +15,8 @@
 ## 发行
 
 1. 准备版本变更：同步更新 `package.json` 和 `package-lock.json` 中的基础版本，并新增受版本控制的 `releases/v<基础版本>.md`，如 [v0.2.0](releases/v0.2.0.md)。发行说明只写真实变更和已知限制；同一版本线的 beta 与正式版共用这份说明。
-2. 在隔离环境验证改动和打包内容：运行相关测试，使用 `npm pack --ignore-scripts` 检查 tarball 只包含公开运行所需文件；使用 Bun 1.4.4 按 README 的构建命令生成 `perch.mjs` 和四个平台二进制，检查独立产物及 SHA256 校验值。不运行安装脚本或真实提供方作为默认验证。
-3. 将版本变更合入 `main`。beta 通道的每个新提交会触发预发行；正式通道仅在版本或通道改变时触发发行。工作流发布经过测试的同一提交的 npm tarball、`perch.mjs`、四个 `perch-<target>` 二进制及 `SHA256SUMS.txt`；正常流程不需要手工创建 tag 或批准。Linux 二进制面向 glibc，不构建 Windows 版本。包保持 `private`，不发布到 npm registry。
+2. 遵守 beta 通道门槛（`.github/scripts/publish-release.mjs` 硬校验）：任意新版本 `v<基础版本>` 发布正式版（`perchReleaseChannel: "stable"`）前，仓库中**必须**已存在同版本、已发布且非草稿的 beta 预发行（`v<基础版本>-beta-<12位commit>`，否则发布工作流会直接拒绝）。因此新版本需走两段 PR：首个 PR 将 `perchReleaseChannel` 设为 `"beta"` 并合入 `main` 触发预发行；确认该 beta release 已发布后，第二个 PR 再切换为 `"stable"` 并合入 `main`。
+3. 在隔离环境验证改动和打包内容：运行相关测试，使用 `npm pack --ignore-scripts` 检查 tarball 只包含公开运行所需文件；使用 Bun 1.4.4 按 README 的构建命令生成 `perch.mjs` 和四个平台二进制，检查独立产物及 SHA256 校验值。不运行安装脚本或真实提供方作为默认验证。
+4. 将版本变更通过主题分支 PR 合入 `main`（勿直接推送 `main`，会触发保护分支报错 `GH013`）。beta 通道的每个新提交会触发预发行；正式通道仅在版本或通道改变时触发发行。工作流发布经过测试的同一提交的 npm tarball、`perch.mjs`、四个 `perch-<target>` 二进制及 `SHA256SUMS.txt`；正常流程不需要手工创建 tag 或批准。Linux 二进制面向 glibc，不构建 Windows 版本。包保持 `private`，不发布到 npm registry。
 
 获得维护授权的 AI 可以提交版本 PR，并在仓库规则允许时合并；创建 tag、上传资产和发布交给上述工作流。首次推送 `main` 也会触发发行。不要绕过检查、覆盖已有 tag 或修改仓库安全设置；遇到部分发布，先检查现存 tag、草稿和附件。

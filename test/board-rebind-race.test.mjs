@@ -138,3 +138,59 @@ test('rebindWorker succeeds when managed worker auto-resumes with the same worke
   assert.equal(store.snapshot().items.find(i => i.id === item).owner, 'omp:same-id');
   assert.equal(store.bindingForWorker('omp:same-id')?.item, item);
 });
+
+test('cancel, release, done and archive release normalized worker IDs and block cross-prefix self-review', async t => {
+  const { store } = await board(t);
+  const uuid = '33333333-3333-4333-8333-333333333333';
+  const prefixed = `omp:${uuid}`;
+  const agyOld = `agy:native-100.0123456789abcdef-${uuid}`;
+  const agyNew = `agy:native-200.fedcba9876543210-${uuid}`;
+
+  // 1. Cancel frees worker binding so hasWorker is false and both prefixed & bare IDs can be reassigned
+  const item1 = assign(store, 'cancel-me', prefixed);
+  assert.equal(store.hasWorker(prefixed), true);
+  assert.equal(store.hasWorker(uuid), true);
+  store.apply(main, { op: 'cancel', item: item1, text: 'superseded' });
+  assert.equal(store.hasWorker(prefixed), false);
+  assert.equal(store.bindingForWorker(prefixed), undefined);
+
+  // Reassign using bare UUID then cancel & archive -> still free
+  const item2 = assign(store, 'after-cancel', uuid);
+  store.apply(main, { op: 'assign', item: store.apply(main, { op: 'create', title: 'conflict-check', criteria: 'c' }).items.find(i => i.title === 'conflict-check').id, worker: 'omp:other-worker', role: 'execute' });
+  // While bare uuid is active on item2, prefixed omp:uuid cannot be concurrently assigned to another item
+  const item3 = store.apply(main, { op: 'create', title: 'item-3', criteria: 'c3' }).items.find(i => i.title === 'item-3').id;
+  assert.throws(
+    () => store.apply(main, { op: 'assign', item: item3, worker: prefixed, role: 'execute' }),
+    /worker ID was already assigned/,
+  );
+
+  // Submit item2 -> cross-prefix self-review must still be blocked
+  store.apply({ kind: 'worker', id: prefixed, attempt: 1 }, { op: 'submit', item: item2, text: 'done 2' });
+  assert.throws(
+    () => store.apply(main, { op: 'assign', item: item2, worker: prefixed, role: 'review' }),
+    /cannot review their own item/,
+  );
+  // Done releases binding
+  store.apply(main, { op: 'approve', item: item2, text: 'verified' });
+  assert.equal(store.hasWorker(prefixed), false);
+  store.apply(main, { op: 'archive', item: item2 });
+  assert.equal(store.hasWorker(prefixed), false);
+
+  // 2. Native AGY PID rotation keeps same canonical worker identity for self-review guard and frees cleanly on cancel/done
+  const item4 = assign(store, 'agy-item', agyOld);
+  store.apply({ kind: 'worker', id: agyOld, attempt: 1 }, { op: 'submit', item: item4, text: 'agy done' });
+  assert.throws(
+    () => store.apply(main, { op: 'assign', item: item4, worker: agyNew, role: 'review' }),
+    /cannot review their own item/,
+  );
+  store.apply(main, { op: 'approve', item: item4, text: 'ok' });
+  // Now agyNew can be assigned to item3 without any stale binding conflict
+  store.apply(main, { op: 'assign', item: item3, worker: agyNew, role: 'execute' });
+  assert.equal(store.bindingForWorker(agyNew)?.item, item3);
+
+  // 3. rebindWorker succeeds even if destination worker previously held a released/done/cancelled item
+  const item5 = assign(store, 'rebind-src', 'omp:src-1');
+  store.apply(main, { op: 'release', item: item3, text: 'free agyNew' });
+  assert.equal(store.rebindWorker('omp:src-1', agyNew), item5);
+  assert.equal(store.bindingForWorker(agyNew)?.item, item5);
+});

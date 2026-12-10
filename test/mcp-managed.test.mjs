@@ -89,9 +89,11 @@ test('MCP does not rebind an owned ID after another start returns a replacement'
   assert.equal((await cli(['wait', id, '--timeout', '0', '--json'])).code, 0);
 });
 
+const isolatedEnv = { HOME: '/nonexistent-perch-test-home', PERCH_CONFIG_DIR: '/nonexistent-perch-test-home', PI_CODING_AGENT_DIR: '/nonexistent-perch-test-home', OMP_PROFILE: '', PI_PROFILE: '', PATH: process.env.PATH };
+
 test('MCP validates all managed arguments before any CLI work and preserves query error contracts', async () => {
   let calls = 0;
-  const rt = createMcpRuntime({ runCli: async () => { calls++; return { code: 0, stdout: '[]', stderr: '' }; } });
+  const rt = createMcpRuntime({ env: isolatedEnv, runCli: async () => { calls++; return { code: 0, stdout: '[]', stderr: '' }; } });
   for (const [name, args] of [
     ['perch_start', {}], ['perch_start', { provider: 'unknown' }],
     ['perch_start', { provider: 'codex', cwd: '\0' }],
@@ -111,7 +113,7 @@ test('MCP validates all managed arguments before any CLI work and preserves quer
 test('MCP wait_all retains mixed results and send forwards literal option-like text only once', async () => {
   const invocations = [];
   let next = 0;
-  const rt = createMcpRuntime({ runCli: async args => {
+  const rt = createMcpRuntime({ env: isolatedEnv, runCli: async args => {
     invocations.push(args);
     const identity = JSON.parse(args[1]);
     if (args[2] === 'start') {
@@ -143,7 +145,7 @@ test('MCP wait_all retains mixed results and send forwards literal option-like t
 function syntheticRuntime(onWait) {
   const invocations = [];
   let next = 0;
-  const rt = createMcpRuntime({ runCli: async (args, { signal }) => {
+  const rt = createMcpRuntime({ env: isolatedEnv, runCli: async (args, { signal }) => {
     invocations.push(args.slice());
     if (args[2] === 'start') {
       const id = `codex:synthetic-${++next}`;
@@ -270,8 +272,14 @@ test('MCP start injects role and worker prompts while preserving the user text',
   } });
   const listed = await rt.handleMessage({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
   const startTool = listed.result.tools.find(tool => tool.name === 'perch_start');
+  const closeTool = listed.result.tools.find(tool => tool.name === 'perch_close');
   assert.equal(startTool.inputSchema.properties.prompt.type, 'string');
+  assert.equal(startTool.inputSchema.properties.allowNoRole.type, 'boolean');
+  assert.equal(closeTool.inputSchema.properties.force.type, 'boolean');
+  assert.ok(closeTool.inputSchema.properties.force.description);
   assert.match(startTool.description, /role prompt/i);
+  // 角色护栏：项目/用户配置了 roles 时，未传 role 且未显式 allowNoRole: true 必须拒绝
+  await assert.rejects(rt.callTool('perch_start', { provider: 'codex' }), /role is required/i);
   const user = '请只审查用户原文';
   const started = await rt.callTool('perch_start', { role: 'reviewer', prompt: user });
   assert.equal(started.role, 'reviewer');
@@ -284,16 +292,31 @@ test('MCP start injects role and worker prompts while preserving the user text',
   assert.ok(text.endsWith(user));
   assert.equal(text.indexOf(user), text.lastIndexOf(user));
   const before = invocations.length;
-  const plain = await rt.callTool('perch_start', { provider: 'codex' });
+  const plain = await rt.callTool('perch_start', { provider: 'codex', allowNoRole: true });
   assert.equal(plain.accepted, undefined);
   assert.equal(invocations.length, before + 1);
   assert.equal(invocations.at(-1)[2], 'start');
   const duplicate = '请只审查用户原文 [Worker] Do not recurse. tail';
-  const again = await rt.callTool('perch_start', { provider: 'codex', prompt: duplicate });
+  const again = await rt.callTool('perch_start', { provider: 'codex', allowNoRole: true, prompt: duplicate });
   assert.equal(again.accepted, true);
   const wrapped = invocations.at(-1).at(-1);
   assert.equal(wrapped.match(/\[Worker\] Do not recurse\./g).length, 1);
   assert.ok(wrapped.endsWith(duplicate));
+
+  // 空 prompt 启动后，首次 perch_send 若被中止（前置校验拒绝）不得丢失 pendingPrefix，后续首次真实发送仍应补注一次
+  const emptyRole = await rt.callTool('perch_start', { role: 'reviewer' });
+  assert.equal(emptyRole.accepted, undefined);
+  const aborted = new AbortController();
+  aborted.abort();
+  await assert.rejects(rt.callTool('perch_send', { id: emptyRole.id, text: 'cancelled before dispatch' }, aborted.signal), /Query cancelled/);
+  await rt.callTool('perch_send', { id: emptyRole.id, text: 'first turn' });
+  const firstSent = invocations.at(-1).at(-1);
+  assert.ok(firstSent.startsWith('[Worker] Do not recurse.'));
+  assert.ok(firstSent.includes('[Role: reviewer / 评审]'));
+  assert.ok(firstSent.endsWith('first turn'));
+  await rt.callTool('perch_send', { id: emptyRole.id, text: 'second turn' });
+  const secondSent = invocations.at(-1).at(-1);
+  assert.equal(secondSent, 'second turn');
 });
 
 test('MCP help documents managed prompt injection without changing CLI start', () => {

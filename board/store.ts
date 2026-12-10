@@ -2,7 +2,7 @@ import { SqliteDatabase as Database } from './sqlite.ts';
 
 export type Actor = { kind: 'main' | 'user' | 'worker'; id: string; attempt?: number };
 export type Role = 'execute' | 'review';
-export type ItemState = 'unassigned' | 'working' | 'awaiting_review' | 'reviewing' | 'done' | 'cancelled';
+export type ItemState = 'unassigned' | 'working' | 'awaiting_review' | 'reviewing' | 'done' | 'cancelled' | 'archived';
 export type Command = {
   op: string;
   item?: string;
@@ -107,6 +107,43 @@ function description(value: unknown): string {
 function priority(value: unknown): number {
   if (typeof value !== 'number' || !Number.isSafeInteger(value)) throw new Error('priority must be a safe integer');
   return value;
+}
+
+const PROVIDER_PREFIX_RE = /^(omp|agy|codex|claude):(.+)$/i;
+const AGY_NATIVE_ID_RE = /^agy:native-[1-9]\d{0,9}\.[0-9a-f]{16}-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function splitWorkerIdentity(raw: string): { provider?: string; token: string } {
+  const trimmed = raw.trim();
+  const agyNative = AGY_NATIVE_ID_RE.exec(trimmed);
+  if (agyNative) return { provider: 'agy', token: agyNative[1].toLowerCase() };
+  const prefixed = PROVIDER_PREFIX_RE.exec(trimmed);
+  if (prefixed) {
+    const provider = prefixed[1].toLowerCase();
+    const rest = prefixed[2];
+    return { provider, token: UUID_RE.test(rest) ? rest.toLowerCase() : rest };
+  }
+  return { token: UUID_RE.test(trimmed) ? trimmed.toLowerCase() : trimmed };
+}
+
+export function normalizeWorkerId(raw: string): string {
+  const trimmed = raw.trim();
+  const prefixed = PROVIDER_PREFIX_RE.exec(trimmed);
+  if (!prefixed) return trimmed;
+  return `${prefixed[1].toLowerCase()}:${prefixed[2]}`;
+}
+
+export function sameWorkerIdentity(a: string | null | undefined, b: string | null | undefined): boolean {
+  if (!a || !b) return false;
+  const left = a.trim();
+  const right = b.trim();
+  if (left === right) return true;
+  if (left === 'main' || left === 'user' || right === 'main' || right === 'user') return false;
+  const pa = splitWorkerIdentity(left);
+  const pb = splitWorkerIdentity(right);
+  if (!pa.token || pa.token !== pb.token) return false;
+  if (pa.provider && pb.provider) return pa.provider === pb.provider;
+  return true;
 }
 
 /** A session-scoped store. Actors are supplied by the trusted runtime, not by a model or browser. */
@@ -244,13 +281,31 @@ export class BoardStore {
     return { items, decisions };
   }
 
+  private bindingRowForWorker(worker: string): (WorkerBinding & { worker: string; initial_attempt: number; director: string | null }) | undefined {
+    const normalized = normalizeWorkerId(worker);
+    if (normalized === 'main' || normalized === 'user') return undefined;
+    const exact = (this.db.query('SELECT worker, item, role, attempt, initial_attempt, director FROM bindings WHERE worker = ?').get(normalized) as (WorkerBinding & { worker: string; initial_attempt: number; director: string | null }) | null)
+      ?? (normalized !== worker
+        ? (this.db.query('SELECT worker, item, role, attempt, initial_attempt, director FROM bindings WHERE worker = ?').get(worker) as (WorkerBinding & { worker: string; initial_attempt: number; director: string | null }) | null)
+        : null);
+    if (exact) return exact;
+    const rows = this.db.query("SELECT worker, item, role, attempt, initial_attempt, director FROM bindings WHERE worker NOT IN ('main', 'user')")
+      .all() as (WorkerBinding & { worker: string; initial_attempt: number; director: string | null })[];
+    const matches = rows.filter(row => sameWorkerIdentity(row.worker, normalized));
+    if (!matches.length) return undefined;
+    if (matches.length === 1) return matches[0];
+    const active = matches.filter(row => this.isActiveBinding(row, row.worker));
+    return active.length === 1 ? active[0] : undefined;
+  }
+
   hasWorker(worker: string): boolean {
-    return !!this.bindingForWorker(worker);
+    const row = this.bindingRowForWorker(worker);
+    return !!row && this.isActiveBinding(row, row.worker);
   }
 
   bindingForWorker(worker: string): WorkerBinding | undefined {
-    if (worker === 'main' || worker === 'user') return undefined;
-    return (this.db.query('SELECT item, role, attempt FROM bindings WHERE worker = ?').get(worker) as WorkerBinding | null) ?? undefined;
+    const row = this.bindingRowForWorker(worker);
+    return row ? { item: row.item, role: row.role, attempt: row.attempt } : undefined;
   }
 
   dataVersion(): number {
@@ -409,12 +464,12 @@ export class BoardStore {
     required(worker, 'worker');
     required(reason, 'reason');
     return this.db.transaction(() => {
-      if (director !== undefined && !this.db.query('SELECT 1 FROM bindings WHERE worker = ? AND director = ?').get(worker, director)) return false;
-      const binding = this.bindingForWorker(worker);
-      if (!binding) return false;
-      const item = this.item(binding.item);
-      const active = (binding.role === 'execute' && item.state === 'working' && item.owner === worker) ||
-        (binding.role === 'review' && item.state === 'reviewing' && item.reviewer === worker);
+      const row = this.bindingRowForWorker(worker);
+      if (!row) return false;
+      if (director !== undefined && row.director !== director) return false;
+      const item = this.item(row.item);
+      const active = (row.role === 'execute' && item.state === 'working' && sameWorkerIdentity(item.owner, row.worker)) ||
+        (row.role === 'review' && item.state === 'reviewing' && sameWorkerIdentity(item.reviewer, row.worker));
       if (!active) return false;
       this.applyCommand({ kind: 'main', id: 'main' }, { op: 'release', item: item.id, text: reason });
       return true;
@@ -459,48 +514,50 @@ export class BoardStore {
 
   commitSpawn(token: string, worker: string): void {
     required(token, 'spawn token');
-    required(worker, 'worker');
-    if (worker === 'main' || worker === 'user') throw new Error('spawned worker cannot use a reserved identity');
+    const normalized = normalizeWorkerId(required(worker, 'worker'));
+    if (normalized === 'main' || normalized === 'user') throw new Error('spawned worker cannot use a reserved identity');
     this.db.transaction(() => {
       const spawn = this.db.query('SELECT * FROM spawns WHERE token = ?').get(token) as SpawnRow | null;
       if (!spawn) throw new Error('spawn reservation not found');
-      if (spawn.state === 'committed' && spawn.worker === worker) return;
+      if (spawn.state === 'committed' && spawn.worker === normalized) return;
       if (spawn.state !== 'pending') throw new Error('spawn reservation is not pending');
-      this.applyCommand({ kind: 'main', id: 'main' }, { op: 'assign', item: spawn.item, worker, role: spawn.role }, token);
+      this.applyCommand({ kind: 'main', id: 'main' }, { op: 'assign', item: spawn.item, worker: normalized, role: spawn.role }, token);
       this.db.query('UPDATE bindings SET director = ? WHERE worker = ? AND item = ? AND role = ?')
-        .run(spawn.director, worker, spawn.item, spawn.role);
-      this.db.query("UPDATE spawns SET state = 'committed', worker = ? WHERE token = ?").run(worker, token);
+        .run(spawn.director, normalized, spawn.item, spawn.role);
+      this.db.query("UPDATE spawns SET state = 'committed', worker = ? WHERE token = ?").run(normalized, token);
     }).immediate();
   }
 
   rebindWorker(oldWorker: string, newWorker: string, director?: string): string | undefined {
     required(oldWorker, 'old worker');
     required(newWorker, 'new worker');
-    if (newWorker === 'main' || newWorker === 'user') return undefined;
+    const normalizedOld = normalizeWorkerId(oldWorker);
+    const normalizedNew = normalizeWorkerId(newWorker);
+    if (normalizedNew === 'main' || normalizedNew === 'user') return undefined;
     return this.db.transaction(() => {
-      const binding = this.bindingForWorker(oldWorker);
+      const binding = this.bindingRowForWorker(normalizedOld);
       if (!binding) return undefined;
-      const destination = this.bindingForWorker(newWorker);
-      if (destination && (destination.item !== binding.item || destination.role !== binding.role)) return undefined;
+      const destination = this.bindingRowForWorker(normalizedNew);
+      if (destination && this.isActiveBinding(destination, destination.worker) && (destination.item !== binding.item || destination.role !== binding.role)) return undefined;
       const item = this.db.query('SELECT * FROM items WHERE id = ?').get(binding.item) as ItemRow | null;
-      if (!item || item.state === 'done' || item.state === 'cancelled') return undefined;
+      if (!item || item.state === 'done' || item.state === 'cancelled' || item.state === 'archived') return undefined;
 
       // Case 1: item was released when oldWorker closed -> re-assign via normal assign transition
       if (binding.role === 'execute' && item.state === 'unassigned') {
         try {
           this.requireNoPendingSpawn(item.id);
-          this.applyCommand({ kind: 'main', id: 'main' }, { op: 'assign', item: item.id, worker: newWorker, role: 'execute' });
-          this.db.query('UPDATE bindings SET director = ? WHERE worker = ?').run(director ?? null, newWorker);
+          this.applyCommand({ kind: 'main', id: 'main' }, { op: 'assign', item: item.id, worker: normalizedNew, role: 'execute' });
+          this.db.query('UPDATE bindings SET director = ? WHERE worker = ?').run(director ?? null, normalizedNew);
           return item.id;
         } catch {
           return undefined;
         }
       }
-      if (binding.role === 'review' && item.state === 'awaiting_review' && item.owner !== newWorker) {
+      if (binding.role === 'review' && item.state === 'awaiting_review' && !sameWorkerIdentity(item.owner, normalizedNew)) {
         try {
           this.requireNoPendingSpawn(item.id);
-          this.applyCommand({ kind: 'main', id: 'main' }, { op: 'assign', item: item.id, worker: newWorker, role: 'review' });
-          this.db.query('UPDATE bindings SET director = ? WHERE worker = ?').run(director ?? null, newWorker);
+          this.applyCommand({ kind: 'main', id: 'main' }, { op: 'assign', item: item.id, worker: normalizedNew, role: 'review' });
+          this.db.query('UPDATE bindings SET director = ? WHERE worker = ?').run(director ?? null, normalizedNew);
           return item.id;
         } catch {
           return undefined;
@@ -508,23 +565,26 @@ export class BoardStore {
       }
 
       // Case 2: item is still actively held by oldWorker (e.g. crashed native worker revived with new session ID)
-      const activeMatch = (binding.role === 'execute' && item.state === 'working' && item.owner === oldWorker) ||
-        (binding.role === 'review' && item.state === 'reviewing' && item.reviewer === oldWorker);
+      const activeMatch = (binding.role === 'execute' && item.state === 'working' && sameWorkerIdentity(item.owner, binding.worker)) ||
+        (binding.role === 'review' && item.state === 'reviewing' && sameWorkerIdentity(item.reviewer, binding.worker));
       if (!activeMatch) return undefined;
-      if (newWorker === oldWorker) {
-        this.db.query('UPDATE bindings SET director = ? WHERE worker = ?').run(director ?? null, newWorker);
+      if (normalizedNew === binding.worker) {
+        this.db.query('UPDATE bindings SET director = ? WHERE worker = ?').run(director ?? null, normalizedNew);
         return item.id;
       }
 
+      if (destination && !this.isActiveBinding(destination, destination.worker) && destination.worker !== normalizedNew) {
+        this.db.query('DELETE FROM bindings WHERE worker = ?').run(destination.worker);
+      }
       if (binding.role === 'execute') {
-        this.db.query('UPDATE items SET owner = ? WHERE id = ?').run(newWorker, item.id);
+        this.db.query('UPDATE items SET owner = ? WHERE id = ?').run(normalizedNew, item.id);
       } else {
-        this.db.query('UPDATE items SET reviewer = ? WHERE id = ?').run(newWorker, item.id);
+        this.db.query('UPDATE items SET reviewer = ? WHERE id = ?').run(normalizedNew, item.id);
       }
       this.db.query(
-        "INSERT INTO bindings(worker,item,role,attempt,initial_attempt,director) VALUES(?,?,?,?,?,?) ON CONFLICT(worker) WHERE worker NOT IN ('main', 'user') DO UPDATE SET item=excluded.item, role=excluded.role, attempt=excluded.attempt, director=excluded.director",
-      ).run(newWorker, item.id, binding.role, item.attempt, item.attempt, director ?? null);
-      this.record('item', item.id, 'main', `Worker ${oldWorker} resumed as ${newWorker}.`, 'assign', item.attempt);
+        "INSERT INTO bindings(worker,item,role,attempt,initial_attempt,director) VALUES(?,?,?,?,?,?) ON CONFLICT(worker) WHERE worker NOT IN ('main', 'user') DO UPDATE SET item=excluded.item, role=excluded.role, attempt=excluded.attempt, initial_attempt=CASE WHEN bindings.item = excluded.item THEN MIN(bindings.initial_attempt, excluded.initial_attempt) ELSE excluded.initial_attempt END, director=excluded.director",
+      ).run(normalizedNew, item.id, binding.role, item.attempt, item.attempt, director ?? null);
+      this.record('item', item.id, 'main', `Worker ${binding.worker} resumed as ${normalizedNew}.`, 'assign', item.attempt);
       return item.id;
     }).immediate();
   }
@@ -627,31 +687,43 @@ export class BoardStore {
   private requireCurrentWorker(actor: Actor, item: ItemRow, role?: Role): void {
     if (actor.kind !== 'worker') return;
     if (actor.attempt !== item.attempt) throw new Error('worker turn attempt is missing or stale');
-    const executing = item.state === 'working' && item.owner === actor.id;
-    const reviewing = item.state === 'reviewing' && item.reviewer === actor.id;
+    const executing = item.state === 'working' && sameWorkerIdentity(item.owner, actor.id);
+    const reviewing = item.state === 'reviewing' && sameWorkerIdentity(item.reviewer, actor.id);
     if ((role === 'execute' && !executing) || (role === 'review' && !reviewing) || (!role && !executing && !reviewing)) {
       throw new Error('worker is not currently assigned to this item and role');
     }
   }
 
-  // 判断某条 worker 绑定是否仍处于活跃占用态；已完成、已取消或已释放的旧绑定允许热复用改绑新项。
+  // 判断某条 worker 绑定是否仍处于活跃占用态；已完成、已取消、已归档或已释放的旧绑定允许热复用改绑新项。
   private isActiveBinding(binding: WorkerBinding, worker: string): boolean {
     const item = this.db.query('SELECT state, owner, reviewer FROM items WHERE id = ?').get(binding.item) as Pick<ItemRow, 'state' | 'owner' | 'reviewer'> | null;
     if (!item) return false;
-    return (binding.role === 'execute' && item.state === 'working' && item.owner === worker)
-      || (binding.role === 'review' && item.state === 'reviewing' && item.reviewer === worker);
+    return (binding.role === 'execute' && item.state === 'working' && sameWorkerIdentity(item.owner, worker))
+      || (binding.role === 'review' && item.state === 'reviewing' && sameWorkerIdentity(item.reviewer, worker));
   }
 
   private requireIndependentReviewer(actor: Actor, item: ItemRow): void {
-    if (item.owner === actor.id) throw new Error('an executor cannot review their own item');
-    const previousBinding = this.db.query("SELECT 1 FROM bindings WHERE item = ? AND worker = ? AND role = 'execute' LIMIT 1")
-      .get(item.id, actor.id);
-    if (previousBinding) throw new Error('an executor cannot review their own item');
-    // 即使执行者后续热复用并改绑到了其他工作项，仍须通过历史记录禁止其回头审查自己执行过的项。
+    if (sameWorkerIdentity(item.owner, actor.id)) throw new Error('an executor cannot review their own item');
+    const previousBindings = this.db.query("SELECT worker FROM bindings WHERE item = ? AND role = 'execute'")
+      .all(item.id) as { worker: string }[];
+    if (previousBindings.some(row => sameWorkerIdentity(row.worker, actor.id))) {
+      throw new Error('an executor cannot review their own item');
+    }
+    // 即使执行者后续热复用、改绑或切换 provider 前缀/原生代际，仍须通过历史记录禁止其回头审查自己执行过的项。
     const previousHistory = this.db.query(
-      "SELECT 1 FROM history WHERE target = 'item' AND target_id = ? AND ((kind = 'submit' AND actor = ?) OR (kind = 'assign' AND text = ?)) LIMIT 1",
-    ).get(item.id, actor.id, `Assigned ${actor.id} to execute`);
-    if (previousHistory) throw new Error('an executor cannot review their own item');
+      "SELECT actor, kind, text FROM history WHERE target = 'item' AND target_id = ? AND kind IN ('submit', 'assign')",
+    ).all(item.id) as { actor: string; kind: string; text: string }[];
+    for (const entry of previousHistory) {
+      if (entry.kind === 'submit' && sameWorkerIdentity(entry.actor, actor.id)) {
+        throw new Error('an executor cannot review their own item');
+      }
+      if (entry.kind === 'assign') {
+        const assigned = /^Assigned (.+) to execute$/.exec(entry.text);
+        if (assigned && sameWorkerIdentity(assigned[1], actor.id)) {
+          throw new Error('an executor cannot review their own item');
+        }
+      }
+    }
   }
 
   private decisionItems(value: unknown, actor: Actor): string[] {
@@ -707,7 +779,7 @@ export class BoardStore {
         if (cmd.parentId != null) throw new Error('parentId cannot be changed');
         const item = this.item(cmd.item);
         this.requireNoPendingSpawn(item.id);
-        if (item.state === 'done' || item.state === 'cancelled') throw new Error('cannot edit a closed item');
+        if (item.state === 'done' || item.state === 'cancelled' || item.state === 'archived') throw new Error('cannot edit a closed item');
         if (cmd.title === undefined && cmd.description === undefined && cmd.criteria === undefined && cmd.priority === undefined) throw new Error('no item fields to edit');
         const title = cmd.title === undefined ? item.title : itemTitle(cmd.title);
         const details = cmd.description === undefined ? item.description : description(cmd.description);
@@ -721,13 +793,18 @@ export class BoardStore {
         this.requireManager(actor);
         const item = this.item(cmd.item);
         this.requireNoPendingSpawn(item.id, spawnToken);
-        const worker = required(cmd.worker, 'worker');
+        const worker = normalizeWorkerId(required(cmd.worker, 'worker'));
         if (cmd.role !== 'execute' && cmd.role !== 'review') throw new Error('role must be execute or review');
         if (cmd.role === 'execute' && item.state !== 'unassigned') throw new Error('item is not unassigned');
         if (cmd.role === 'review' && item.state !== 'awaiting_review') throw new Error('item is not awaiting review');
         if (worker !== 'main' && worker !== 'user') {
-          const existing = this.bindingForWorker(worker);
-          if (existing && this.isActiveBinding(existing, worker)) throw new Error('worker ID was already assigned');
+          const allBindings = this.db.query("SELECT worker, item, role, attempt FROM bindings WHERE worker NOT IN ('main', 'user')")
+            .all() as (WorkerBinding & { worker: string })[];
+          for (const existing of allBindings) {
+            if (!sameWorkerIdentity(existing.worker, worker)) continue;
+            if (this.isActiveBinding(existing, existing.worker)) throw new Error('worker ID was already assigned');
+            if (existing.worker !== worker) this.db.query('DELETE FROM bindings WHERE worker = ?').run(existing.worker);
+          }
         }
         if (cmd.role === 'review') this.requireIndependentReviewer({ kind: worker === 'main' ? 'main' : worker === 'user' ? 'user' : 'worker', id: worker }, item);
         const attempt = cmd.role === 'execute' ? item.attempt + 1 : item.attempt;
@@ -746,7 +823,7 @@ export class BoardStore {
       }
       case 'progress': {
         const item = this.item(cmd.item);
-        if (item.state === 'done' || item.state === 'cancelled') throw new Error('cannot update a closed item');
+        if (item.state === 'done' || item.state === 'cancelled' || item.state === 'archived') throw new Error('cannot update a closed item');
         this.requireCurrentWorker(actor, item);
         const text = required(cmd.text, 'text');
         if (cmd.handoff !== undefined && typeof cmd.handoff !== 'boolean') throw new Error('handoff must be a boolean');
@@ -763,15 +840,27 @@ export class BoardStore {
         this.record('item', item.id, actor.id, `Submitted: ${text}`, 'submit', item.attempt);
         return;
       }
+      case 'accept':
       case 'approve':
       case 'reject': {
         const item = this.item(cmd.item);
+        if (cmd.op === 'accept') this.requireManager(actor);
+        const atomicManagerApprove = (cmd.op === 'approve' || cmd.op === 'accept')
+          && actor.kind !== 'worker' && item.state === 'awaiting_review';
+        if (atomicManagerApprove) {
+          this.requireNoPendingSpawn(item.id);
+          this.requireIndependentReviewer(actor, item);
+          const text = required(cmd.text, 'evidence');
+          this.db.query("UPDATE items SET state = 'done', reviewer = ? WHERE id = ?").run(actor.id, item.id);
+          this.record('item', item.id, actor.id, `Approved: ${text}`, 'approve', item.attempt);
+          return;
+        }
         if (item.state !== 'reviewing') throw new Error('item is not being reviewed');
         this.requireCurrentWorker(actor, item, 'review');
         if (actor.kind === 'main' && item.reviewer !== actor.id) throw new Error('main must be the assigned reviewer');
         this.requireIndependentReviewer(actor, item);
-        const text = required(cmd.text, cmd.op === 'approve' ? 'evidence' : 'reason');
-        if (cmd.op === 'approve') {
+        const text = required(cmd.text, cmd.op === 'reject' ? 'reason' : 'evidence');
+        if (cmd.op === 'approve' || cmd.op === 'accept') {
           this.db.query("UPDATE items SET state = 'done' WHERE id = ?").run(item.id);
           this.record('item', item.id, actor.id, `Approved: ${text}`, 'approve', item.attempt);
           return;
@@ -805,10 +894,23 @@ export class BoardStore {
         this.requireManager(actor);
         const item = this.item(cmd.item);
         this.requireNoPendingSpawn(item.id);
-        if (item.state === 'done' || item.state === 'cancelled') throw new Error('item is already closed');
+        if (item.state === 'done' || item.state === 'cancelled' || item.state === 'archived') throw new Error('item is already closed');
         const text = required(cmd.text, 'reason');
         this.db.query("UPDATE items SET state = 'cancelled', owner = NULL, reviewer = NULL WHERE id = ?").run(item.id);
+        this.db.query("DELETE FROM bindings WHERE item = ? AND worker NOT IN ('main', 'user')").run(item.id);
         this.record('item', item.id, actor.id, `Cancelled: ${text}`, 'cancel', item.attempt);
+        return;
+      }
+      case 'archive': {
+        this.requireManager(actor);
+        const item = this.item(cmd.item);
+        this.requireNoPendingSpawn(item.id);
+        if (item.state === 'archived') throw new Error('item is already archived');
+        if (item.state !== 'done' && item.state !== 'cancelled') throw new Error('only done or cancelled items can be archived');
+        const note = cmd.text === undefined ? '' : required(cmd.text, 'reason');
+        this.db.query("UPDATE items SET state = 'archived' WHERE id = ?").run(item.id);
+        this.db.query("DELETE FROM bindings WHERE item = ? AND worker NOT IN ('main', 'user')").run(item.id);
+        this.record('item', item.id, actor.id, note ? `Archived: ${note}` : 'Archived', 'archive', item.attempt);
         return;
       }
       case 'decide': {
@@ -867,23 +969,21 @@ export class BoardStore {
     if (typeof text !== 'string') throw new Error('receipt text must be a string');
     if (attempt !== undefined && (!Number.isSafeInteger(attempt) || attempt < 1)) throw new Error('invalid receipt attempt');
     this.db.transaction(() => {
-      const binding = this.bindingForWorker(worker);
-      if (!binding) throw new Error('worker has no board binding');
-      const prior = this.db.query('SELECT text, attempt FROM receipts WHERE worker = ? AND key = ?').get(worker, key) as { text: string; attempt: number } | null;
+      const row = this.bindingRowForWorker(worker);
+      if (!row) throw new Error('worker has no board binding');
+      const prior = this.db.query('SELECT text, attempt FROM receipts WHERE worker = ? AND key = ?').get(row.worker, key) as { text: string; attempt: number } | null;
       if (prior) {
         if (prior.text !== text || (attempt !== undefined && prior.attempt !== attempt)) throw new Error('receipt key is already used');
         return;
       }
-      const receiptAttempt = attempt ?? binding.attempt;
-      const first = this.db.query('SELECT initial_attempt FROM bindings WHERE worker = ?')
-        .get(worker) as { initial_attempt: number };
-      if (receiptAttempt < first.initial_attempt || receiptAttempt > binding.attempt) throw new Error('receipt attempt is outside the worker binding');
-      const item = this.item(binding.item);
-      const currentHolder = binding.role === 'execute' ? item.owner : item.reviewer;
-      const stale = receiptAttempt !== item.attempt || currentHolder !== worker;
-      this.db.query('INSERT INTO receipts(worker,key,text,attempt) VALUES(?,?,?,?)').run(worker, key, text, receiptAttempt);
-      this.db.query('INSERT INTO receipt_notices(worker,key) VALUES(?,?)').run(worker, key);
-      this.record('item', item.id, worker, `${stale ? 'Stale return' : 'Return'} (attempt ${receiptAttempt}): ${text}`, 'receipt', receiptAttempt, stale);
+      const receiptAttempt = attempt ?? row.attempt;
+      if (receiptAttempt < row.initial_attempt || receiptAttempt > row.attempt) throw new Error('receipt attempt is outside the worker binding');
+      const item = this.item(row.item);
+      const currentHolder = row.role === 'execute' ? item.owner : item.reviewer;
+      const stale = receiptAttempt !== item.attempt || !currentHolder || !sameWorkerIdentity(currentHolder, row.worker);
+      this.db.query('INSERT INTO receipts(worker,key,text,attempt) VALUES(?,?,?,?)').run(row.worker, key, text, receiptAttempt);
+      this.db.query('INSERT INTO receipt_notices(worker,key) VALUES(?,?)').run(row.worker, key);
+      this.record('item', item.id, row.worker, `${stale ? 'Stale return' : 'Return'} (attempt ${receiptAttempt}): ${text}`, 'receipt', receiptAttempt, stale);
     }).immediate();
   }
 

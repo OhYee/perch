@@ -778,7 +778,11 @@ async function writeReceipt(report, conversation = null) {
         transcriptPath: previous.transcriptPath,
         turnSeq: previous.turnSeq ?? 0,
         title: next.title ?? previous.title ?? null,
-        status: next.status === 'blocked' ? 'blocked' : previous.status,
+        status: next.status === 'blocked'
+          ? 'blocked'
+          : previous.status === 'blocked' && ['running', 'idle', 'failed'].includes(next.status)
+            ? next.status
+            : previous.status,
       };
     }
     let serialized = JSON.stringify(next);
@@ -1026,6 +1030,7 @@ export function createNativeAdapter({
       if (launch && id === launchId(row, launch)) return { ...session, id, _launchToken: launch.token };
       return undefined;
     }
+    if (report || !stable.tui) return undefined;
     return launch && id === launchId(row, launch) ? launchedSessionRow(row, launch) : undefined;
   }
 
@@ -1088,7 +1093,7 @@ export function createNativeAdapter({
           // 调用方已经记下的窗格 id 不能被后来的 hook 对话 UUID 换掉。
           return launch ? { ...session, id: launchId(row, launch), _launchToken: launch.token } : session;
         }
-        return launch ? launchedSessionRow(row, launch) : processRow(row);
+        return !report && stable.tui && launch ? launchedSessionRow(row, launch) : processRow(row);
       });
       const acpSessions = stable.acp ? claims.sessions.filter(({ owner, report }) => {
         const current = owners.get(owner.pid);
@@ -1166,9 +1171,13 @@ export function createNativeAdapter({
           if (!row || generation(row) !== expectedGen) {
             return { status: 'interrupted', error: 'Antigravity CLI stopped unexpectedly' };
           }
-          // 进程存活时直接核对本 PID 收据：仍绑定同一对话则属于并发写入抖动，绝不误报中断。
-          const report = await readReceipt(nativeReceiptDirectory(), pid);
-          if (report && ownsReport(report, row) && report.conversation === expectedConv) {
+          // 进程存活时直接核对本 PID 收据（含 launchToken 映射）：仍绑定同一会话则属于并发写入抖动，绝不误报中断。
+          const directory = nativeReceiptDirectory();
+          const report = await readReceipt(directory, pid);
+          const matchingIds = report && ownsReport(report, row) && report.conversation
+            ? await acceptedReservationIds(directory, report)
+            : new Set();
+          if (matchingIds.has(session.id) || (report && ownsReport(report, row) && report.conversation === expectedConv)) {
             missingReceiptPolls = 0;
           } else {
             missingReceiptPolls += 1;

@@ -147,3 +147,155 @@ test('perchWorkerBoardPrompt preserves longer criteria, decisions, and progress_
   assert.equal(parsed.decisions?.[0]?.text, longDecision, 'decision text up to 3000 chars must not be truncated');
   assert.ok(parsed.recent?.some(entry => entry.text.includes('HANDOFF-END')), 'progress_handoff entry up to 2400 chars must be preserved in recent');
 });
+
+test('main can atomically approve or accept awaiting_review items while preserving self-review and worker guards', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'perch-board-atomic-approve-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new BoardStore(join(dir, 'board.sqlite'));
+  t.after(() => store.close());
+
+  const main = { kind: 'main', id: 'main' };
+  const workerId = 'omp:11111111-1111-4111-8111-111111111111';
+
+  // 1. Worker submits -> main directly calls approve on awaiting_review -> atomically done with reviewer=main
+  const item1 = store.apply(main, { op: 'create', title: 'Direct approve', criteria: 'c1' }).items[0];
+  store.apply(main, { op: 'assign', item: item1.id, worker: workerId, role: 'execute' });
+  store.apply({ kind: 'worker', id: workerId, attempt: 1 }, { op: 'submit', item: item1.id, text: 'ready' });
+  // Worker still cannot approve awaiting_review without being assigned as reviewer
+  assert.throws(
+    () => store.apply({ kind: 'worker', id: 'omp:22222222-2222-4222-8222-222222222222', attempt: 1 }, { op: 'approve', item: item1.id, text: 'unauthorized' }),
+    /item is not being reviewed/,
+  );
+  const done1 = store.apply(main, { op: 'approve', item: item1.id, text: 'verified by main' }).items.find(i => i.id === item1.id);
+  assert.equal(done1.state, 'done');
+  assert.equal(done1.reviewer, 'main');
+
+  // 2. Atomic `accept` op also works for main on awaiting_review
+  const item2 = store.apply(main, { op: 'create', title: 'Accept op', criteria: 'c2' }).items.find(i => i.title === 'Accept op');
+  store.apply(main, { op: 'assign', item: item2.id, worker: workerId, role: 'execute' });
+  store.apply({ kind: 'worker', id: workerId, attempt: 1 }, { op: 'submit', item: item2.id, text: 'ready 2' });
+  const done2 = store.apply(main, { op: 'accept', item: item2.id, text: 'accepted by main' }).items.find(i => i.id === item2.id);
+  assert.equal(done2.state, 'done');
+  assert.equal(done2.reviewer, 'main');
+
+  // 3. Main still cannot self-approve an item that main executed
+  const item3 = store.apply(main, { op: 'create', title: 'Self exec', criteria: 'c3' }).items.find(i => i.title === 'Self exec');
+  store.apply(main, { op: 'assign', item: item3.id, worker: 'main', role: 'execute' });
+  store.apply(main, { op: 'submit', item: item3.id, text: 'main did it' });
+  assert.throws(
+    () => store.apply(main, { op: 'approve', item: item3.id, text: 'self approve' }),
+    /cannot review their own item/,
+  );
+});
+
+test('archive transitions done and cancelled items to archived without polluting active states', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'perch-board-archive-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new BoardStore(join(dir, 'board.sqlite'));
+  t.after(() => store.close());
+
+  const main = { kind: 'main', id: 'main' };
+  const itemDone = store.apply(main, { op: 'create', title: 'Done item', criteria: 'c1' }).items[0];
+  store.apply(main, { op: 'assign', item: itemDone.id, worker: 'omp:exec-a', role: 'execute' });
+  store.apply({ kind: 'worker', id: 'omp:exec-a', attempt: 1 }, { op: 'submit', item: itemDone.id, text: 'ok' });
+  store.apply(main, { op: 'approve', item: itemDone.id, text: 'good' });
+
+  const itemCancelled = store.apply(main, { op: 'create', title: 'Cancelled item', criteria: 'c2' }).items.find(i => i.title === 'Cancelled item');
+  store.apply(main, { op: 'cancel', item: itemCancelled.id, text: 'obsolete' });
+
+  const itemActive = store.apply(main, { op: 'create', title: 'Active item', criteria: 'c3' }).items.find(i => i.title === 'Active item');
+  assert.throws(
+    () => store.apply(main, { op: 'archive', item: itemActive.id }),
+    /only done or cancelled items can be archived/,
+  );
+
+  // Archive done (no text required) and cancelled (with note)
+  const snap1 = store.apply(main, { op: 'archive', item: itemDone.id });
+  assert.equal(snap1.items.find(i => i.id === itemDone.id)?.state, 'archived');
+  const snap2 = store.apply(main, { op: 'archive', item: itemCancelled.id, text: 'sprint cleanup' });
+  const archivedCancelled = snap2.items.find(i => i.id === itemCancelled.id);
+  assert.equal(archivedCancelled?.state, 'archived');
+  assert.ok(archivedCancelled.history.some(h => h.kind === 'archive' && h.text.includes('sprint cleanup')));
+
+  // Archived items cannot be re-archived, edited, updated, or cancelled
+  assert.throws(() => store.apply(main, { op: 'archive', item: itemDone.id }), /already archived/);
+  assert.throws(() => store.apply(main, { op: 'edit', item: itemDone.id, title: 'x' }), /closed item/);
+  assert.throws(() => store.apply(main, { op: 'progress', item: itemDone.id, text: 'x' }), /closed item/);
+  assert.throws(() => store.apply(main, { op: 'cancel', item: itemDone.id, text: 'x' }), /already closed/);
+});
+
+test('receipt resolves normalized worker identity aliases without crashing and records non-stale notices', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'perch-board-receipt-alias-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new BoardStore(join(dir, 'board.sqlite'));
+  t.after(() => store.close());
+
+  const main = { kind: 'main', id: 'main' };
+  const uuid = '11111111-2222-4333-8444-555555555555';
+  const item1 = store.apply(main, { op: 'create', title: 'Bare UUID binding', criteria: 'c1' }).items[0];
+  store.apply(main, { op: 'assign', item: item1.id, worker: uuid, role: 'execute' });
+
+  // 以带前缀别名写入 receipt，不应抛出 initial_attempt TypeError，且 stale 为 false、pendingReceiptNotices 命中
+  store.receipt(`omp:${uuid}`, 'turn-1', 'done via alias');
+  const notices1 = store.pendingReceiptNotices();
+  assert.equal(notices1.length, 1);
+  assert.equal(notices1[0].item, item1.id);
+  const receiptHistory1 = store.snapshot().items.find(i => i.id === item1.id)?.history.find(h => h.kind === 'receipt');
+  assert.equal(receiptHistory1?.stale, false);
+
+  // AGY native 不同 generation 别名也能正常落盘 receipt
+  const agyUuid = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+  const item2 = store.apply(main, { op: 'create', title: 'AGY alias binding', criteria: 'c2' }).items.find(i => i.title === 'AGY alias binding');
+  store.apply(main, { op: 'assign', item: item2.id, worker: `agy:native-100.0123456789abcdef-${agyUuid}`, role: 'execute' });
+  store.receipt(`agy:native-200.fedcba9876543210-${agyUuid}`, 'turn-agy', 'done via agy alias');
+  const notices2 = store.pendingReceiptNotices();
+  assert.ok(notices2.some(n => n.item === item2.id));
+  const receiptHistory2 = store.snapshot().items.find(i => i.id === item2.id)?.history.find(h => h.kind === 'receipt');
+  assert.equal(receiptHistory2?.stale, false);
+});
+
+test('independent reviewer approve preserves final receipt while allowing immediate hot-reuse', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'perch-board-review-receipt-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new BoardStore(join(dir, 'board.sqlite'));
+  t.after(() => store.close());
+
+  const main = { kind: 'main', id: 'main' };
+  const execWorker = 'omp:exec-11111111-1111-4111-8111-111111111111';
+  const reviewWorker = 'omp:rev-22222222-2222-4222-8222-222222222222';
+  const item1 = store.apply(main, { op: 'create', title: 'Reviewed item', criteria: 'c1' }).items[0];
+  store.apply(main, { op: 'assign', item: item1.id, worker: execWorker, role: 'execute' });
+  store.apply({ kind: 'worker', id: execWorker, attempt: 1 }, { op: 'submit', item: item1.id, text: 'impl ready' });
+  store.apply(main, { op: 'assign', item: item1.id, worker: reviewWorker, role: 'review' });
+  store.apply({ kind: 'worker', id: reviewWorker, attempt: 1 }, { op: 'approve', item: item1.id, text: 'LGTM' });
+
+  // approve 后 hasWorker 应为 false（done 绑定非活跃），但紧随其后的回执必须仍可记录并被 pendingReceiptNotices 返回
+  assert.equal(store.hasWorker(reviewWorker), false);
+  store.receipt(reviewWorker, 'review-final-turn', 'approved and verified');
+  const notices = store.pendingReceiptNotices();
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].item, item1.id);
+  assert.equal(notices[0].worker, reviewWorker);
+
+  // 且同一 reviewer worker 可立即热复用至新 item
+  const item2 = store.apply(main, { op: 'create', title: 'Next item', criteria: 'c2' }).items.find(i => i.title === 'Next item');
+  const snap2 = store.apply(main, { op: 'assign', item: item2.id, worker: reviewWorker, role: 'execute' });
+  assert.equal(snap2.items.find(i => i.id === item2.id)?.owner, reviewWorker);
+});
+
+test('commitSpawn normalizes worker ID so director ownership matches normalized binding', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'perch-board-commit-spawn-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new BoardStore(join(dir, 'board.sqlite'));
+  t.after(() => store.close());
+
+  const main = { kind: 'main', id: 'main' };
+  const item = store.apply(main, { op: 'create', title: 'Spawn norm', criteria: 'c1' }).items[0];
+  store.beginSpawn('tok-norm', item.id, 'execute', 'dir-a');
+  const rawWorker = 'OMP:11111111-2222-4333-8444-555555555555';
+  store.commitSpawn('tok-norm', rawWorker);
+  // 幂等重提交（大小写别名）也应通过
+  store.commitSpawn('tok-norm', rawWorker.toLowerCase());
+  // director 必须写入规范化绑定行，因此按 director 释放必须成功
+  assert.equal(store.releaseWorker(rawWorker.toLowerCase(), 'closed', 'dir-a'), true);
+});

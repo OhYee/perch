@@ -273,4 +273,113 @@ process.stdin.on('end', () => {
   const store = new BoardStore(boardPath(sessionFile));
   t.after(() => store.close());
   assert.equal(store.snapshot().items.find(i => i.id === item2)?.state, 'awaiting_review');
+
+  // 4. Main approves item2 directly (awaiting_review -> done), assigns item3 via board tool using bare UUID,
+  //    then hot-reuses coder via perch send (both with and without redundant item+boardRole).
+  //    Worker can update item3 using BOTH its original token w1 (dynamic active item) AND the refreshed token!
+  await board.execute('a2', { op: 'approve', item: item2, text: 'approved directly by main' }, undefined, undefined, ctx);
+  assert.equal(store.snapshot().items.find(i => i.id === item2)?.state, 'done');
+
+  const item3 = (await board.execute('c3', { op: 'create', title: 'Task 3', description: 'd3', criteria: 'c3' }, undefined, undefined, ctx)).details.item.id;
+  const bareUuid = started.details.id.slice('omp:'.length);
+  await board.execute('assign3', { op: 'assign', item: item3, worker: bareUuid, role: 'execute' }, undefined, undefined, ctx);
+  // Even using old token w1 with --item item3, dynamic lookup resolves the worker's live item3 without "workers can only update their own board item"
+  await boardCmd(w1, 'progress', '--item', item3, '--text', 'old token works on reassigned item3');
+  // Calling perch op=send with item+boardRole when item3 is already assigned to coder must NOT fail with "item is not unassigned"
+  await perch.execute('s4', { op: 'send', id: 'coder', item: item3, boardRole: 'execute', text: 'finish task 3', notify: false }, undefined, undefined, ctx);
+  const w4 = await extractAccess(started.details.id);
+  await boardCmd(w4, 'submit', '--item', item3, '--text', 'done task 3');
+  assert.equal(store.snapshot().items.find(i => i.id === item3)?.state, 'awaiting_review');
+});
+
+test('perch close drains in-flight board submit so submitted items are not reset to unassigned', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'perch-close-submit-race-'));
+  const home = join(root, 'home');
+  const cwd = join(root, 'work');
+  const bin = join(root, 'bin');
+  const log = join(root, 'perch.jsonl');
+  const sessionFile = join(root, 'sessions', 'main.jsonl');
+  await Promise.all([
+    mkdir(join(home, '.omp', 'agent'), { recursive: true }),
+    mkdir(join(home, '.config', 'perch'), { recursive: true }),
+    mkdir(cwd, { recursive: true }),
+    mkdir(bin, { recursive: true }),
+    mkdir(join(root, 'sessions'), { recursive: true }),
+  ]);
+
+  const fakePerch = join(bin, 'fake-perch');
+  await writeFile(fakePerch, `#!${process.execPath}
+const { appendFileSync } = require('node:fs');
+const args = process.argv.slice(2);
+const chunks = [];
+process.stdin.on('data', c => chunks.push(c));
+process.stdin.on('end', () => {
+  appendFileSync(process.env.MOCK_LOG, JSON.stringify({ args, stdin: Buffer.concat(chunks).toString('utf8') }) + '\\n');
+  if (args[0] === 'start') console.log(JSON.stringify({ id: 'omp:cccccccc-cccc-4ccc-8ccc-000000000001', provider: 'omp' }));
+  else if (args[0] === 'send') console.log(JSON.stringify({ accepted: true }));
+  else if (args[0] === 'list') console.log(JSON.stringify([{ id: 'omp:cccccccc-cccc-4ccc-8ccc-000000000001', provider: 'omp', kind: 'session', status: 'idle', send: true, history: true, wait: true, close: true }]));
+  else console.log(JSON.stringify({ id: args[1], closed: true }));
+});
+`, { mode: 0o755 });
+  await chmod(fakePerch, 0o755);
+
+  const prev = { HOME: process.env.HOME, PERCH_CONFIG_DIR: process.env.PERCH_CONFIG_DIR, PERCH_BIN: process.env.PERCH_BIN, MOCK_LOG: process.env.MOCK_LOG };
+  const handlers = new Map();
+  const tools = new Map();
+  const ctx = {
+    mode: 'tui', cwd, agent: { kind: 'main', id: 'main' },
+    sessionModes: { getState: () => ({ vibe: { status: 'inactive' } }) },
+    isIdle: () => true, hasPendingMessages: () => false,
+    sessionManager: { getSessionId: () => 'race-main', getSessionFile: () => sessionFile, getBranch: () => [], getEntries: () => [] },
+    hasUI: true, ui: { notify() {}, setStatus() {} },
+  };
+  t.after(async () => {
+    await handlers.get('session_shutdown')?.({}, ctx).catch(() => {});
+    for (const [k, v] of Object.entries(prev)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+    await rm(root, { recursive: true, force: true });
+  });
+  process.env.HOME = home;
+  process.env.PERCH_CONFIG_DIR = join(home, '.config', 'perch');
+  process.env.PERCH_BIN = fakePerch;
+  process.env.MOCK_LOG = log;
+
+  extension({
+    arktype: s => s, on: (ev, fn) => handlers.set(ev, fn), registerCommand() {}, registerTool: tool => tools.set(tool.name, tool),
+    getSessionName: () => 'Director', getActiveTools: () => ['perch', 'board'], setActiveTools: async () => {},
+    appendEntry() {}, sendMessage() {}, sendUserMessage: async () => {},
+  });
+  await handlers.get('session_start')({}, ctx);
+
+  const board = tools.get('board');
+  const perch = tools.get('perch');
+  const item = (await board.execute('c', { op: 'create', title: 'Race item', criteria: 'submit wins' }, undefined, undefined, ctx)).details.item.id;
+  const started = await perch.execute('s', { op: 'start', provider: 'omp', native: false, name: 'racer', item, boardRole: 'execute', prompt: 'go', notify: false }, undefined, undefined, ctx);
+  const logged = (await readFile(log, 'utf8')).trim().split('\n').map(JSON.parse).filter(c => c.args[0] === 'send').at(-1);
+  const socketPath = /--socket (\S+)/.exec(logged.stdin)[1].replace(/^'|'$/g, '');
+  const token = /--token ([0-9a-f]{48})/.exec(logged.stdin)[1];
+
+  // 连接 board bridge 但延迟 80ms 发送 submit 载荷，同时并发调用 perch close：close 必须等待在途 submit 落库，不得把已 submit 的 item 重置为 unassigned。
+  const { connect } = await import('node:net');
+  const submitDone = new Promise((resolve, reject) => {
+    const sock = connect(socketPath);
+    let data = '';
+    sock.setEncoding('utf8');
+    sock.on('error', reject);
+    sock.on('data', chunk => { data += chunk; });
+    sock.on('end', () => resolve(JSON.parse(data.trim())));
+    sock.on('connect', () => {
+      setTimeout(() => {
+        sock.write(JSON.stringify({ token, op: 'submit', item, text: 'submitted right before close' }) + '\n');
+      }, 80);
+    });
+  });
+  // 等待连接已建立后再发起 close
+  await new Promise(resolve => setTimeout(resolve, 20));
+  await perch.execute('close', { op: 'close', id: started.details.id }, undefined, undefined, ctx);
+  const submitRes = await submitDone;
+  assert.equal(submitRes.ok, true);
+
+  const store = new BoardStore(boardPath(sessionFile));
+  t.after(() => store.close());
+  assert.equal(store.snapshot().items.find(i => i.id === item)?.state, 'awaiting_review');
 });
