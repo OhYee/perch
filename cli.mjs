@@ -304,8 +304,8 @@ async function launchPane(values, session, provider, cwd, nativeExecutable, init
   }
   return { backend: result.backend, id: result.pane };
 }
-function publicSession({ id, provider, kind = 'session', pid, cwd, title, status, thinkingLevel, send, history, wait = false, close = false, sendReason, historyReason, historyMode }) {
-  return { id, provider, kind, pid, cwd, title: typeof title === 'string' && title.trim() ? title : null, status: typeof status === 'string' && Object.hasOwn(sessionStatus, status) ? status : 'unknown', ...(typeof thinkingLevel === 'string' && thinkingLevel ? { thinkingLevel } : {}), send, history, wait, close, sendReason, historyReason, historyMode };
+function publicSession({ id, provider, kind = 'session', pid, cwd, title, status, thinkingLevel, send, history, wait = false, close = false, sendReason, historyReason, historyMode, _launchToken }) {
+  return { id, provider, kind, pid, cwd, title: typeof title === 'string' && title.trim() ? title : null, status: typeof status === 'string' && Object.hasOwn(sessionStatus, status) ? status : 'unknown', ...(typeof thinkingLevel === 'string' && thinkingLevel ? { thinkingLevel } : {}), ...(_launchToken ? { launchTokenOnly: true } : {}), send, history, wait, close, sendReason, historyReason, historyMode };
 }
 
 async function readStdin(limit, tooLarge) {
