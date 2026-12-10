@@ -27,13 +27,12 @@ const pendingSteers = new Set();
 const unclaimedConnections = new Set();
 const activeConnections = new Set();
 let closeRequester = null;
-let socketUnlinked = false;
+let socketCleanup = null;
 let steerGeneration = 0;
 
 function cleanupSocket() {
-  if (!socketPath || socketUnlinked) return Promise.resolve();
-  socketUnlinked = true;
-  return unlink(socketPath).catch(() => {});
+  if (!socketPath) return Promise.resolve();
+  return (socketCleanup ??= unlink(socketPath).catch(() => {}));
 }
 
 function destroyOtherConnections(except = null) {

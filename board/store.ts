@@ -514,17 +514,17 @@ export class BoardStore {
 
   commitSpawn(token: string, worker: string): void {
     required(token, 'spawn token');
-    required(worker, 'worker');
-    if (worker === 'main' || worker === 'user') throw new Error('spawned worker cannot use a reserved identity');
+    const normalized = normalizeWorkerId(required(worker, 'worker'));
+    if (normalized === 'main' || normalized === 'user') throw new Error('spawned worker cannot use a reserved identity');
     this.db.transaction(() => {
       const spawn = this.db.query('SELECT * FROM spawns WHERE token = ?').get(token) as SpawnRow | null;
       if (!spawn) throw new Error('spawn reservation not found');
-      if (spawn.state === 'committed' && spawn.worker === worker) return;
+      if (spawn.state === 'committed' && spawn.worker === normalized) return;
       if (spawn.state !== 'pending') throw new Error('spawn reservation is not pending');
-      this.applyCommand({ kind: 'main', id: 'main' }, { op: 'assign', item: spawn.item, worker, role: spawn.role }, token);
+      this.applyCommand({ kind: 'main', id: 'main' }, { op: 'assign', item: spawn.item, worker: normalized, role: spawn.role }, token);
       this.db.query('UPDATE bindings SET director = ? WHERE worker = ? AND item = ? AND role = ?')
-        .run(spawn.director, worker, spawn.item, spawn.role);
-      this.db.query("UPDATE spawns SET state = 'committed', worker = ? WHERE token = ?").run(worker, token);
+        .run(spawn.director, normalized, spawn.item, spawn.role);
+      this.db.query("UPDATE spawns SET state = 'committed', worker = ? WHERE token = ?").run(normalized, token);
     }).immediate();
   }
 
@@ -852,7 +852,6 @@ export class BoardStore {
           this.requireIndependentReviewer(actor, item);
           const text = required(cmd.text, 'evidence');
           this.db.query("UPDATE items SET state = 'done', reviewer = ? WHERE id = ?").run(actor.id, item.id);
-          this.db.query("DELETE FROM bindings WHERE item = ? AND worker NOT IN ('main', 'user')").run(item.id);
           this.record('item', item.id, actor.id, `Approved: ${text}`, 'approve', item.attempt);
           return;
         }
@@ -863,7 +862,6 @@ export class BoardStore {
         const text = required(cmd.text, cmd.op === 'reject' ? 'reason' : 'evidence');
         if (cmd.op === 'approve' || cmd.op === 'accept') {
           this.db.query("UPDATE items SET state = 'done' WHERE id = ?").run(item.id);
-          this.db.query("DELETE FROM bindings WHERE item = ? AND worker NOT IN ('main', 'user')").run(item.id);
           this.record('item', item.id, actor.id, `Approved: ${text}`, 'approve', item.attempt);
           return;
         }
@@ -971,23 +969,21 @@ export class BoardStore {
     if (typeof text !== 'string') throw new Error('receipt text must be a string');
     if (attempt !== undefined && (!Number.isSafeInteger(attempt) || attempt < 1)) throw new Error('invalid receipt attempt');
     this.db.transaction(() => {
-      const binding = this.bindingForWorker(worker);
-      if (!binding) throw new Error('worker has no board binding');
-      const prior = this.db.query('SELECT text, attempt FROM receipts WHERE worker = ? AND key = ?').get(worker, key) as { text: string; attempt: number } | null;
+      const row = this.bindingRowForWorker(worker);
+      if (!row) throw new Error('worker has no board binding');
+      const prior = this.db.query('SELECT text, attempt FROM receipts WHERE worker = ? AND key = ?').get(row.worker, key) as { text: string; attempt: number } | null;
       if (prior) {
         if (prior.text !== text || (attempt !== undefined && prior.attempt !== attempt)) throw new Error('receipt key is already used');
         return;
       }
-      const receiptAttempt = attempt ?? binding.attempt;
-      const first = this.db.query('SELECT initial_attempt FROM bindings WHERE worker = ?')
-        .get(worker) as { initial_attempt: number };
-      if (receiptAttempt < first.initial_attempt || receiptAttempt > binding.attempt) throw new Error('receipt attempt is outside the worker binding');
-      const item = this.item(binding.item);
-      const currentHolder = binding.role === 'execute' ? item.owner : item.reviewer;
-      const stale = receiptAttempt !== item.attempt || currentHolder !== worker;
-      this.db.query('INSERT INTO receipts(worker,key,text,attempt) VALUES(?,?,?,?)').run(worker, key, text, receiptAttempt);
-      this.db.query('INSERT INTO receipt_notices(worker,key) VALUES(?,?)').run(worker, key);
-      this.record('item', item.id, worker, `${stale ? 'Stale return' : 'Return'} (attempt ${receiptAttempt}): ${text}`, 'receipt', receiptAttempt, stale);
+      const receiptAttempt = attempt ?? row.attempt;
+      if (receiptAttempt < row.initial_attempt || receiptAttempt > row.attempt) throw new Error('receipt attempt is outside the worker binding');
+      const item = this.item(row.item);
+      const currentHolder = row.role === 'execute' ? item.owner : item.reviewer;
+      const stale = receiptAttempt !== item.attempt || !currentHolder || !sameWorkerIdentity(currentHolder, row.worker);
+      this.db.query('INSERT INTO receipts(worker,key,text,attempt) VALUES(?,?,?,?)').run(row.worker, key, text, receiptAttempt);
+      this.db.query('INSERT INTO receipt_notices(worker,key) VALUES(?,?)').run(row.worker, key);
+      this.record('item', item.id, row.worker, `${stale ? 'Stale return' : 'Return'} (attempt ${receiptAttempt}): ${text}`, 'receipt', receiptAttempt, stale);
     }).immediate();
   }
 

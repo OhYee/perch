@@ -38,13 +38,17 @@ test('assertDiscoveredNativeSession validates native AGY session contract and ex
 
 test('runSmokeAgyNative closes opened pane even when session discovery times out', async () => {
   const closed = [];
+  const startInvocations = [];
   await assert.rejects(
     runSmokeAgyNative(
-      { dryRun: false, live: true, pane: 'right', cwd: '/tmp', timeoutSeconds: 1, prompt: 'smoke', pollIntervalMs: 5, discoverTimeoutMs: 25 },
+      { dryRun: false, live: true, pane: 'right', cwd: '/tmp', timeoutSeconds: 1, prompt: '-leading-dash-prompt', pollIntervalMs: 5, discoverTimeoutMs: 25 },
       {
         runPerch: async args => {
           if (args[0] === 'list') return { code: 0, stdout: '[]', stderr: '' };
-          if (args[0] === 'start') return { code: 0, stdout: JSON.stringify({ provider: 'agy', mode: 'native', pane: { backend: 'tern', id: 'pane-99' } }), stderr: '' };
+          if (args[0] === 'start') {
+            startInvocations.push(args.slice());
+            return { code: 0, stdout: JSON.stringify({ provider: 'agy', mode: 'native', pane: { backend: 'tern', id: 'pane-99' } }), stderr: '' };
+          }
           throw new Error(`unexpected args: ${args.join(' ')}`);
         },
         closePane: async pane => { closed.push(pane); return true; },
@@ -52,6 +56,8 @@ test('runSmokeAgyNative closes opened pane even when session discovery times out
     ),
     /did not discover/i,
   );
+  assert.equal(startInvocations.length, 1);
+  assert.ok(startInvocations[0].includes('--prompt=-leading-dash-prompt'), `expected --prompt= form, got: ${startInvocations[0].join(' ')}`);
   assert.deepEqual(closed, [{ backend: 'tern', id: 'pane-99' }]);
 });
 

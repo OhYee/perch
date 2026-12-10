@@ -303,9 +303,12 @@ test('MCP start injects role and worker prompts while preserving the user text',
   assert.equal(wrapped.match(/\[Worker\] Do not recurse\./g).length, 1);
   assert.ok(wrapped.endsWith(duplicate));
 
-  // 空 prompt 启动后，首次 perch_send 补注 workerPromptPrefix 和角色提示，二次 perch_send 不重复注入
+  // 空 prompt 启动后，首次 perch_send 若被中止（前置校验拒绝）不得丢失 pendingPrefix，后续首次真实发送仍应补注一次
   const emptyRole = await rt.callTool('perch_start', { role: 'reviewer' });
   assert.equal(emptyRole.accepted, undefined);
+  const aborted = new AbortController();
+  aborted.abort();
+  await assert.rejects(rt.callTool('perch_send', { id: emptyRole.id, text: 'cancelled before dispatch' }, aborted.signal), /Query cancelled/);
   await rt.callTool('perch_send', { id: emptyRole.id, text: 'first turn' });
   const firstSent = invocations.at(-1).at(-1);
   assert.ok(firstSent.startsWith('[Worker] Do not recurse.'));

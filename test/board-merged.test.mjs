@@ -223,3 +223,79 @@ test('archive transitions done and cancelled items to archived without polluting
   assert.throws(() => store.apply(main, { op: 'progress', item: itemDone.id, text: 'x' }), /closed item/);
   assert.throws(() => store.apply(main, { op: 'cancel', item: itemDone.id, text: 'x' }), /already closed/);
 });
+
+test('receipt resolves normalized worker identity aliases without crashing and records non-stale notices', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'perch-board-receipt-alias-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new BoardStore(join(dir, 'board.sqlite'));
+  t.after(() => store.close());
+
+  const main = { kind: 'main', id: 'main' };
+  const uuid = '11111111-2222-4333-8444-555555555555';
+  const item1 = store.apply(main, { op: 'create', title: 'Bare UUID binding', criteria: 'c1' }).items[0];
+  store.apply(main, { op: 'assign', item: item1.id, worker: uuid, role: 'execute' });
+
+  // 以带前缀别名写入 receipt，不应抛出 initial_attempt TypeError，且 stale 为 false、pendingReceiptNotices 命中
+  store.receipt(`omp:${uuid}`, 'turn-1', 'done via alias');
+  const notices1 = store.pendingReceiptNotices();
+  assert.equal(notices1.length, 1);
+  assert.equal(notices1[0].item, item1.id);
+  const receiptHistory1 = store.snapshot().items.find(i => i.id === item1.id)?.history.find(h => h.kind === 'receipt');
+  assert.equal(receiptHistory1?.stale, false);
+
+  // AGY native 不同 generation 别名也能正常落盘 receipt
+  const agyUuid = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+  const item2 = store.apply(main, { op: 'create', title: 'AGY alias binding', criteria: 'c2' }).items.find(i => i.title === 'AGY alias binding');
+  store.apply(main, { op: 'assign', item: item2.id, worker: `agy:native-100.0123456789abcdef-${agyUuid}`, role: 'execute' });
+  store.receipt(`agy:native-200.fedcba9876543210-${agyUuid}`, 'turn-agy', 'done via agy alias');
+  const notices2 = store.pendingReceiptNotices();
+  assert.ok(notices2.some(n => n.item === item2.id));
+  const receiptHistory2 = store.snapshot().items.find(i => i.id === item2.id)?.history.find(h => h.kind === 'receipt');
+  assert.equal(receiptHistory2?.stale, false);
+});
+
+test('independent reviewer approve preserves final receipt while allowing immediate hot-reuse', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'perch-board-review-receipt-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new BoardStore(join(dir, 'board.sqlite'));
+  t.after(() => store.close());
+
+  const main = { kind: 'main', id: 'main' };
+  const execWorker = 'omp:exec-11111111-1111-4111-8111-111111111111';
+  const reviewWorker = 'omp:rev-22222222-2222-4222-8222-222222222222';
+  const item1 = store.apply(main, { op: 'create', title: 'Reviewed item', criteria: 'c1' }).items[0];
+  store.apply(main, { op: 'assign', item: item1.id, worker: execWorker, role: 'execute' });
+  store.apply({ kind: 'worker', id: execWorker, attempt: 1 }, { op: 'submit', item: item1.id, text: 'impl ready' });
+  store.apply(main, { op: 'assign', item: item1.id, worker: reviewWorker, role: 'review' });
+  store.apply({ kind: 'worker', id: reviewWorker, attempt: 1 }, { op: 'approve', item: item1.id, text: 'LGTM' });
+
+  // approve 后 hasWorker 应为 false（done 绑定非活跃），但紧随其后的回执必须仍可记录并被 pendingReceiptNotices 返回
+  assert.equal(store.hasWorker(reviewWorker), false);
+  store.receipt(reviewWorker, 'review-final-turn', 'approved and verified');
+  const notices = store.pendingReceiptNotices();
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].item, item1.id);
+  assert.equal(notices[0].worker, reviewWorker);
+
+  // 且同一 reviewer worker 可立即热复用至新 item
+  const item2 = store.apply(main, { op: 'create', title: 'Next item', criteria: 'c2' }).items.find(i => i.title === 'Next item');
+  const snap2 = store.apply(main, { op: 'assign', item: item2.id, worker: reviewWorker, role: 'execute' });
+  assert.equal(snap2.items.find(i => i.id === item2.id)?.owner, reviewWorker);
+});
+
+test('commitSpawn normalizes worker ID so director ownership matches normalized binding', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'perch-board-commit-spawn-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new BoardStore(join(dir, 'board.sqlite'));
+  t.after(() => store.close());
+
+  const main = { kind: 'main', id: 'main' };
+  const item = store.apply(main, { op: 'create', title: 'Spawn norm', criteria: 'c1' }).items[0];
+  store.beginSpawn('tok-norm', item.id, 'execute', 'dir-a');
+  const rawWorker = 'OMP:11111111-2222-4333-8444-555555555555';
+  store.commitSpawn('tok-norm', rawWorker);
+  // 幂等重提交（大小写别名）也应通过
+  store.commitSpawn('tok-norm', rawWorker.toLowerCase());
+  // director 必须写入规范化绑定行，因此按 director 释放必须成功
+  assert.equal(store.releaseWorker(rawWorker.toLowerCase(), 'closed', 'dir-a'), true);
+});

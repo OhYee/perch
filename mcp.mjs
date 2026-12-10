@@ -655,6 +655,8 @@ export function createMcpRuntime({
     if (typeof args.text !== 'string' || !args.text.trim() || args.text.includes('\0') || Buffer.byteLength(args.text) > 65536) throw new Error('text must be non-empty and at most 64 KiB without NUL');
     if (args.steer !== undefined && typeof args.steer !== 'boolean') throw new Error('steer must be a boolean');
     if (args.steer === true && row.provider === 'agy') throw new Error('--steer is supported only for OMP, Codex, Claude and managed AGY');
+    if (shuttingDown || signal?.aborted) throw Object.assign(new Error('Query cancelled'), { name: 'AbortError' });
+    if (queryCount >= MAX_QUERIES) throw new Error('Perch query concurrency limit reached');
     const { text: outgoing, consumed } = consumePendingPrefix(row, args.text);
     let result;
     try {
@@ -777,10 +779,6 @@ export function createMcpRuntime({
       if (name === 'perch_send') {
         if (typeof args.text !== 'string' || !args.text.trim() || args.text.includes('\0') || Buffer.byteLength(args.text) > 65536) throw new Error('text must be non-empty and at most 64 KiB without NUL');
         if (args.steer !== undefined && typeof args.steer !== 'boolean') throw new Error('steer must be a boolean');
-        sendEntry = owned.get(args.id);
-        const prepared = consumePendingPrefix(sendEntry, args.text);
-        consumedPrefix = prepared.consumed;
-        cliArgs.push(...(args.steer ? ['--steer'] : []), '--', prepared.text);
       } else if (name === 'perch_wait') {
         const seconds = waitSeconds(args.timeout);
         cliArgs.push('--timeout', String(seconds));
@@ -795,6 +793,12 @@ export function createMcpRuntime({
     }
     if (shuttingDown || signal?.aborted) throw Object.assign(new Error('Query cancelled'), { name: 'AbortError' });
     if (queryCount >= MAX_QUERIES) throw new Error('Perch query concurrency limit reached');
+    if (name === 'perch_send') {
+      sendEntry = owned.get(args.id);
+      const prepared = consumePendingPrefix(sendEntry, args.text);
+      consumedPrefix = prepared.consumed;
+      cliArgs.push(...(args.steer ? ['--steer'] : []), '--', prepared.text);
+    }
     queryCount++;
     if (name === 'perch_start') starting++;
     try {

@@ -186,7 +186,7 @@ export async function runSmokeAgyNative(opts, deps = {}) {
       : [],
   );
 
-  const startArgs = ['start', 'agy', opts.prompt, '--native', '--pane', opts.pane, '--cwd', opts.cwd, '--json'];
+  const startArgs = ['start', 'agy', '--native', `--prompt=${opts.prompt}`, '--pane', opts.pane, '--cwd', opts.cwd, '--json'];
   if (opts.workspace) startArgs.push('--workspace', opts.workspace);
   if (opts.tab) startArgs.push('--tab', opts.tab);
 
