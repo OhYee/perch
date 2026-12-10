@@ -28,7 +28,6 @@ const NATIVE_DEFAULT_PROVIDERS = new Set(['omp', 'agy']);
 const PANES = new Set(['right', 'tern', 'tmux', 'herdr']);
 const MAX_CLI_STDOUT = 16 * 1024 * 1024;
 const MAX_NOTIFICATION_CHARS = 4000;
-const MAX_HEARTBEAT_PREVIEW_CHARS = 600;
 const DEFAULT_HEARTBEAT_SECONDS = 180;
 const DEFAULT_NATIVE_DISCOVER_MS = 40000;
 const SEND_BUSY_GRACE_MS = 3000;
@@ -62,6 +61,7 @@ type PerchToolParams = {
   timeout?: number;
   limit?: number;
   all?: boolean;
+  full?: boolean;
   force?: boolean;
 };
 
@@ -75,6 +75,7 @@ type CliRunResult = {
 type TaskState = 'idle' | 'running' | 'completed' | 'failed' | 'needs_input' | 'interrupted';
 
 type TrackedTask = {
+  identitySeq: number;
   id: string;
   name?: string;
   role?: string;
@@ -91,6 +92,14 @@ type TrackedTask = {
   unhandled: boolean;
   turnSeq: number;
   finishSeq: number;
+  boardReceiptSeq?: number;
+  replyTurnSeq?: number;
+  replyFinishSeq?: number;
+  replyText?: string;
+  replyHistory?: Array<{ role: string; text: string }>;
+  replyHistoryValid?: boolean;
+  historyStartsEmpty?: boolean;
+  sentText?: string;
   startedAt?: number;
   finishedAt?: number;
   acknowledgedAt?: number;
@@ -444,56 +453,6 @@ function resolveEffectiveModel(
   };
 }
 
-function formatNotification(
-  id: string,
-  status: string,
-  task: TrackedTask | undefined,
-  errorText: string | undefined,
-  replyText: string | undefined,
-  receiptRecorded = false,
-): string {
-  const lines = [
-    '[Perch async update]',
-    `Session: ${taskLabel(id, task)}${task?.turnSeq ? ` (turn #${task.turnSeq})` : ''}`,
-    `Status: ${status}${errorText ? ` — ${errorText}` : ''}`,
-  ];
-  if (task?.thinkingLevel) {
-    lines.push(task.requestedModel && task.requestedModel !== task.model
-      ? `Thinking: ${task.thinkingLevel} (requested ${task.requestedModel})`
-      : `Thinking: ${task.thinkingLevel}`);
-  }
-  if (task?.boardItem) {
-    lines.push(receiptRecorded
-      ? `Board item: ${task.boardItem} (receipt recorded; inspect item & acceptance criteria before submitting/approving)`
-      : `Board item: ${task.boardItem} (receipt not recorded; check current board binding before updating status)`);
-  }
-  if (replyText) {
-    const clipped = clipText(replyText, MAX_NOTIFICATION_CHARS);
-    lines.push('Latest assistant reply:', clipped.text);
-  }
-  const ref = task?.name ?? id;
-  lines.push(`Action: inspect this result, report to the user, and either reuse this worker (perch op=send id="${ref}") to preserve context or close it (perch op=close id="${ref}") when done.`);
-  return lines.join('\n');
-}
-
-function formatHeartbeat(
-  id: string,
-  task: TrackedTask | undefined,
-  elapsedMs: number,
-  heartbeatCount: number,
-  replyPreview: string | undefined,
-): string {
-  const lines = [
-    '[Perch heartbeat]',
-    `Session: ${taskLabel(id, task)}`,
-    `Status: still running (elapsed ${formatDuration(elapsedMs)}, check #${heartbeatCount})`,
-    'Action: inspect with perch op=history or op=wait(timeout=0), or close with op=close if stuck.',
-  ];
-  if (replyPreview) {
-    lines.push('Latest visible assistant output:', clipText(replyPreview, MAX_HEARTBEAT_PREVIEW_CHARS).text);
-  }
-  return lines.join('\n');
-}
 
 function formatLedger(activeTasks: TrackedTask[], now: number): string {
   const rows = activeTasks.map(task => {
@@ -643,6 +602,8 @@ export default function (pi: ExtensionAPI) {
   const admissions = new Set<Promise<void>>();
   const ownedSessions = new Set<string>();
   const tasks = new Map<string, TrackedTask>();
+  const readFingerprints = new Map<string, string>();
+  let taskIdentitySeq = 0;
   const retiredWorkers = new Map<string, RetiredWorker>();
   const boardBridge = createBoardBridge(uid);
   const ownedBoardRoots = new Set<string>();
@@ -656,6 +617,11 @@ export default function (pi: ExtensionAPI) {
   let reviewSkipNext = false;
   const warnedPromptMessages = new Set<string>();
   const watchers = new Map<string, WatcherEntry>();
+  const terminalReads = new Map<string, { turn: number; controller: AbortController; promise: Promise<{ reply?: string; history?: Array<{ role: string; text: string }> }> }>();
+  const pendingEvents = new Map<string, { epoch: number; turnSeq: number; finishSeq: number; content: string; details: Record<string, unknown> }>();
+  let notificationTimer: NodeJS.Timeout | undefined;
+  let mainContinuing = false;
+  let mainAborted = false;
   const inFlightSends = new Map<string, number>();
   const workerOperations = new Set<WorkerOperation>();
   const closingWorkers = new Set<string>();
@@ -996,11 +962,13 @@ export default function (pi: ExtensionAPI) {
           return { ...receipt, accepted: true, notify: watchers.get(id)?.notify === true };
         }
         const prevTurn = tasks.get(id)?.turnSeq ?? 0;
+        pendingEvents.delete(id);
         ensureTask(id, {
           ...(options.name ? { name: options.name } : {}),
           state: 'running',
           unhandled: false,
           turnSeq: prevTurn + 1,
+          sentText: message,
           startedAt: Date.now(),
           finishedAt: undefined,
           acknowledgedAt: undefined,
@@ -1033,12 +1001,15 @@ export default function (pi: ExtensionAPI) {
               warning: 'Steer delivery is unknown; the worker is running. Do not resend.',
             };
           }
-          const prevTurn = tasks.get(id)?.turnSeq ?? 0;
+          const prevTurn = currentTask?.turnSeq ?? 0;
+          // 投递未知不能确认旧结果已消费；新 watcher 仍可在确定终态后覆盖它。
+          const preservePending = pendingEvents.has(id) || currentTask?.unhandled === true;
           ensureTask(id, {
             ...(options.name ? { name: options.name } : {}),
             state: 'running',
-            unhandled: false,
-            turnSeq: prevTurn + 1,
+            unhandled: preservePending && currentTask?.unhandled === true,
+            turnSeq: preservePending ? prevTurn : prevTurn + 1,
+            sentText: message,
             startedAt: Date.now(),
             finishedAt: undefined,
             acknowledgedAt: undefined,
@@ -1140,6 +1111,7 @@ export default function (pi: ExtensionAPI) {
     let task = tasks.get(id);
     if (!task) {
       task = {
+        identitySeq: ++taskIdentitySeq,
         id,
         provider: id.includes(':') ? id.split(':', 1)[0] : undefined,
         state: 'idle',
@@ -1183,19 +1155,93 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
-  async function readLatestAssistantReply(id: string, signal: AbortSignal, timeoutMs: number): Promise<string | undefined> {
+  // 主会话空闲后一次投递当前代际仍未消费的完成提醒。
+  function scheduleWorkerNotifications(ctx: ExtensionContext | undefined) {
+    if (!ctx || mainAborted || mainContinuing) return;
+    clearTimeout(notificationTimer);
+    const epoch = sessionEpoch;
+    notificationTimer = setTimeout(() => {
+      notificationTimer = undefined;
+      if (stopping || epoch !== sessionEpoch || !current || current.sessionManager.getSessionId() !== ctx.sessionManager.getSessionId() || mainAborted || mainContinuing || !ctx.isIdle() || ctx.hasPendingMessages()) return;
+      const events = [...pendingEvents.entries()].filter(([id, event]) => {
+        const task = tasks.get(id);
+        return event.epoch === epoch && task?.turnSeq === event.turnSeq && task.finishSeq === event.finishSeq;
+      });
+      if (!events.length) return;
+      for (const [id] of events) pendingEvents.delete(id);
+      pushAgentEvent('perch-worker-event', events.map(([, event]) => event.content).join('\n'), {
+        workers: events.map(([, event]) => event.details),
+      });
+    }, 0);
+    notificationTimer.unref?.();
+  }
+
+  // 1. 完整历史用于证明轮次边界；2. 不完整时仍读取正文，但不据此确认历史已消费。
+  function readTerminalHistory(id: string, turn: number) {
+    const existing = terminalReads.get(id);
+    if (existing?.turn === turn) return existing.promise;
+    const controller = new AbortController();
+    const promise = (async () => {
+      let result: CliRunResult | undefined;
+      try {
+        result = await runPerchCli(['history', id, '--all', '--json'], { signal: controller.signal, timeoutMs: 5000 });
+      } catch (error) {
+        if (controller.signal.aborted) throw error;
+      }
+      const complete = result?.code === 0;
+      if (!complete) result = await runPerchCli(['history', id, '--limit', '4', '--json'], { signal: controller.signal, timeoutMs: 5000 });
+      if (!result || result.code !== 0) return {};
+      const parsed = parseJson(result.stdout);
+      if (!Array.isArray(parsed) || !parsed.every(entry => entry && typeof entry.role === 'string' && typeof entry.text === 'string')) return {};
+      const lastUser = parsed.findLastIndex(entry => entry.role === 'user');
+      const lastAssistant = parsed.findLastIndex(entry => entry.role === 'assistant');
+      const reply = lastAssistant > lastUser ? parsed[lastAssistant].text.trim() || undefined : undefined;
+      return { reply, ...(complete ? { history: parsed } : {}) };
+    })().catch(() => ({}));
+    terminalReads.set(id, { turn, controller, promise });
+    void promise.finally(() => { if (terminalReads.get(id)?.promise === promise) terminalReads.delete(id); });
+    return promise;
+  }
+  // 角色评审沿用有限历史读取，并随评审取消信号退出。
+  async function readLatestAssistantReply(id: string, signal: AbortSignal, timeoutMs: number) {
     try {
-      const historyResult = await runPerchCli(['history', id, '--limit', '4', '--json'], { signal, timeoutMs });
-      if (historyResult.code !== 0) return undefined;
-      const messages = parseJson(historyResult.stdout);
+      const result = await runPerchCli(['history', id, '--limit', '4', '--json'], { signal, timeoutMs });
+      if (result.code !== 0) return undefined;
+      const messages = parseJson(result.stdout);
       if (!Array.isArray(messages)) return undefined;
-      const lastAssistant = [...messages].reverse().find(
-        entry => entry && typeof entry === 'object' && (entry as { role?: string }).role === 'assistant' && typeof (entry as { text?: string }).text === 'string',
-      ) as { text: string } | undefined;
-      return lastAssistant?.text.trim() || undefined;
+      const last = messages.findLast(entry => entry && entry.role === 'assistant' && typeof entry.text === 'string');
+      return last?.text.trim() || undefined;
     } catch {
       return undefined;
     }
+  }
+
+
+  // 相同轮次的 wait 与 watcher 使用同一回执键；无法读取正文时不写占位回执。
+  function recordTerminal(id: string, task: TrackedTask, turn: number, status: string, error: string | undefined, data: { reply?: string; history?: Array<{ role: string; text: string }> }) {
+    if (task.replyFinishSeq !== task.finishSeq && data.history && data.reply) {
+      const previous = task.replyHistory;
+      const lastUser = data.history.findLast(entry => entry.role === 'user');
+      const matchesPrompt = task.sentText === undefined || lastUser?.text === task.sentText;
+      const valid = matchesPrompt && (task.replyFinishSeq === undefined ? turn === 1 && task.historyStartsEmpty === true : task.replyHistoryValid === true && !!previous
+        && data.history.length > previous.length && previous.every((entry, index) => entry.role === data.history![index]?.role && entry.text === data.history![index]?.text));
+      if (valid) {
+        task.replyTurnSeq = turn;
+        task.replyFinishSeq = task.finishSeq;
+        task.replyHistoryValid = true;
+        task.replyHistory = data.history;
+        task.replyText = data.reply;
+      }
+    }
+    let recorded = task.boardReceiptSeq === task.finishSeq;
+    const body = error ? `Worker ${status}: ${error}` : data.reply;
+    if (!recorded && body && task.boardRoot && task.boardItem) {
+      try {
+        recorded = recordPerchWorkerReceipt(task.boardRoot, id, `perch:${task.finishSeq}`, body);
+        if (recorded) task.boardReceiptSeq = task.finishSeq;
+      } catch {}
+    }
+    return recorded;
   }
 
   // 查询单个 worker 的实时运行状态与 thinkingLevel，用于 interrupted 硬保护与 close 运行态守卫。
@@ -1233,20 +1279,14 @@ export default function (pi: ExtensionAPI) {
     receiptRecorded = false,
     queueFailure?: { queuedNotDelivered: number; reason?: string },
   ) {
-    const content = formatNotification(id, status, task, errorText, replyText, receiptRecorded);
-    pushAgentEvent('perch-worker-event', content, {
-      id,
-      status,
-      ...(task?.name ? { name: task.name } : {}),
-      ...(task?.role ? { role: task.role } : {}),
-      ...(task?.provider ? { provider: task.provider } : {}),
-      ...(task?.model ? { model: task.model } : {}),
-      ...(task?.requestedModel ? { requestedModel: task.requestedModel } : {}),
-      ...(task?.thinkingLevel ? { thinkingLevel: task.thinkingLevel } : {}),
-      ...(task?.boardItem ? { boardItem: task.boardItem } : {}),
-      ...(errorText ? { error: errorText } : {}),
-      ...queueFailure,
+    if (!task) return;
+    const summary = (errorText || replyText || '').replace(/\s+/g, ' ').slice(0, 160);
+    const content = `- ${taskLabel(id, task)} (turn #${task.turnSeq}): ${status}${task.boardItem ? ` [board:${task.boardItem}]` : ''}${summary ? ` — ${summary}` : ''}. Read with perch op=history id="${id}".`;
+    pendingEvents.set(id, {
+      epoch: sessionEpoch, turnSeq: task.turnSeq, finishSeq: task.finishSeq, content,
+      details: { id, status, ...(task.name ? { name: task.name } : {}), ...(task.boardItem ? { boardItem: task.boardItem } : {}), ...(task.model ? { model: task.model } : {}), ...(task.requestedModel ? { requestedModel: task.requestedModel } : {}), ...(task.thinkingLevel ? { thinkingLevel: task.thinkingLevel } : {}), receiptRecorded, ...queueFailure },
     });
+    scheduleWorkerNotifications(current);
   }
 
   function startWatcher(id: string, heartbeatMs: number, notify = true) {
@@ -1258,35 +1298,12 @@ export default function (pi: ExtensionAPI) {
     const expectedFinishSeq = tasks.get(id)?.finishSeq;
     const entry: WatcherEntry = { controller, generation, notify };
     if (notify && heartbeatMs > 0) {
-      let ticking = false;
       entry.timer = setInterval(() => {
-        if (ticking || stopping || controller.signal.aborted || epoch !== sessionEpoch) return;
-        const currentEntry = watchers.get(id);
-        if (!currentEntry || currentEntry.generation !== generation) return;
+        if (stopping || controller.signal.aborted || epoch !== sessionEpoch) return;
         const task = tasks.get(id);
-        if (!task || task.state !== 'running' || task.turnSeq !== expectedTurnSeq) return;
-        ticking = true;
-        void (async () => {
-          try {
-            const preview = await readLatestAssistantReply(id, controller.signal, 3000);
-            if (stopping || controller.signal.aborted || epoch !== sessionEpoch) return;
-            if (watchers.get(id)?.generation !== generation || task.state !== 'running' || task.turnSeq !== expectedTurnSeq) return;
-            task.heartbeatCount += 1;
-            const elapsedMs = task.startedAt !== undefined ? Date.now() - task.startedAt : heartbeatMs * task.heartbeatCount;
-            const content = formatHeartbeat(id, task, elapsedMs, task.heartbeatCount, preview);
-            pushAgentEvent('perch-worker-heartbeat', content, {
-              id,
-              status: 'running',
-              heartbeatCount: task.heartbeatCount,
-              elapsedSeconds: Math.floor(elapsedMs / 1000),
-              ...(task.name ? { name: task.name } : {}),
-              ...(task.provider ? { provider: task.provider } : {}),
-              ...(task.model ? { model: task.model } : {}),
-            });
-          } finally {
-            ticking = false;
-          }
-        })();
+        if (watchers.get(id)?.generation !== generation || !task || task.state !== 'running' || task.turnSeq !== expectedTurnSeq) return;
+        task.heartbeatCount += 1;
+        updatePerchUi();
       }, heartbeatMs);
       entry.timer.unref?.();
     }
@@ -1299,6 +1316,16 @@ export default function (pi: ExtensionAPI) {
         for (;;) {
           const result = await runPerchCli(['wait', id, '--json'], { signal: controller.signal });
           if (stopping || controller.signal.aborted || epoch !== sessionEpoch) return;
+          let waitResult: { status?: string; error?: string; reason?: string } | undefined;
+          try { waitResult = parseJson(result.stdout) as typeof waitResult; } catch {}
+          if (waitResult?.status === 'timeout' && waitResult.reason === 'monitor_not_ready') {
+            if (watchers.get(id)?.generation === generation) watchers.delete(id);
+            clearInterval(entry.timer);
+            const pending = tasks.get(id);
+            if (pending && pending.turnSeq === expectedTurnSeq) pending.error = waitResult.error;
+            updatePerchUi();
+            return;
+          }
           if (!terminalReceipt(result, id)) throw new Error('Perch wait did not confirm a terminal state; inspect the worker before retrying.');
           let parsed: { status?: string; error?: string; queuedNotDelivered?: number; reason?: string } | undefined;
           try { parsed = parseJson(result.stdout) as typeof parsed; } catch {}
@@ -1328,19 +1355,19 @@ export default function (pi: ExtensionAPI) {
             : baseError;
           break;
         }
-        const replyText = notify && !queueFailure && ['completed', 'failed', 'needs_input'].includes(status)
-          ? await readLatestAssistantReply(id, controller.signal, 5000)
-          : undefined;
+        const data = notify ? await readTerminalHistory(id, expectedTurnSeq) : {};
+        const replyText = queueFailure ? undefined : data.reply;
         if (watchers.get(id)?.generation === generation) {
           if (entry.timer) clearInterval(entry.timer);
           watchers.delete(id);
         }
         if (stopping || controller.signal.aborted || epoch !== sessionEpoch) return;
         if ((tasks.get(id)?.turnSeq ?? 0) !== expectedTurnSeq) return;
-        if (tasks.get(id)?.finishSeq !== expectedFinishSeq && tasks.get(id)?.state !== 'running') return;
         if (closingWorkers.has(id)) return;
         uncertainWorkers.delete(id);
-        const task = ensureTask(id, {
+        const existing = tasks.get(id);
+        const alreadyObserved = existing?.finishSeq !== expectedFinishSeq && existing?.state !== 'running';
+        const task = alreadyObserved ? existing! : ensureTask(id, {
           state: status,
           unhandled: notify,
           finishSeq: ++finishCounter,
@@ -1348,15 +1375,10 @@ export default function (pi: ExtensionAPI) {
           acknowledgedAt: undefined,
           error: errorText,
         });
-        let receiptRecorded = false;
-        if (notify && task.boardRoot && task.boardItem) {
-          const receiptBody = replyText || (errorText ? `Worker ${status}: ${errorText}` : `Worker ${status}.`);
-          try {
-            receiptRecorded = recordPerchWorkerReceipt(task.boardRoot, id, `perch:${task.finishSeq}`, receiptBody);
-          } catch {}
-        }
+        if (alreadyObserved && notify && task.acknowledgedAt === undefined) task.unhandled = true;
+        const receiptRecorded = notify && recordTerminal(id, task, expectedTurnSeq, status, errorText, { ...data, reply: replyText });
         updatePerchUi();
-        if (notify) deliverAsyncNotification(id, status, task, errorText, replyText, receiptRecorded, queueFailure);
+        if (notify && !alreadyObserved) deliverAsyncNotification(id, status, task, errorText, replyText, receiptRecorded, queueFailure);
       } catch (error) {
         if (watchers.get(id)?.generation === generation) {
           if (entry.timer) clearInterval(entry.timer);
@@ -1857,6 +1879,7 @@ export default function (pi: ExtensionAPI) {
         const closedTask = tasks.get(target);
         cancelWatcher(target);
         ownedSessions.delete(target);
+        pendingEvents.delete(target);
         tasks.delete(target);
         uncertainWorkers.delete(target);
         uncertainCloses.delete(target);
@@ -1899,8 +1922,14 @@ export default function (pi: ExtensionAPI) {
   function pause() { current = undefined; identity = ''; }
   async function pauseAndDrain() {
     sessionEpoch++;
+    readFingerprints.clear();
+    clearTimeout(notificationTimer);
+    notificationTimer = undefined;
+    pendingEvents.clear();
     pendingLedgerAck = undefined;
     cancelAllWatchers();
+    for (const read of terminalReads.values()) read.controller.abort();
+    terminalReads.clear();
     for (const controller of reviewControllers) controller.abort();
     reviewControllers.clear();
     pause();
@@ -2170,6 +2199,30 @@ export default function (pi: ExtensionAPI) {
       }
       return cleaned as T;
     };
+    // 只压缩已完整返回过的同一目标与代际，保留 details 供已有调用方使用。
+    function emitRead(key: unknown[], details: unknown, fingerprint: unknown, full: boolean, summary: string, display: unknown = details) {
+      const cacheKey = JSON.stringify(key);
+      const digest = createHash('sha256').update(JSON.stringify(fingerprint)).digest('hex');
+      const unchanged = !full && readFingerprints.get(cacheKey) === digest;
+      if (!readFingerprints.has(cacheKey) && readFingerprints.size >= 256) readFingerprints.delete(readFingerprints.keys().next().value!);
+      readFingerprints.set(cacheKey, digest);
+      return { content: [{ type: 'text', text: unchanged ? `No change since your last read. ${summary} Use full=true to read the full result.` : JSON.stringify(display) }], details };
+    }
+
+    // 无跟踪代际的外部会话无法证明同一身份，不对其结果去重。
+    function workerReadVersion(id: string) {
+      const task = tasks.get(id);
+      return task ? [task.identitySeq, task.turnSeq, task.finishSeq, task.state, task.replyText] : undefined;
+    }
+
+    // 运行秒数不是状态变化，不应让列表因计时而反复输出。
+    function listReadResult(rows: Array<Record<string, unknown>>, ctx: ExtensionContext, provider: string | undefined, owned: boolean, full: boolean) {
+      const versions = rows.map(row => typeof row.id === 'string' ? workerReadVersion(row.id) : undefined);
+      if (versions.some(version => !version)) return { content: [{ type: 'text', text: JSON.stringify(rows) }], details: rows };
+      const stableRows = rows.map(({ elapsedSeconds: _elapsedSeconds, ...row }) => row);
+      return emitRead(['list', sessionEpoch, ctx.sessionManager.getSessionId(), provider ?? null, owned], rows, [stableRows, versions], full, 'Worker list is unchanged.');
+    }
+
 
     anyPi.registerTool({
       name: 'board',
@@ -2177,7 +2230,7 @@ export default function (pi: ExtensionAPI) {
       approval: 'write',
       loadMode: 'essential',
       strict: false,
-      description: 'Inspect and update this root session’s shared work items and decisions.\nCommon ops & exact params:\n- snapshot: list items/decisions (optional item or decision ID for details)\n- create: title (<=80 chars), description, criteria (optional parentId)\n- edit: item, optional title/description/criteria/priority\n- assign: item, worker, role ("execute" | "review")\n- progress: item, text (set handoff=true for durable findings/blockers/next steps)\n- submit / release / cancel: item, text\n- approve / accept: item, text (main can directly approve/accept awaiting_review items atomically)\n- archive: item (optional text; archives done or cancelled items)\n- reject: item, target ("same" | "pool"), text\n- decide: title, text (optional items[]) — NOTE: decision body uses "text", NOT "decision"!\n- note_decision: decision (ID), revision, text\n- replace: decision (ID), revision, title, text (optional items[])',
+      description: 'Inspect and update this root session’s shared work items and decisions. Unchanged snapshot reads are summarized; pass full=true to read the full result again.\nCommon ops & exact params:\n- snapshot: list items/decisions (optional item or decision ID for details)\n- create: title (<=80 chars), description, criteria (optional parentId)\n- edit: item, optional title/description/criteria/priority\n- assign: item, worker, role ("execute" | "review")\n- progress: item, text (set handoff=true for durable findings/blockers/next steps)\n- submit / release / cancel: item, text\n- approve / accept: item, text (main can directly approve/accept awaiting_review items atomically)\n- archive: item (optional text; archives done or cancelled items)\n- reject: item, target ("same" | "pool"), text\n- decide: title, text (optional items[]) — NOTE: decision body uses "text", NOT "decision"!\n- note_decision: decision (ID), revision, text\n- replace: decision (ID), revision, title, text (optional items[])',
       parameters: type({
         op: 'string > 0',
         'item?': 'string | null',
@@ -2197,6 +2250,7 @@ export default function (pi: ExtensionAPI) {
         'handoff?': 'boolean | null',
         'task?': 'string | null',
         'phase?': 'string | null',
+        'full?': 'boolean | null',
       }),
       async execute(_id: string, rawParams: Record<string, unknown>, _signal: AbortSignal | undefined, _update: unknown, ctx: ExtensionContext) {
         const params = stripNullParams(rawParams);
@@ -2215,14 +2269,18 @@ export default function (pi: ExtensionAPI) {
               }));
           return { content: [{ type: 'text', text: JSON.stringify(result) }], details: result };
         }
-        const { task: _task, phase: _phase, ...command } = params;
+        const { task: _task, phase: _phase, full: _full, ...command } = params;
         if (params.op === 'snapshot') {
-          const result = withBoard(root, store => boardView(
-            store.snapshot(),
-            typeof params.item === 'string' ? params.item : undefined,
-            typeof params.decision === 'string' ? params.decision : undefined,
-          ));
-          return { content: [{ type: 'text', text: JSON.stringify(result) }], details: result };
+          const result = withBoard(root, store => {
+            const snapshot = store.snapshot();
+            return { snapshot, view: boardView(snapshot, typeof params.item === 'string' ? params.item : undefined, typeof params.decision === 'string' ? params.decision : undefined) };
+          })!;
+          const receiptCounts = result.snapshot.items.flatMap(item => {
+            const count = item.history.filter(entry => entry.kind === 'receipt').length;
+            return count ? [{ item: item.id, count }] : [];
+          });
+          const display = !params.item && !params.decision && receiptCounts.length ? { ...result.view, receiptCounts } : result.view;
+          return emitRead(['board', sessionEpoch, ctx.sessionManager.getSessionId(), currentAgentId(ctx), root, params.item ?? null, params.decision ?? null], result.view, result.snapshot, params.full === true, 'Board snapshot is unchanged.', display);
         }
         if (isSubAgent(ctx) && (!turn || turn.root !== root || turn.worker !== currentAgentId(ctx))) {
           throw new Error('Worker has no board assignment for this turn.');
@@ -2254,7 +2312,7 @@ export default function (pi: ExtensionAPI) {
       approval: 'exec',
       loadMode: 'essential',
       strict: false,
-      description: 'Delegate work to Perch worker agents (agy, omp, codex, claude). Common ops:\n1) start: pass role (from perch.roles) or provider, short name, and prompt (optional item+boardRole for session board).\n2) send: reuse an existing worker by short name OR session id — if the worker stopped/closed, send automatically resumes its conversation and delivers text!\n3) list: inspect owned workers (including recently stopped resumable workers).\n4) history: read a worker\'s replies by name or id.\n5) close: close a finished worker by name or id.\nAlways rely on automatic [Perch async update] notifications instead of waiting/polling loops.',
+      description: 'Delegate work to Perch worker agents (agy, omp, codex, claude). Use start to dispatch, send to reuse a worker, list to inspect workers, history to read a finished reply, and close when done. By default, active workers notify the director automatically when they finish; do not repeatedly poll history, wait, list, or board snapshot for progress. Read a completed reply or board item once when needed for a decision. Unchanged reads are summarized; use full=true to read the full result again.',
       parameters: type({
         op: "'list' | 'start' | 'send' | 'wait' | 'history' | 'resume' | 'close'",
         'role?': 'string | null',
@@ -2279,6 +2337,7 @@ export default function (pi: ExtensionAPI) {
         'timeout?': 'number | null',
         'limit?': 'number | null',
         'all?': 'boolean | null',
+        'full?': 'boolean | null',
         'force?': 'boolean | null',
       }),
       async execute(_toolCallId: string, rawParams: PerchToolParams, signal: AbortSignal | undefined, _update: unknown, ctx: ExtensionContext) {
@@ -2377,7 +2436,7 @@ export default function (pi: ExtensionAPI) {
                 cwd: retired.cwd ?? null,
               });
             }
-            return emit(rows);
+            return listReadResult(rows, ctx, params.provider, true, params.full === true);
           }
           const enriched = liveRows.map(row => {
             const id = typeof row?.id === 'string' ? row.id : '';
@@ -2392,7 +2451,7 @@ export default function (pi: ExtensionAPI) {
               ...(task?.unhandled ? { unhandled: true } : {}),
             };
           });
-          return emit(enriched);
+          return listReadResult(enriched, ctx, params.provider, false, params.full === true);
         }
         if (params.op === 'start') {
           let roleCfg: PerchRoleConfig | undefined;
@@ -2600,6 +2659,7 @@ export default function (pi: ExtensionAPI) {
                   ...(roleCfg ? { role: roleCfg.name } : {}),
                   provider,
                   mode: 'native',
+                  historyStartsEmpty: true,
                   ...(resolvedNativeModel.model ? { model: resolvedNativeModel.model } : {}),
                   ...(resolvedNativeModel.requestedModel ? { requestedModel: resolvedNativeModel.requestedModel } : {}),
                   ...(resolvedNativeModel.thinkingLevel ? { thinkingLevel: resolvedNativeModel.thinkingLevel } : {}),
@@ -2721,6 +2781,7 @@ export default function (pi: ExtensionAPI) {
               ...(roleCfg ? { role: roleCfg.name } : {}),
               provider,
               mode: 'managed',
+              historyStartsEmpty: true,
               ...(resolvedManagedModel.model ? { model: resolvedManagedModel.model } : {}),
               ...(resolvedManagedModel.requestedModel ? { requestedModel: resolvedManagedModel.requestedModel } : {}),
               ...(resolvedManagedModel.thinkingLevel ? { thinkingLevel: resolvedManagedModel.thinkingLevel } : {}),
@@ -2863,12 +2924,12 @@ export default function (pi: ExtensionAPI) {
           const observedTurn = observedTask?.turnSeq;
           const observedFinish = observedTask?.finishSeq;
           const result = await runPerchCli(args, { signal });
-          let parsed: { status?: string; error?: string } | undefined;
-          try { parsed = parseJson(result.stdout) as { status?: string; error?: string } | undefined; } catch {}
+          let parsed: { status?: string; error?: string; queuedNotDelivered?: number; reason?: string } | undefined;
+          try { parsed = parseJson(result.stdout) as typeof parsed; } catch {}
           if (parsed && typeof parsed === 'object') {
-            if (forceNonBlocking && parsed.status === 'timeout') {
+            if (forceNonBlocking && parsed.status === 'timeout' && parsed.reason !== 'monitor_not_ready') {
               const hasWatcher = watchers.get(targetId)?.notify === true;
-              return emit({
+              const details = {
                 id: targetId,
                 ...(resolved.task?.name ? { name: resolved.task.name } : {}),
                 status: 'running',
@@ -2877,19 +2938,33 @@ export default function (pi: ExtensionAPI) {
                 note: hasWatcher
                   ? 'Worker is still running. End your turn and wait for the automatic [Perch async update].'
                   : 'Worker is still running (no async watcher attached; check later with perch op=list or op=history).',
-              });
+              };
+              const version = workerReadVersion(targetId);
+              return version ? emitRead(['wait', epoch, ctx.sessionManager.getSessionId(), targetId, effectiveTimeout ?? null], details, [version, details], params.full === true, `Worker ${targetId}: running.`) : emit(details);
             }
             const task = tasks.get(targetId);
             if (!stopping && epoch === sessionEpoch && task && task === observedTask && task.turnSeq === observedTurn
-                && task.finishSeq === observedFinish && !closingWorkers.has(targetId) && terminalReceipt(result, targetId)) {
-              task.state = parsed.status as TaskState;
-              task.finishSeq = ++finishCounter;
-              task.finishedAt = Date.now();
+                && !closingWorkers.has(targetId) && terminalReceipt(result, targetId)) {
+              if (task.finishSeq === observedFinish && (task.state === 'running' || task.state === 'idle')) {
+                task.state = parsed.status as TaskState;
+                task.finishSeq = ++finishCounter;
+                task.finishedAt = Date.now();
+              }
               uncertainWorkers.delete(targetId);
               if (typeof parsed.error === 'string') task.error = parsed.error;
+              pendingEvents.delete(targetId);
+              const finishSeq = task.finishSeq;
+              const queueError = Number.isSafeInteger(parsed.queuedNotDelivered) && parsed.queuedNotDelivered! > 0
+                ? `${parsed.error ? `${parsed.error}; ` : ''}${parsed.queuedNotDelivered} queued follow-up(s) not delivered; do not resend automatically${parsed.reason ? ` (${parsed.reason})` : ''}`
+                : parsed.error;
+              const terminalData = await readTerminalHistory(targetId, task.turnSeq);
+              if (!stopping && epoch === sessionEpoch && tasks.get(targetId) === task && task.turnSeq === observedTurn && task.finishSeq === finishSeq) {
+                recordTerminal(targetId, task, task.turnSeq, parsed.status ?? 'completed', queueError, { ...terminalData, reply: queueError ? undefined : terminalData.reply });
+              }
               updatePerchUi(ctx);
             }
-            return emit(parsed);
+            const version = workerReadVersion(targetId);
+            return version ? emitRead(['wait', epoch, ctx.sessionManager.getSessionId(), targetId, effectiveTimeout ?? null], parsed, [version, parsed], params.full === true, `Worker ${targetId}: ${parsed.status ?? 'unknown'}.`) : emit(parsed);
           }
           throw new Error(cliErrorMessage(result, 'perch wait failed'));
         }
@@ -2900,16 +2975,38 @@ export default function (pi: ExtensionAPI) {
             if (!Number.isSafeInteger(params.limit) || params.limit <= 0) throw new Error('limit must be a positive integer');
             args.push('--limit', String(params.limit));
           }
+          const observedTask = tasks.get(targetId);
+          const observedTurn = observedTask?.turnSeq;
+          const observedFinish = observedTask?.finishSeq;
+          const observedState = observedTask?.state;
+          const observedHistory = observedTask && observedTurn !== undefined && observedTask.replyTurnSeq === observedTurn && observedTask.replyFinishSeq === observedFinish && observedTask.replyHistoryValid ? observedTask.replyHistory : undefined;
           const result = await runPerchCli(args, { signal, timeoutMs: 15000 });
           if (result.code !== 0) throw new Error(cliErrorMessage(result, 'perch history failed'));
           if (stopping || epoch !== sessionEpoch) throw new Error('Perch session changed; history receipt ignored.');
+          const messages = parseJson(result.stdout);
           const task = tasks.get(targetId);
-          if (task && task.state !== 'running') {
-            if (task.unhandled) task.acknowledgedAt = Date.now();
+          // 返回窗口必须是已确认快照的唯一尾部，重复文本无法证明归属时保留提醒。
+          let coversTurn = false;
+          if (observedHistory && Array.isArray(messages) && messages.length > 0 && messages.length <= observedHistory.length) {
+            const start = observedHistory.length - messages.length;
+            for (let offset = 0; offset <= start; offset++) {
+              if (messages.every((entry, index) => entry?.role === observedHistory[offset + index]?.role && entry?.text === observedHistory[offset + index]?.text)) {
+                coversTurn = offset === start;
+                break;
+              }
+            }
+          }
+          if (task && task === observedTask && observedState !== 'running' && task.turnSeq === observedTurn && task.finishSeq === observedFinish && task.replyHistory === observedHistory && coversTurn) {
+            task.acknowledgedAt = Date.now();
             task.unhandled = false;
+            pendingEvents.delete(targetId);
           }
           updatePerchUi(ctx);
-          return emit(parseJson(result.stdout) ?? []);
+          // 回包跨越轮次、完成代际或状态时，不用旧内容命中或写入新代际缓存。
+          const version = task && task === observedTask && task.turnSeq === observedTurn && task.finishSeq === observedFinish && task.state === observedState
+            ? workerReadVersion(targetId) : undefined;
+          const details = messages ?? [];
+          return version ? emitRead(['history', epoch, ctx.sessionManager.getSessionId(), targetId, params.all === true, params.limit ?? null], details, [version, details], params.full === true, `Worker ${targetId}: ${task?.state ?? 'unknown'}, turn ${task?.turnSeq ?? 0}.`) : emit(details);
         }
         if (params.op === 'resume') {
           const ref = resolved.retired ?? resolved.task;
@@ -2952,6 +3049,16 @@ export default function (pi: ExtensionAPI) {
               acknowledgedAt: undefined,
             });
             updatePerchUi(ctx);
+          }
+          const message = params.text ?? params.prompt;
+          if (resumed?.id && message?.trim()) {
+            const delivered = await deliverPrompt(resumed.id, message, {
+              operation, monitor: maxConcurrent > 0, signal,
+              notify: params.notify !== false,
+              heartbeatMs: resolveHeartbeatMs(params.heartbeatSeconds, config, perchModeEnabled),
+              name: sanitizeName(params.name) ?? ref?.name,
+            });
+            return emit({ ...resumed, ...delivered });
           }
           return emit(resumed);
         }
@@ -3066,6 +3173,7 @@ export default function (pi: ExtensionAPI) {
     if (isManagedWorker || isSubAgent(ctx)) return;
     const msg = (event as { message?: { role?: string; stopReason?: string; content?: unknown } })?.message;
     if (msg?.role !== 'assistant') return;
+    mainAborted = msg.stopReason === 'aborted' || msg.stopReason === 'error';
 
     const replyText = assistantText(msg.content).trim();
     if (replyText) lastAssistantText = replyText;
@@ -3082,6 +3190,7 @@ export default function (pi: ExtensionAPI) {
           const task = tasks.get(id);
           if (task && task.finishSeq === seq && task.state !== 'running') {
             if (task.unhandled) task.acknowledgedAt = ackAt;
+            if (pendingEvents.get(id)?.finishSeq === seq) pendingEvents.delete(id);
             task.unhandled = false;
           }
         }
@@ -3104,8 +3213,11 @@ export default function (pi: ExtensionAPI) {
     }
   });
 
-  pi.on('agent_start', () => {
+  pi.on('agent_start', (_event, ctx) => {
     pendingSendUntil = 0;
+    if (isManagedWorker || isSubAgent(ctx)) return;
+    mainAborted = false;
+    mainContinuing = false;
   });
 
   pi.on('agent_end', async (event, ctx) => {
@@ -3118,6 +3230,8 @@ export default function (pi: ExtensionAPI) {
       return;
     }
     if (isManagedWorker) return;
+    mainContinuing = 'willContinue' in event && event.willContinue === true;
+    if (!mainContinuing) scheduleWorkerNotifications(ctx);
 
     if (!(event as { willContinue?: boolean })?.willContinue && lastAssistantText) {
       const finalReply = lastAssistantText;

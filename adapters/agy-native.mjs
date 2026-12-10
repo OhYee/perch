@@ -1151,18 +1151,23 @@ export function createNativeAdapter({
     // 2. lookupNative 返回 undefined 时核实进程代际与收据，避免并发 hook 刷新导致误报 interrupted。
     async waitNative(session, timeoutMs = null) {
       if (timeoutMs !== null && (!Number.isSafeInteger(timeoutMs) || timeoutMs < 0)) throw new Error('Invalid wait timeout');
-      if (session?._agy !== 'native' || session._nativeSource !== 'hook') throw new Error(nativeIdentityUnavailable);
+      if (session?._agy !== 'native' || !['hook', 'launch'].includes(session._nativeSource)) throw new Error(nativeIdentityUnavailable);
       const parsed = nativeId.exec(session.id);
       const pid = pidFrom(parsed);
       const expectedGen = parsed?.[2];
       const expectedConv = parsed?.[3];
-      const deadline = timeoutMs === null ? Infinity : performance.now() + timeoutMs;
+      let deadline = performance.now() + (timeoutMs ?? (session._nativeSource === 'launch' ? 40000 : Infinity));
+      let awaitingHook = session._nativeSource === 'launch';
       let missingReceiptPolls = 0;
       for (;;) {
         const current = await lookupNative(session.id);
         if (current) {
           missingReceiptPolls = 0;
-          if (current.status === 'idle') return { status: 'completed' };
+          if (awaitingHook && current._nativeSource === 'hook') {
+            awaitingHook = false;
+            if (timeoutMs === null) deadline = Infinity;
+          }
+          if (!awaitingHook && current.status === 'idle') return { status: 'completed' };
           if (current.status === 'blocked') return { status: 'needs_input' };
           if (current.status === 'failed') return { status: 'failed' };
         } else {
@@ -1179,7 +1184,7 @@ export function createNativeAdapter({
             : new Set();
           if (matchingIds.has(session.id) || (report && ownsReport(report, row) && report.conversation === expectedConv)) {
             missingReceiptPolls = 0;
-          } else {
+          } else if (!awaitingHook) {
             missingReceiptPolls += 1;
             // 收据可能正处于原子替换中；连续多次未匹配才确认对话切换或撤销。
             if (missingReceiptPolls >= 5) {
@@ -1187,7 +1192,9 @@ export function createNativeAdapter({
             }
           }
         }
-        if (performance.now() >= deadline) return { status: 'timeout' };
+        if (performance.now() >= deadline) return awaitingHook
+          ? { status: 'timeout', reason: 'monitor_not_ready', error: 'AGY monitoring is not ready; inspect the existing session before retrying' }
+          : { status: 'timeout' };
         await delay(Math.min(150, Math.max(0, deadline - performance.now())));
       }
     },

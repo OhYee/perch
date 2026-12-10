@@ -224,6 +224,28 @@ test('AGY registers only the pane process perch opened and send reaches it witho
   assert.deepEqual(f.sent.at(-1), { pid: firstPid, mode: 'text', text: '你好 世界', enter: true, lang: 'en' });
 });
 
+test('AGY waits for the hook to take over the launched session', async t => {
+  const f = await fixture(t, { async paneForegroundPid() { return firstPid; } });
+  f.rows.set(firstPid, f.proc(firstPid));
+  await mkdir(f.receipts, { recursive: true, mode: 0o700 });
+  const token = uuids[2];
+  await writeFile(join(f.receipts, `pane-${token}.json`), JSON.stringify({
+    version: 1, token, backend: 'tern', pane: 'block-7', createdAt: Date.now(),
+  }), { mode: 0o600 });
+  const [launched] = await f.api.listNative();
+  assert.equal(launched._nativeSource, 'launch');
+  const notReady = await f.api.waitNative(launched, 0);
+  assert.equal(notReady.status, 'timeout');
+  assert.match(notReady.error, /monitoring is not ready/i);
+  assert.equal(notReady.reason, 'monitor_not_ready');
+  const waiting = f.api.waitNative(launched, 2000);
+  await sleep(50);
+  await f.publishHook(firstPid, hookPayload(f, uuids[0], 'Stop'));
+  assert.deepEqual(await waiting, { status: 'completed' });
+  f.rows.delete(firstPid);
+  assert.deepEqual(await f.api.waitNative(launched, 0), { status: 'interrupted', error: 'Antigravity CLI stopped unexpectedly' });
+});
+
 
 test('AGY targeted clue lookup does not infer a conversation from a PID and drops exited processes', async t => {
   const f = await fixture(t);

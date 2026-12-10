@@ -166,6 +166,7 @@ test('E2E managed AGY flow: omp-extension -> real cli -> real agy-acp-bridge -> 
     sendMessage: (message, options) => { sentMessages.push({ message, options }); },
     sendUserMessage: async () => {},
   });
+  await handlers.get('session_start')({}, ctx);
 
   const perch = tools.get('perch');
   assert.ok(perch, 'perch tool must be registered');
@@ -189,7 +190,7 @@ test('E2E managed AGY flow: omp-extension -> real cli -> real agy-acp-bridge -> 
 
   await until(() => sentMessages.length === 1);
   assert.match(sentMessages[0].message.content, /MOCK_MODEL_ACP_TURN_1:First turn prompt/);
-  assert.match(sentMessages[0].message.content, /Action:/);
+  assert.match(sentMessages[0].message.content, /perch op=history/);
 
   // Turn 2: slow ack (> PERCH_AGY_ADMISSION_MS=700ms) triggers deliveryUnknown,
   // omp-extension probes running state and still delivers completion notification.

@@ -91,6 +91,7 @@ async function harness(t, scenario) {
     getSessionName: () => 'test', getActiveTools: () => [], setActiveTools: async () => {},
     sendMessage: message => messages.push(message), sendUserMessage: async () => {},
   });
+  await handlers.get('session_start')({}, ctx);
   t.after(async () => {
     await handlers.get('session_shutdown')?.({}, ctx).catch(() => {});
     for (const [key, value] of Object.entries(previous)) {
@@ -143,9 +144,9 @@ test('queued AGY rejection reports the unadmitted count without attributing prev
   await until(async () => (await h.calls()).filter(call => call.args[0] === 'wait').length === 2);
   await writeFile(h.release, 'release');
   const message = await until(() => h.messages.find(entry => entry.customType === 'perch-worker-event'));
-  assert.equal(message.details.status, 'failed');
-  assert.equal(message.details.queuedNotDelivered, 2);
-  assert.equal(message.details.reason, 'auth');
+  assert.equal(message.details.workers[0].status, 'failed');
+  assert.equal(message.details.workers[0].queuedNotDelivered, 2);
+  assert.equal(message.details.workers[0].reason, 'auth');
   assert.match(message.content, /2.*not delivered/i);
   assert.doesNotMatch(message.content, /PREVIOUS TURN REPLY/);
   const store = new BoardStore(boardPath(h.sessionFile));

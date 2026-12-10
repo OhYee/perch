@@ -71,7 +71,12 @@ process.stdin.on('end', () => {
     return;
   }
   if (cmd === 'wait') {
-    console.log(JSON.stringify({ id: args[1], status: 'completed' }));
+    const finish = () => console.log(JSON.stringify({ id: args[1], status: 'completed' }));
+    if (process.env.MOCK_WAIT_GATE && args[1] === 'agy:native-1' && !args.includes('--timeout')) {
+      const timer = setInterval(() => { if (existsSync(process.env.MOCK_WAIT_GATE)) { clearInterval(timer); finish(); } }, 10);
+      return;
+    }
+    finish();
     return;
   }
   if (cmd === 'history') {
@@ -182,6 +187,7 @@ process.exit(0);
     MOCK_PERCH_LOG: process.env.MOCK_PERCH_LOG,
     MOCK_PERCH_STATE: process.env.MOCK_PERCH_STATE,
     MOCK_TERN_LOG: process.env.MOCK_TERN_LOG,
+    MOCK_WAIT_GATE: process.env.MOCK_WAIT_GATE,
     PERCH_HEARTBEAT_MS: process.env.PERCH_HEARTBEAT_MS,
   };
   t.after(async () => {
@@ -199,6 +205,7 @@ process.exit(0);
   process.env.MOCK_PERCH_LOG = perchLog;
   process.env.MOCK_PERCH_STATE = perchState;
   process.env.MOCK_TERN_LOG = ternLog;
+  process.env.MOCK_WAIT_GATE = join(root, 'release-watcher');
   delete process.env.PERCH_HEARTBEAT_MS;
 
   const handlers = new Map();
@@ -300,6 +307,9 @@ process.exit(0);
   }, undefined, undefined, ctx);
   assert.equal(w2.details.provider, 'omp');
   assert.equal(w2.details.role, 'complex-dev');
+  const firstWait = await perch.execute('wait-first', { op: 'wait', id: w1.details.id, timeout: 0 }, undefined, undefined, ctx);
+  assert.equal(firstWait.details.status, 'completed');
+  await writeFile(process.env.MOCK_WAIT_GATE, 'go');
 
   // Verify worker 1 & 2 calls: role expansion, workerPromptPrefix, and --split down --target 701 on worker 2
   const perchCalls = (await readFile(perchLog, 'utf8')).trim().split('\n').map(JSON.parse);
@@ -314,14 +324,17 @@ process.exit(0);
   assert.ok(sendW2 && sendW2.stdin.includes('[Worker] Do not recurse.'));
 
   // Wait for async completions & verify board receipts were recorded automatically
-  await until(() => sentMessages.length >= 2);
-  assert.match(sentMessages[0].message.content, /Board item:/);
-
   const store = new BoardStore(boardPath(sessionFile));
   t.after(() => store.close());
+  await until(() => store.snapshot().items.filter(item => item.history.some(h => h.kind === 'receipt')).length === 2);
+  const secondWait = await perch.execute('wait-after-watcher', { op: 'wait', id: w2.details.id, timeout: 0 }, undefined, undefined, ctx);
+  assert.equal(secondWait.details.status, 'completed');
+  assert.ok(store.snapshot().items.every(item => item.history.filter(h => h.kind === 'receipt').length === 1));
+  await until(() => sentMessages.length >= 1);
+  assert.match(sentMessages[0].message.content, /board:/);
   const snap = store.snapshot();
   assert.equal(snap.items.length, 2);
-  assert.ok(snap.items.some(i => i.history.some(h => h.kind === 'receipt' && h.text.includes('MOCK_REPLY_FOR_'))));
+  assert.ok(snap.items.every(i => i.history.some(h => h.kind === 'receipt' && h.text.includes('MOCK_REPLY_FOR_'))));
 
   // 7. Closing native worker via perch op=close invokes tern close 701 cleanly instead of erroring
   const closedW1 = await perch.execute('c-1', { op: 'close', id: w1.details.id }, undefined, undefined, ctx);
