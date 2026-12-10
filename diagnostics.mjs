@@ -95,6 +95,7 @@ const chinese = new Map(Object.entries({
   'AGY native session identity is unavailable; the current conversation could not be verified': '无法确认 agy 原生会话身份：无法验证当前对话',
   'AGY native sessions are report-only; use the original terminal': 'agy 原生会话只报告身份；请在原终端交互',
   'AGY native history is unavailable: the current transcript could not be verified': '无法读取 agy 原生会话历史：无法验证当前会话记录',
+  'AGY monitoring is not ready; inspect the existing session before retrying': 'AGY 监控尚未就绪；重试前请检查已有会话',
   'AGY status line callback refused: expected the fixed command in a live native TUI': 'agy 状态行回调已拒绝：需要由活动的原生 TUI 执行固定命令',
   'AGY hook callback refused: expected a hook invoked by a live native TUI': 'agy hook 回调已拒绝：需要由活动的原生 TUI 调用',
   'AGY status line callback refused: private report storage unavailable': 'agy 状态行回调已拒绝：私有报告目录不可用',

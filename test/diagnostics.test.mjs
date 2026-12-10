@@ -20,6 +20,7 @@ test('diagnostics non-Claude known adapter reasons and errors', () => {
     ['Codex app-server is not running', 'Codex app-server 未运行'],
     ['Codex app-server connection failed; delivery may be unknown', 'Codex app-server 连接失败；投递状态可能未知'],
     ['Codex app-server rejected the request', 'Codex app-server 拒绝了请求'],
+    ['AGY monitoring is not ready; inspect the existing session before retrying', 'AGY 监控尚未就绪；重试前请检查已有会话'],
     ['Invalid request', '无效的请求'],
     ['Request rejected', '请求被拒绝'],
     ['Reconnect the local Perch bridge after a cancelled session transition', '会话切换取消后重新连接本地 Perch 桥接'],

@@ -869,7 +869,7 @@ async function run([command, ...args]) {
     throw Error(tr('--steer is currently supported only for OMP and managed AGY', '--steer 目前仅支持 OMP 和托管 AGY'));
   }
   const capability = command === 'view' ? 'history' : command;
-  if (command !== 'input' && !session[capability]) {
+  if (command !== 'input' && !session[capability] && !(command === 'wait' && session._agy === 'native' && session._nativeSource === 'launch')) {
     const reason = session[`${capability}Reason`] ? diagnostic(session[`${capability}Reason`]) : tr('no supported interface', '没有受支持的接口');
     const action = {send:'发送', history:'历史', wait:'等待', close:'关闭'}[capability];
     throw Error(tr(`${capability} unavailable: ${reason}`, `${action}不可用：${reason}`));
@@ -928,7 +928,8 @@ async function run([command, ...args]) {
       ...(result.deliveryUnknown === true ? { deliveryUnknown: true } : {}),
       ...(queued !== null ? { queuedNotDelivered: queued } : {}), ...(reason ? { reason } : {}) };
     if (values.json) return json(output);
-    const message = `${label(result.status)}${result.error ? `: ${multiline(diagnostic(result.error))}` : ''}${queued !== null ? tr(`; ${queued} queued follow-up(s) not delivered; do not resend automatically`, `；${queued} 条排队消息未投递，请勿自动重发`) : ''}${reason ? ` (${reason})` : ''}`;
+    const reasonText = reason === 'monitor_not_ready' ? '' : reason ? ` (${reason})` : '';
+    const message = `${label(result.status)}${result.error ? `: ${multiline(diagnostic(result.error))}` : ''}${queued !== null ? tr(`; ${queued} queued follow-up(s) not delivered; do not resend automatically`, `；${queued} 条排队消息未投递，请勿自动重发`) : ''}${reasonText}`;
     if (result.status === 'completed') console.log(style(message, 32));
     else console.error(style(message, 31, process.stderr));
     return;

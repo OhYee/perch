@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import extension from '../omp-extension.ts';
+import { BoardStore } from '../board/store.ts';
+import { boardPath } from '../board/runtime.ts';
 
 async function until(check, timeoutMs = 3000) {
   const deadline = Date.now() + timeoutMs;
@@ -104,8 +106,11 @@ process.stdin.on('data', chunk => chunks.push(chunk));
 process.stdin.on('end', () => {
   const cmd = args[0];
   const plan = JSON.parse(fs.readFileSync(path.join(dir, 'plan.json'), 'utf8'));
-  const spec = plan[cmd + (cmd === 'wait' && args.includes('--timeout') ? ':probe' : '')] || {};
+  const key = cmd + (cmd === 'wait' && args.includes('--timeout') ? ':probe' : cmd === 'history' && (args.includes('--all') || args.includes('--limit')) ? ':watch' : '');
+  const historyKey = cmd === 'history' && args.includes('--all') ? 'history:all' : cmd === 'history' && args.includes('--limit') ? 'history:tail' : '';
+  const spec = plan[historyKey] || plan[key] || {};
   fs.appendFileSync(path.join(dir, 'calls'), JSON.stringify({args, gate: spec.gate, text: Buffer.concat(chunks).toString()}) + '\\n');
+  if (spec.overflow) { process.stdout.write('x'.repeat(17 * 1024 * 1024)); return; }
   let reply;
   if (cmd === 'start') {
     const countPath = path.join(dir, 'count');
@@ -127,6 +132,7 @@ process.stdin.on('end', () => {
 `);
   await chmod(bin, 0o700);
   const h = createHarness(dir);
+  await h.handlers.get('session_start')({}, h.ctx);
   const pending = [];
   const call = params => {
     const promise = h.tools.get('perch').execute('race', params, undefined, undefined, h.ctx);
@@ -426,10 +432,475 @@ for (const delivery of ['steered', 'queued']) {
   }));
 }
 
+test('OMP compresses unchanged worker reads and preserves new content and turns', () => withRaceFixture(async f => {
+  f.h.ctx.isIdle = () => false;
+  const firstReply = [{ role: 'user', text: 'first' }, { role: 'assistant', text: 'same reply' }];
+  await f.plan({ wait: { gate: 'poll-turn-one' }, history: { reply: firstReply }, 'wait:probe': { code: 2, reply: { id: 'omp:race-1', status: 'timeout' } } });
+  const id = (await f.call({ op: 'start', provider: 'omp', prompt: 'first' })).details.id;
+  await f.entered('poll-turn-one');
+  const firstList = await f.call({ op: 'list', owned: true });
+  const secondList = await f.call({ op: 'list', owned: true });
+  assert.match(firstList.content[0].text, /omp:race-1/);
+  assert.match(secondList.content[0].text, /no change/i);
+  assert.deepEqual(secondList.details, firstList.details);
+  await sleep(1050);
+  const laterList = await f.call({ op: 'list', owned: true });
+  assert.ok(laterList.details[0].elapsedSeconds > firstList.details[0].elapsedSeconds);
+  assert.match(laterList.content[0].text, /no change/i);
+  assert.match((await f.call({ op: 'list', owned: true, full: true })).content[0].text, /omp:race-1/);
+  const firstHistory = await f.call({ op: 'history', id });
+  const secondHistory = await f.call({ op: 'history', id });
+  assert.match(firstHistory.content[0].text, /same reply/);
+  assert.match(secondHistory.content[0].text, /no change/i);
+  assert.match((await f.call({ op: 'history', id, full: true })).content[0].text, /same reply/);
+  assert.match((await f.call({ op: 'wait', id, timeout: 0 })).content[0].text, /timeout/);
+  assert.match((await f.call({ op: 'wait', id, timeout: 0 })).content[0].text, /no change/i);
+  assert.match((await f.call({ op: 'wait', id, timeout: 0, full: true })).content[0].text, /timeout/);
+  await f.plan({ wait: { gate: 'poll-turn-one' }, history: { reply: [...firstReply, { role: 'assistant', text: 'new output' }] }, 'wait:probe': { code: 2, reply: { id, status: 'timeout' } } });
+  assert.match((await f.call({ op: 'history', id })).content[0].text, /new output/);
+  await f.plan({ wait: { gate: 'poll-turn-one' }, history: { reply: firstReply }, 'wait:probe': { code: 2, reply: { id, status: 'timeout' } } });
+  await f.call({ op: 'history', id });
+  await f.release('poll-turn-one');
+  const changedList = await until(async () => {
+    const result = await f.call({ op: 'list', owned: true });
+    return result.details.find(row => row.id === id)?.state === 'completed' ? result : undefined;
+  });
+  assert.doesNotMatch(changedList.content[0].text, /no change/i);
+  await f.plan({ 'wait:probe': { reply: { id, status: 'completed' } }, history: { reply: firstReply }, 'history:watch': { reply: firstReply } });
+  assert.match((await f.call({ op: 'wait', id, timeout: 0 })).content[0].text, /completed/);
+  await f.plan({ wait: { gate: 'poll-turn-two' }, history: { reply: firstReply }, 'wait:probe': { code: 2, reply: { id, status: 'timeout' } } });
+  await f.call({ op: 'send', id, text: 'second' });
+  await f.entered('poll-turn-two');
+  assert.match((await f.call({ op: 'history', id })).content[0].text, /same reply/);
+  assert.doesNotMatch((await f.call({ op: 'wait', id, timeout: 0 })).content[0].text, /no change/i);
+}));
+
+test('OMP does not cache a late history reply under a newer worker turn', () => withRaceFixture(async f => {
+  const reply = [{ role: 'assistant', text: 'same reply' }];
+  await f.plan({ wait: { gate: 'old-turn' }, 'history:tail': { gate: 'old-history', reply } });
+  const id = (await f.call({ op: 'start', provider: 'omp', prompt: 'first' })).details.id;
+  await f.entered('old-turn');
+  const oldHistory = f.call({ op: 'history', id, limit: 1 });
+  await f.entered('old-history');
+  await f.plan({ wait: { gate: 'new-turn' }, 'history:tail': { reply } });
+  await f.call({ op: 'send', id, text: 'second' });
+  await f.entered('new-turn');
+  await f.release('old-history');
+  assert.match((await oldHistory).content[0].text, /same reply/);
+  assert.match((await f.call({ op: 'history', id, limit: 1 })).content[0].text, /same reply/);
+  assert.match((await f.call({ op: 'history', id, limit: 1 })).content[0].text, /no change/i);
+}));
+
+test('OMP does not cache history across a worker completion', () => withRaceFixture(async f => {
+  f.h.ctx.isIdle = () => false;
+  const reply = [{ role: 'assistant', text: 'same reply' }];
+  await f.plan({ wait: { gate: 'finish-worker' }, 'history:tail': { gate: 'finish-history', reply } });
+  const id = (await f.call({ op: 'start', provider: 'omp', prompt: 'work' })).details.id;
+  await f.entered('finish-worker');
+  const oldHistory = f.call({ op: 'history', id, limit: 1 });
+  await f.entered('finish-history');
+  await f.release('finish-worker');
+  await until(async () => (await f.state(id)) === 'completed');
+  await f.plan({ 'history:tail': { reply } });
+  await f.release('finish-history');
+  assert.match((await oldHistory).content[0].text, /same reply/);
+  assert.match((await f.call({ op: 'history', id, limit: 1 })).content[0].text, /same reply/);
+  assert.match((await f.call({ op: 'history', id, limit: 1 })).content[0].text, /no change/i);
+}));
+
+test('OMP does not cache history across replacement of a worker with the same ID', () => withRaceFixture(async f => {
+  const reply = [{ role: 'assistant', text: 'same reply' }];
+  await f.plan({ wait: { gate: 'identity-old' }, 'history:tail': { gate: 'identity-history', reply } });
+  const id = (await f.call({ op: 'start', provider: 'omp', prompt: 'first' })).details.id;
+  await f.entered('identity-old');
+  const oldHistory = f.call({ op: 'history', id, limit: 1 });
+  await f.entered('identity-history');
+  await f.call({ op: 'close', id, force: true });
+  await f.plan({ start: { reply: { id, provider: 'omp' } }, wait: { gate: 'identity-new' }, 'history:tail': { reply } });
+  await f.call({ op: 'start', provider: 'omp', prompt: 'second' });
+  await f.entered('identity-new');
+  await f.release('identity-history');
+  assert.match((await oldHistory).content[0].text, /same reply/);
+  assert.match((await f.call({ op: 'history', id, limit: 1 })).content[0].text, /same reply/);
+  assert.match((await f.call({ op: 'history', id, limit: 1 })).content[0].text, /no change/i);
+}));
+
+test('OMP board snapshot reappears when a receipt changes without an item status change', () => withRaceFixture(async f => {
+  const root = join(f.dir, 'main.jsonl');
+  f.h.ctx.sessionManager.getSessionFile = () => root;
+  const board = params => f.h.tools.get('board').execute('board', params, undefined, undefined, f.h.ctx);
+  const item = (await board({ op: 'create', title: 'poll board', criteria: 'done' })).details.item.id;
+  await f.plan({ wait: { gate: 'poll-board' } });
+  const id = (await f.call({ op: 'start', provider: 'omp', prompt: 'work', item, boardRole: 'execute' })).details.id;
+  await f.entered('poll-board');
+  const first = await board({ op: 'snapshot' });
+  const repeated = await board({ op: 'snapshot' });
+  assert.match(first.content[0].text, /poll board/);
+  assert.match(repeated.content[0].text, /no change/i);
+  assert.deepEqual(repeated.details, first.details);
+  const store = new BoardStore(boardPath(root));
+  try { store.receipt(id, 'new-receipt', 'new worker evidence'); } finally { store.close(); }
+  const changed = JSON.parse((await board({ op: 'snapshot' })).content[0].text);
+  assert.deepEqual(changed.receiptCounts, [{ item, count: 1 }]);
+  assert.match((await board({ op: 'snapshot', item })).content[0].text, /new worker evidence/);
+  assert.match((await board({ op: 'snapshot' })).content[0].text, /no change/i);
+  assert.match((await board({ op: 'snapshot', full: true })).content[0].text, /poll board/);
+  await board({ op: 'edit', item, title: 'updated board' });
+  assert.match((await board({ op: 'snapshot' })).content[0].text, /updated board/);
+}));
+
+test('OMP retains full reads for an external session without a tracked generation', () => withRaceFixture(async f => {
+  const reply = [{ role: 'assistant', text: 'external reply' }];
+  await f.plan({ history: { reply } });
+  assert.match((await f.call({ op: 'history', id: 'omp:external' })).content[0].text, /external reply/);
+  assert.match((await f.call({ op: 'history', id: 'omp:external' })).content[0].text, /external reply/);
+}));
+
+test('OMP repeated terminal wait does not duplicate or skip a board receipt', () => withRaceFixture(async f => {
+  const root = join(f.dir, 'main.jsonl');
+  f.h.ctx.sessionManager.getSessionFile = () => root;
+  const board = params => f.h.tools.get('board').execute('board', params, undefined, undefined, f.h.ctx);
+  const item = (await board({ op: 'create', title: 'wait receipt', criteria: 'done' })).details.item.id;
+  await f.plan({ wait: { gate: 'receipt-watcher' }, 'history:watch': { reply: [{ role: 'assistant', text: 'receipt body' }] } });
+  const id = (await f.call({ op: 'start', provider: 'omp', prompt: 'work', item, boardRole: 'execute' })).details.id;
+  await f.entered('receipt-watcher');
+  await f.plan({ wait: { gate: 'receipt-watcher' }, 'wait:probe': { reply: { id, status: 'completed' } }, 'history:watch': { reply: [{ role: 'assistant', text: 'receipt body' }] } });
+  assert.match((await f.call({ op: 'wait', id, timeout: 0 })).content[0].text, /completed/);
+  assert.match((await f.call({ op: 'wait', id, timeout: 0 })).content[0].text, /no change/i);
+  const store = new BoardStore(boardPath(root));
+  try {
+    const receipts = store.snapshot().items.find(row => row.id === item).history.filter(entry => entry.kind === 'receipt');
+    assert.equal(receipts.length, 1);
+    assert.match(receipts[0].text, /receipt body/);
+  } finally { store.close(); }
+}));
+
+test('OMP buffers a completed worker while the director is busy', () => withRaceFixture(async f => {
+  f.h.ctx.isIdle = () => false;
+  await f.plan({ wait: { gate: 'busy-finish' } });
+  const id = (await f.call({ op: 'start', provider: 'omp', prompt: 'work' })).details.id;
+  await f.entered('busy-finish');
+  await f.release('busy-finish');
+  await until(async () => (await f.state(id)) === 'completed');
+  assert.equal(f.h.sentMessages.length, 0, 'busy director must not receive a queued follow-up');
+}));
+
+test('OMP flushes on agent_end with a fresh context for the same session', () => withRaceFixture(async f => {
+  f.h.ctx.isIdle = () => false;
+  await f.plan({ wait: { gate: 'fresh-context' } });
+  const id = (await f.call({ op: 'start', provider: 'omp', prompt: 'work' })).details.id;
+  await f.entered('fresh-context');
+  await f.release('fresh-context');
+  await until(async () => (await f.state(id)) === 'completed');
+  await f.h.handlers.get('agent_end')({}, { ...f.h.ctx, isIdle: () => true });
+  await until(() => f.h.sentMessages.length === 1);
+}));
+
+for (const consumed of [12, 7]) {
+  test(`OMP coalesces twelve busy completions after ${consumed} histories`, () => withRaceFixture(async f => {
+    await writeFile(join(f.dir, '.perch/config.yml'), 'maxConcurrent: 0\n');
+    f.h.ctx.isIdle = () => false;
+    const reply = [{ role: 'user', text: 'work' }, { role: 'assistant', text: 'done' }];
+    await f.plan({ wait: { gate: 'batch-finish' }, history: { reply }, 'history:watch': { reply } });
+    const ids = [];
+    for (let i = 0; i < 12; i++) ids.push((await f.call({ op: 'start', provider: 'omp', prompt: 'work' })).details.id);
+    await f.release('batch-finish');
+    await until(async () => (await f.call({ op: 'list', owned: true })).details.filter(row => row.state === 'completed').length === 12, 10000);
+    for (const id of ids.slice(0, consumed)) await f.call({ op: 'history', id });
+    assert.equal(f.h.sentMessages.length, 0);
+    f.h.ctx.isIdle = () => true;
+    await f.h.handlers.get('agent_end')({ willContinue: true }, f.h.ctx);
+    await sleep(30);
+    assert.equal(f.h.sentMessages.length, 0);
+    await f.h.handlers.get('agent_end')({ willContinue: false }, f.h.ctx);
+    if (consumed === 12) {
+      await sleep(30);
+      assert.equal(f.h.sentMessages.length, 0);
+    } else {
+      await until(() => f.h.sentMessages.length === 1);
+      const message = f.h.sentMessages[0].message;
+      assert.equal(message.customType, 'perch-worker-event');
+      assert.equal(message.display, true);
+      assert.equal(message.details.workers.length, 12 - consumed);
+      assert.ok(ids.slice(consumed).every(id => message.content.includes(id)));
+    }
+  }));
+}
+
+test('OMP reads history by ID for an untracked session', () => withRaceFixture(async f => {
+  const messages = [{ role: 'user', text: 'hello' }, { role: 'assistant', text: 'reply' }];
+  await f.plan({ history: { reply: messages } });
+  const result = await f.call({ op: 'history', id: 'omp:untracked' });
+  assert.deepEqual(result.details, messages);
+}));
+
+test('OMP acknowledges a unique default history tail containing the current result', () => withRaceFixture(async f => {
+  f.h.ctx.isIdle = () => false;
+  const history = Array.from({ length: 20 }, (_, index) => ({ role: index % 2 ? 'assistant' : 'user', text: `old-${index}` }));
+  history.push({ role: 'user', text: 'work' }, { role: 'assistant', text: 'done' });
+  await f.plan({ wait: { gate: 'long-history' }, 'history:watch': { reply: history }, history: { reply: history.slice(-20) } });
+  const id = (await f.call({ op: 'start', provider: 'omp', prompt: 'work' })).details.id;
+  await f.entered('long-history');
+  await f.release('long-history');
+  await until(async () => (await f.state(id)) === 'completed');
+  await f.call({ op: 'history', id });
+  assert.equal(f.h.handlers.get('context')({ messages: [] }, f.h.ctx), undefined);
+  f.h.ctx.isIdle = () => true;
+  await f.h.handlers.get('agent_end')({}, f.h.ctx);
+  await sleep(30);
+  assert.equal(f.h.sentMessages.length, 0);
+}));
+
+test('OMP history begun before completion does not consume the new result', () => withRaceFixture(async f => {
+  f.h.ctx.isIdle = () => false;
+  await f.plan({ wait: { gate: 'finish-crossing' }, history: { gate: 'history-crossing', reply: [{ role: 'assistant', text: 'old' }] } });
+  const id = (await f.call({ op: 'start', provider: 'omp', prompt: 'work' })).details.id;
+  await f.entered('finish-crossing');
+  const history = f.call({ op: 'history', id });
+  await f.entered('history-crossing');
+  await f.release('finish-crossing');
+  await until(async () => (await f.state(id)) === 'completed');
+  await f.release('history-crossing');
+  await history;
+  f.h.ctx.isIdle = () => true;
+  await f.h.handlers.get('agent_end')({}, f.h.ctx);
+  await until(() => f.h.sentMessages.length === 1);
+  assert.match(f.h.sentMessages[0].message.content, new RegExp(id));
+}));
+
+test('OMP does not acknowledge an older reply returned by history', () => withRaceFixture(async f => {
+  f.h.ctx.isIdle = () => false;
+  await f.plan({
+    wait: { gate: 'fresh-finish' },
+    'history:watch': { reply: [{ role: 'assistant', text: 'new reply' }] },
+    history: { reply: [{ role: 'user', text: 'old prompt' }, { role: 'assistant', text: 'old reply' }] },
+  });
+  const id = (await f.call({ op: 'start', provider: 'omp', prompt: 'new prompt' })).details.id;
+  await f.entered('fresh-finish');
+  await f.release('fresh-finish');
+  await until(async () => (await f.state(id)) === 'completed');
+  await f.call({ op: 'history', id });
+  f.h.ctx.isIdle = () => true;
+  await f.h.handlers.get('agent_end')({}, f.h.ctx);
+  await until(() => f.h.sentMessages.length === 1);
+  assert.match(f.h.sentMessages[0].message.content, /new reply/);
+}));
+
+test('OMP retains a new same-text reply when history still contains the previous turn', () => withRaceFixture(async f => {
+  f.h.ctx.isIdle = () => false;
+  const old = [{ role: 'user', text: 'first' }, { role: 'assistant', text: 'done' }];
+  const fresh = [...old, { role: 'user', text: 'second' }, { role: 'assistant', text: 'done' }];
+  await f.plan({ wait: { gate: 'same-first' }, 'history:watch': { reply: old }, history: { reply: old } });
+  const id = (await f.call({ op: 'start', provider: 'omp', prompt: 'first' })).details.id;
+  await f.entered('same-first');
+  await f.release('same-first');
+  await until(async () => (await f.state(id)) === 'completed');
+  await f.plan({ wait: { gate: 'same-second' }, 'history:watch': { reply: fresh }, history: { reply: old } });
+  await f.call({ op: 'send', id, text: 'second' });
+  await f.entered('same-second');
+  await f.release('same-second');
+  await until(async () => (await f.state(id)) === 'completed');
+  await f.call({ op: 'history', id });
+  f.h.ctx.isIdle = () => true;
+  await f.h.handlers.get('agent_end')({}, { ...f.h.ctx });
+  await until(() => f.h.sentMessages.length === 1);
+  assert.match(f.h.sentMessages[0].message.content, /turn #2/);
+  await f.plan({ history: { reply: fresh } });
+  await f.call({ op: 'history', id });
+  assert.equal(f.h.handlers.get('context')({ messages: [] }, f.h.ctx), undefined);
+}));
+
+test('OMP retains the reminder when identical history windows occur in two turns', () => withRaceFixture(async f => {
+  f.h.ctx.isIdle = () => false;
+  const old = [{ role: 'user', text: 'same' }, { role: 'assistant', text: 'done' }];
+  const fresh = [...old, ...old];
+  await f.plan({ wait: { gate: 'identical-first' }, 'history:watch': { reply: old } });
+  const id = (await f.call({ op: 'start', provider: 'omp', prompt: 'same' })).details.id;
+  await f.entered('identical-first');
+  await f.release('identical-first');
+  await until(async () => (await f.state(id)) === 'completed');
+  await f.plan({ wait: { gate: 'identical-second' }, 'history:watch': { reply: fresh }, history: { reply: old } });
+  await f.call({ op: 'send', id, text: 'same' });
+  await f.entered('identical-second');
+  await f.release('identical-second');
+  await until(async () => (await f.state(id)) === 'completed');
+  await f.call({ op: 'history', id });
+  f.h.ctx.isIdle = () => true;
+  await f.h.handlers.get('agent_end')({}, f.h.ctx);
+  await until(() => f.h.sentMessages.length === 1);
+}));
+
+test('OMP preserves a reminder for an existing session without a proven history baseline', () => withRaceFixture(async f => {
+  f.h.ctx.isIdle = () => false;
+  const old = [{ role: 'user', text: 'same' }, { role: 'assistant', text: 'done' }];
+  await f.plan({ wait: { gate: 'existing-finish' }, 'history:watch': { reply: old }, history: { reply: old } });
+  const id = 'omp:existing';
+  await f.call({ op: 'send', id, text: 'same' });
+  await f.entered('existing-finish');
+  await f.release('existing-finish');
+  await until(async () => (await f.state(id)) === 'completed');
+  await f.call({ op: 'history', id });
+  f.h.ctx.isIdle = () => true;
+  await f.h.handlers.get('agent_end')({}, f.h.ctx);
+  await until(() => f.h.sentMessages.length === 1);
+}));
+
+test('OMP does not treat a previous reply as the result after a newer user message', () => withRaceFixture(async f => {
+  f.h.ctx.isIdle = () => false;
+  const history = [{ role: 'user', text: 'old' }, { role: 'assistant', text: 'old result' }, { role: 'user', text: 'new' }];
+  await f.plan({ wait: { gate: 'no-new-reply' }, 'history:watch': { reply: history }, history: { reply: history } });
+  const id = (await f.call({ op: 'start', provider: 'omp', prompt: 'new' })).details.id;
+  await f.entered('no-new-reply');
+  await f.release('no-new-reply');
+  await until(async () => (await f.state(id)) === 'completed');
+  await f.call({ op: 'history', id });
+  f.h.ctx.isIdle = () => true;
+  await f.h.handlers.get('agent_end')({}, f.h.ctx);
+  await until(() => f.h.sentMessages.length === 1);
+  assert.doesNotMatch(f.h.sentMessages[0].message.content, /old result/);
+}));
+
+test('OMP records a late terminal wait after the AGY watcher times out', () => withRaceFixture(async f => {
+  const root = join(f.dir, 'main.jsonl');
+  f.h.ctx.sessionManager.getSessionFile = () => root;
+  const created = await f.h.tools.get('board').execute('board', { op: 'create', title: 'late receipt', criteria: 'done' }, undefined, undefined, f.h.ctx);
+  const item = created.details.item.id;
+  await f.plan({ wait: { code: 2, reply: { status: 'timeout', reason: 'monitor_not_ready', error: 'not ready' } } });
+  const id = (await f.call({ op: 'start', provider: 'omp', prompt: 'work', item, boardRole: 'execute' })).details.id;
+  await until(async () => (await f.call({ op: 'list', owned: true })).details.some(row => row.id === id && row.error === 'not ready'));
+  await f.plan({ 'wait:probe': { reply: { id, status: 'completed' } }, 'history:all': { code: 1 }, 'history:tail': { reply: [{ role: 'assistant', text: 'late result' }] } });
+  await f.call({ op: 'wait', id, timeout: 0 });
+  const store = new BoardStore(boardPath(root));
+  try {
+    await until(() => store.snapshot().items.find(row => row.id === item)?.history.some(entry => entry.kind === 'receipt' && entry.text.includes('late result')));
+    assert.equal(store.snapshot().items.find(row => row.id === item).history.filter(entry => entry.kind === 'receipt').length, 1);
+  } finally { store.close(); }
+}));
+
+test('OMP records the reply when complete history exceeds the output limit', () => withRaceFixture(async f => {
+  const root = join(f.dir, 'main.jsonl');
+  f.h.ctx.sessionManager.getSessionFile = () => root;
+  const created = await f.h.tools.get('board').execute('board', { op: 'create', title: 'overflow receipt', criteria: 'done' }, undefined, undefined, f.h.ctx);
+  const item = created.details.item.id;
+  await f.plan({ wait: { code: 2, reply: { status: 'timeout', reason: 'monitor_not_ready', error: 'not ready' } } });
+  const id = (await f.call({ op: 'start', provider: 'omp', prompt: 'work', item, boardRole: 'execute' })).details.id;
+  await until(async () => (await f.call({ op: 'list', owned: true })).details.some(row => row.id === id && row.error === 'not ready'));
+  await f.plan({ 'wait:probe': { reply: { id, status: 'completed' } }, 'history:all': { overflow: true }, 'history:tail': { reply: [{ role: 'assistant', text: 'overflow fallback result' }] } });
+  await f.call({ op: 'wait', id, timeout: 0 });
+  const store = new BoardStore(boardPath(root));
+  try {
+    const receipts = store.snapshot().items.find(row => row.id === item).history.filter(entry => entry.kind === 'receipt');
+    assert.equal(receipts.length, 1);
+    assert.match(receipts[0].text, /overflow fallback result/);
+  } finally { store.close(); }
+}));
+
+test('OMP records failure details when explicit wait wins the watcher race', () => withRaceFixture(async f => {
+  const root = join(f.dir, 'main.jsonl');
+  f.h.ctx.sessionManager.getSessionFile = () => root;
+  const created = await f.h.tools.get('board').execute('board', { op: 'create', title: 'failed receipt', criteria: 'done' }, undefined, undefined, f.h.ctx);
+  const item = created.details.item.id;
+  await f.plan({ wait: { gate: 'failed-watcher' } });
+  const id = (await f.call({ op: 'start', provider: 'omp', prompt: 'work', item, boardRole: 'execute' })).details.id;
+  await f.entered('failed-watcher');
+  await f.plan({ wait: { gate: 'failed-watcher' }, 'wait:probe': { code: 1, reply: { id, status: 'failed', error: 'rejected', queuedNotDelivered: 2, reason: 'auth' } } });
+  await f.call({ op: 'wait', id, timeout: 0 });
+  await f.release('failed-watcher');
+  const store = new BoardStore(boardPath(root));
+  try {
+    const receipts = store.snapshot().items.find(row => row.id === item).history.filter(entry => entry.kind === 'receipt');
+    assert.equal(receipts.length, 1);
+    assert.match(receipts[0].text, /rejected.*2.*not delivered.*auth/);
+  } finally { store.close(); }
+}));
+
+test('OMP keeps only the latest worker turn and does not restart an aborted director', () => withRaceFixture(async f => {
+  f.h.ctx.isIdle = () => false;
+  await f.plan({ wait: { gate: 'first-turn' } });
+  const id = (await f.call({ op: 'start', provider: 'omp', prompt: 'first' })).details.id;
+  await f.entered('first-turn');
+  await f.release('first-turn');
+  await until(async () => (await f.state(id)) === 'completed');
+  await f.plan({ wait: { gate: 'second-turn' } });
+  await f.call({ op: 'send', id, text: 'second' });
+  await f.entered('second-turn');
+  await f.release('second-turn');
+  await until(async () => (await f.state(id)) === 'completed');
+  f.h.handlers.get('message_end')({ message: { role: 'assistant', stopReason: 'aborted' } }, f.h.ctx);
+  f.h.ctx.isIdle = () => true;
+  await f.h.handlers.get('agent_end')({}, f.h.ctx);
+  await sleep(30);
+  assert.equal(f.h.sentMessages.length, 0);
+  f.h.handlers.get('agent_start')({}, f.h.ctx);
+  await f.h.handlers.get('agent_end')({}, f.h.ctx);
+  await until(() => f.h.sentMessages.length === 1);
+  assert.equal(f.h.sentMessages[0].message.details.workers.length, 1);
+}));
+
+test('OMP preserves an unconsumed completion when send delivery is unknown', () => withRaceFixture(async f => {
+  f.h.ctx.isIdle = () => false;
+  await f.plan({ wait: { gate: 'prior-completion' } });
+  const id = (await f.call({ op: 'start', provider: 'omp', prompt: 'first' })).details.id;
+  await f.entered('prior-completion');
+  await f.release('prior-completion');
+  await until(async () => (await f.state(id)) === 'completed');
+  await f.plan({ send: { code: 1, reply: { accepted: null } }, 'wait:probe': { code: 2, reply: { id, status: 'timeout' } }, wait: { gate: 'uncertain-turn' } });
+  const result = await f.call({ op: 'send', id, text: 'second' });
+  assert.equal(result.details.accepted, null);
+  await f.entered('uncertain-turn');
+  f.h.ctx.isIdle = () => true;
+  await f.h.handlers.get('agent_end')({}, f.h.ctx);
+  await until(() => f.h.sentMessages.length === 1);
+  assert.match(f.h.sentMessages[0].message.content, /turn #1\)/);
+}));
+
+test('OMP distinguishes a later completion after unknown send delivery', () => withRaceFixture(async f => {
+  f.h.ctx.isIdle = () => false;
+  const old = [{ role: 'user', text: 'first' }, { role: 'assistant', text: 'done' }];
+  const fresh = [...old, { role: 'user', text: 'second' }, { role: 'assistant', text: 'done' }];
+  await f.plan({ wait: { gate: 'unknown-first' }, 'history:watch': { reply: old } });
+  const id = (await f.call({ op: 'start', provider: 'omp', prompt: 'first' })).details.id;
+  await f.entered('unknown-first');
+  await f.release('unknown-first');
+  await until(async () => (await f.state(id)) === 'completed');
+  await f.plan({ send: { code: 1, reply: { accepted: null } }, 'wait:probe': { code: 2, reply: { id, status: 'timeout' } }, wait: { gate: 'unknown-second' }, 'history:watch': { reply: fresh }, history: { reply: old } });
+  await f.call({ op: 'send', id, text: 'second' });
+  await f.entered('unknown-second');
+  await f.release('unknown-second');
+  await until(async () => (await f.state(id)) === 'completed');
+  await f.call({ op: 'history', id });
+  f.h.ctx.isIdle = () => true;
+  await f.h.handlers.get('agent_end')({}, f.h.ctx);
+  await until(() => f.h.sentMessages.length === 1);
+}));
+
+test('OMP clears buffered completions when changing sessions', () => withRaceFixture(async f => {
+  f.h.ctx.isIdle = () => false;
+  await f.plan({ wait: { gate: 'switch-finish' } });
+  const id = (await f.call({ op: 'start', provider: 'omp', prompt: 'work' })).details.id;
+  await f.entered('switch-finish');
+  await f.release('switch-finish');
+  await until(async () => (await f.state(id)) === 'completed');
+  await f.h.handlers.get('session_before_switch')({}, f.h.ctx);
+  f.h.ctx.isIdle = () => true;
+  await f.h.handlers.get('agent_end')({}, f.h.ctx);
+  await sleep(30);
+  assert.equal(f.h.sentMessages.length, 0);
+}));
+
+test('OMP keeps a worker running when AGY monitoring is not ready', () => withRaceFixture(async f => {
+  await f.plan({ wait: { code: 2, reply: { status: 'timeout', reason: 'monitor_not_ready', error: 'AGY monitoring is not ready; inspect the existing session before retrying' } } });
+  const id = (await f.call({ op: 'start', provider: 'omp', prompt: 'work' })).details.id;
+  await until(async () => (await f.call({ op: 'list', owned: true })).details.some(row => row.id === id && /monitoring is not ready/.test(row.error ?? '')));
+  assert.equal(await f.state(id), 'running');
+  assert.equal(f.h.sentMessages.length, 0);
+}));
+
 function createHarness(dir) {
   const handlers = new Map();
   const tools = new Map();
   const sentMessages = [];
+  const statuses = [];
   let activeTools = ['vibe_spawn', 'vibe_send', 'vibe_wait', 'vibe_list', 'vibe_kill'];
   const ctx = {
     mode: 'rpc',
@@ -440,7 +911,7 @@ function createHarness(dir) {
     hasPendingMessages: () => false,
     sessionManager: { getSessionId: () => 'omp-main-test', getBranch: () => [] },
     hasUI: false,
-    ui: { notify: () => {} },
+    ui: { notify: () => {}, setStatus: (key, value) => statuses.push({ key, value }) },
   };
   const pi = {
     arktype: schema => schema,
@@ -454,7 +925,7 @@ function createHarness(dir) {
     sendUserMessage: async () => {},
   };
   extension(pi);
-  return { handlers, tools, sentMessages, ctx, getActiveTools: () => activeTools };
+  return { handlers, tools, sentMessages, statuses, ctx, getActiveTools: () => activeTools };
 }
 
 test('OMP extension registers perch tool, tracks ledger with name/owned, pushes async completion and cleans up on shutdown', async () => {
@@ -478,6 +949,7 @@ test('OMP extension registers perch tool, tracks ledger with name/owned, pushes 
   process.env.PI_CODING_AGENT_DIR = join(dir, 'agent');
 
   const h = createHarness(dir);
+  await h.handlers.get('session_start')({}, h.ctx);
   try {
     const perch = h.tools.get('perch');
     assert.ok(perch, 'perch tool must be registered');
@@ -520,8 +992,7 @@ test('OMP extension registers perch tool, tracks ledger with name/owned, pushes 
     assert.equal(pushed.message.customType, 'perch-worker-event');
     assert.match(pushed.message.content, /investigate-bug/);
     assert.match(pushed.message.content, /agy:11111111-1111-4111-8111-111111111111/);
-    assert.match(pushed.message.content, /gemini-4-neon/);
-    assert.match(pushed.message.content, /Status: completed/);
+    assert.match(pushed.message.content, /completed/);
     assert.match(pushed.message.content, /Root cause found in adapter\.mjs:42/);
 
     // Completed task stays UNHANDLED in ledger if the turn aborts or errors.
@@ -555,7 +1026,7 @@ test('OMP extension registers perch tool, tracks ledger with name/owned, pushes 
   }
 });
 
-test('OMP perch extension sends periodic heartbeat while long-running task is still active', async () => {
+test('OMP perch extension refreshes the status bar without waking the director', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'perch-omp-heartbeat-'));
   const bin = join(dir, 'fake-perch');
   const releasePath = join(dir, 'release');
@@ -571,6 +1042,7 @@ test('OMP perch extension sends periodic heartbeat while long-running task is st
   process.env.PERCH_HEARTBEAT_MS = '80';
 
   const h = createHarness(dir);
+  await h.handlers.get('session_start')({}, h.ctx);
   try {
     const perch = h.tools.get('perch');
     await perch.execute('t1', {
@@ -581,12 +1053,9 @@ test('OMP perch extension sends periodic heartbeat while long-running task is st
       prompt: 'Design carefully',
     }, undefined, undefined, h.ctx);
 
-    await until(() => h.sentMessages.some(m => m.message.customType === 'perch-worker-heartbeat'));
-    const hb = h.sentMessages.find(m => m.message.customType === 'perch-worker-heartbeat');
-    assert.deepEqual(hb.options, { triggerTurn: true, deliverAs: 'followUp' });
-    assert.match(hb.message.content, /\[Perch heartbeat\]/);
-    assert.match(hb.message.content, /slow-design/);
-    assert.match(hb.message.content, /check #1/);
+    const initialCount = h.statuses.length;
+    await until(() => h.statuses.length > initialCount);
+    assert.equal(h.sentMessages.length, 0);
 
     await writeFile(releasePath, 'go');
     await until(() => h.sentMessages.some(m => m.message.customType === 'perch-worker-event'));
@@ -728,6 +1197,7 @@ process.stdin.on('end', () => {
 
   const h = createHarness(dir);
   h.ctx.mode = 'tui';
+  await h.handlers.get('session_start')({}, h.ctx);
   try {
     const perch = h.tools.get('perch');
     const started = await perch.execute('n1', {
@@ -745,7 +1215,7 @@ process.stdin.on('end', () => {
     await writeFile(releasePath, 'go');
     await until(() => h.sentMessages.length === 1);
     assert.match(h.sentMessages[0].message.content, /Native AGY finished analysis\./);
-    assert.match(h.sentMessages[0].message.content, /Action:/);
+    assert.match(h.sentMessages[0].message.content, /perch op=history/);
 
     await h.handlers.get('session_shutdown')({}, h.ctx);
     const calls = (await readFile(logPath, 'utf8')).trim().split('\n').map(JSON.parse);
@@ -815,6 +1285,7 @@ process.stdin.on('end', () => {
   process.env.PERCH_HEARTBEAT_MS = '0';
 
   const h = createHarness(dir);
+  await h.handlers.get('session_start')({}, h.ctx);
   try {
     const perch = h.tools.get('perch');
     const sent = await perch.execute('u1', {
@@ -1110,6 +1581,7 @@ if (cmd === 'start') {
   process.env.PERCH_HEARTBEAT_MS = '0';
 
   const h = createHarness(dir);
+  await h.handlers.get('session_start')({}, h.ctx);
   try {
     const perch = h.tools.get('perch');
     const started = await perch.execute('s-1', {
@@ -1135,11 +1607,8 @@ if (cmd === 'start') {
     await writeFile(releaseGate, 'done');
     await until(() => h.sentMessages.some(entry => entry.message?.customType === 'perch-worker-event'));
     const workerEvents = h.sentMessages.filter(entry => entry.message?.customType === 'perch-worker-event');
-    assert.equal(workerEvents.some(e => e.message?.details?.status === 'interrupted'), false, 'must never emit false interrupted when liveStatus is running');
-    assert.equal(workerEvents.at(-1)?.message?.details?.status, 'completed');
-    assert.equal(workerEvents.at(-1)?.message?.details?.thinkingLevel, 'high');
-    assert.equal(workerEvents.at(-1)?.message?.details?.model, 'magpie/group/medium:high');
-    assert.equal(workerEvents.at(-1)?.message?.details?.requestedModel, 'magpie/group/medium:xhigh');
+    assert.equal(workerEvents.some(e => e.message?.details?.workers?.some(worker => worker.status === 'interrupted')), false, 'must never emit false interrupted when liveStatus is running');
+    assert.equal(workerEvents.at(-1)?.message?.details?.workers?.[0]?.status, 'completed');
 
     // 切回 running 后，传 force: true 应允许强制关闭。
     await writeFile(forceRunningFlag, '1');
