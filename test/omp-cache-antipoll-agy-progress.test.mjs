@@ -7,7 +7,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { parseAgyTranscript } from '../adapters/agy-native.mjs';
 import extension from '../omp-extension.ts';
 
-async function createPerchHarness(t, { agyHistoryFalse = false } = {}) {
+async function createPerchHarness(t, { agyHistoryFalse = false, agyLaunchTokenOnly = false } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'perch-cache-antipoll-'));
   const home = join(root, 'home');
   const bin = join(root, 'bin');
@@ -38,7 +38,7 @@ roles:
 
   const fakePerch = join(bin, 'perch');
   await writeFile(fakePerch, `#!${process.execPath}
-import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+const { appendFileSync, readFileSync, writeFileSync } = require('node:fs');
 const logFile = process.env.MOCK_PERCH_LOG;
 const stateFile = process.env.MOCK_PERCH_STATE;
 const args = process.argv.slice(2);
@@ -74,6 +74,7 @@ if (cmd === 'start') {
       send: true,
       history: ${agyHistoryFalse ? 'false' : 'true'},
       wait: ${agyHistoryFalse ? 'false' : 'true'},
+      ${agyLaunchTokenOnly ? 'launchTokenOnly: true,' : ''}
       status: 'running',
     });
     writeFileSync(stateFile, JSON.stringify(state));
@@ -113,6 +114,8 @@ process.exit(0);
 
   const prev = {
     HOME: process.env.HOME,
+    XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
+    PERCH_CONFIG_DIR: process.env.PERCH_CONFIG_DIR,
     PATH: process.env.PATH,
     PERCH_BIN: process.env.PERCH_BIN,
     MOCK_PERCH_LOG: process.env.MOCK_PERCH_LOG,
@@ -149,6 +152,8 @@ process.exit(0);
   });
 
   process.env.HOME = home;
+  process.env.XDG_CONFIG_HOME = join(home, '.config');
+  delete process.env.PERCH_CONFIG_DIR;
   process.env.PATH = `${bin}:${process.env.PATH ?? ''}`;
   process.env.PERCH_BIN = fakePerch;
   process.env.MOCK_PERCH_LOG = perchLog;
@@ -258,6 +263,19 @@ test('A3: launch-token-only agy:native session is not marked resumable and send 
   );
   const calls = (await readFile(perchLog, 'utf8')).trim().split('\n').map(JSON.parse);
   assert.equal(calls.some(c => c.args[0] === 'start' && c.args.includes('--resume')), false, 'must not spawn doomed --resume pane');
+});
+
+test('A3: post-hook launchTokenOnly agy:native session (history:true) is also non-resumable', async t => {
+  const { tools, ctx, perchLog } = await createPerchHarness(t, { agyHistoryFalse: false, agyLaunchTokenOnly: true });
+  const perch = tools.get('perch');
+  await perch.execute('a-1', { op: 'start', role: 'architect', name: 'arch2', prompt: 'review design', notify: false }, undefined, undefined, ctx);
+  await perch.execute('a-close', { op: 'close', id: 'arch2', force: true }, undefined, undefined, ctx);
+  await assert.rejects(
+    perch.execute('a-send', { op: 'send', id: 'arch2', text: 'continue', notify: false }, undefined, undefined, ctx),
+    /op=start|launch token/i,
+  );
+  const calls = (await readFile(perchLog, 'utf8')).trim().split('\n').map(JSON.parse);
+  assert.equal(calls.some(c => c.args[0] === 'start' && c.args.includes('--resume')), false);
 });
 
 test('A3: parseAgyTranscript surfaces role:progress only when includeRunningProgress is true and never pollutes terminal history', () => {
