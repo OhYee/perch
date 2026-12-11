@@ -81,6 +81,7 @@ type TrackedTask = {
   role?: string;
   provider?: string;
   mode?: 'managed' | 'native';
+  launchTokenOnly?: boolean;
   model?: string;
   requestedModel?: string;
   thinkingLevel?: string;
@@ -113,6 +114,7 @@ type RetiredWorker = {
   role?: string;
   provider?: string;
   mode: 'managed' | 'native';
+  launchTokenOnly?: boolean;
   model?: string;
   requestedModel?: string;
   thinkingLevel?: string;
@@ -303,7 +305,8 @@ function extractNativeResumeId(provider: string | undefined, id: string): string
   return undefined;
 }
 
-function isResumableWorker(info: { id: string; provider?: string; mode?: 'native' | 'managed' }): boolean {
+function isResumableWorker(info: { id: string; provider?: string; mode?: 'native' | 'managed'; launchTokenOnly?: boolean }): boolean {
+  if (info.launchTokenOnly === true) return false;
   const provider = info.provider ?? (info.id.includes(':') ? info.id.split(':', 1)[0] : undefined);
   if (!provider || !NATIVE_DEFAULT_PROVIDERS.has(provider)) return false;
   if (info.mode === 'native') {
@@ -454,14 +457,21 @@ function resolveEffectiveModel(
 }
 
 
-function formatLedger(activeTasks: TrackedTask[], now: number): string {
+function formatClockMinute(ts: number): string {
+  const d = new Date(ts);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  return `${hh}:${mm}`;
+}
+
+function formatLedger(activeTasks: TrackedTask[], _now: number): string {
   const rows = activeTasks.map(task => {
     const label = taskLabel(task.id, task);
     const boardTag = task.boardItem ? ` [board:${task.boardItem}]` : '';
     const turnTag = task.turnSeq ? `turn #${task.turnSeq}, ` : '';
     if (task.state === 'running') {
-      const elapsed = task.startedAt !== undefined ? `elapsed ${formatDuration(now - task.startedAt)}` : 'starting';
-      return `- ${label}${boardTag}: running (${turnTag}${elapsed})`;
+      const started = task.startedAt !== undefined ? `started ${formatClockMinute(task.startedAt)}` : 'starting';
+      return `- ${label}${boardTag}: running (${turnTag}${started})`;
     }
     const err = task.error ? ` — ${task.error}` : '';
     const flag = task.unhandled ? ' [UNHANDLED — inspect/report via perch history|send|close]' : '';
@@ -474,7 +484,7 @@ function formatLedger(activeTasks: TrackedTask[], now: number): string {
   ].join('\n');
 }
 
-function formatWorkspaceView(allTasks: TrackedTask[], resumableRetired: RetiredWorker[], now: number): string {
+function formatWorkspaceView(allTasks: TrackedTask[], resumableRetired: RetiredWorker[], _now: number): string {
   const lines: string[] = ['[Perch workspace view]'];
   if (allTasks.length) {
     lines.push('Open workers (live panes/sessions):');
@@ -486,19 +496,18 @@ function formatWorkspaceView(allTasks: TrackedTask[], resumableRetired: RetiredW
       const openKind = task.pane ? 'open pane' : 'open session';
       if (task.state === 'running') {
         const turnTag = task.turnSeq ? `turn #${task.turnSeq}, ` : '';
-        const elapsed = task.startedAt !== undefined ? `elapsed ${formatDuration(now - task.startedAt)}` : 'starting';
-        lines.push(`- ${label}${paneTag}${boardTag}: running (${turnTag}${elapsed})`);
+        const started = task.startedAt !== undefined ? `started ${formatClockMinute(task.startedAt)}` : 'starting';
+        lines.push(`- ${label}${paneTag}${boardTag}: running (${turnTag}${started})`);
       } else if (task.unhandled) {
         const err = task.error ? ` — ${task.error}` : '';
         lines.push(`- ${label}${paneTag}${boardTag}: ${task.state}${err} [UNHANDLED — inspect/report, then send or close]`);
       } else if (task.finishedAt === undefined) {
         lines.push(`- ${label}${paneTag}${boardTag}: ready (${openKind} — send via perch op=send id="${ref}" or close via perch op=close id="${ref}")`);
       } else {
-        const idleBase = Math.max(task.finishedAt, task.acknowledgedAt ?? 0);
-        const idleFor = formatDuration(now - idleBase);
         const statusWord = task.state === 'completed' || task.state === 'idle' ? 'finished' : task.state;
         const err = task.error ? ` — ${task.error}` : '';
-        lines.push(`- ${label}${paneTag}${boardTag}: idle (${statusWord} ${idleFor} ago${err}; ${openKind} — reuse via perch op=send id="${ref}" or close via perch op=close id="${ref}")`);
+        const at = formatClockMinute(task.finishedAt);
+        lines.push(`- ${label}${paneTag}${boardTag}: idle (${statusWord} at ${at}${err}; ${openKind} — reuse via perch op=send id="${ref}" or close via perch op=close id="${ref}")`);
       }
     }
   }
@@ -619,6 +628,7 @@ export default function (pi: ExtensionAPI) {
   const watchers = new Map<string, WatcherEntry>();
   const terminalReads = new Map<string, { turn: number; controller: AbortController; promise: Promise<{ reply?: string; history?: Array<{ role: string; text: string }> }> }>();
   const pendingEvents = new Map<string, { epoch: number; turnSeq: number; finishSeq: number; content: string; details: Record<string, unknown> }>();
+  const turnPollCounts = new Map<string, number>();
   let notificationTimer: NodeJS.Timeout | undefined;
   let mainContinuing = false;
   let mainAborted = false;
@@ -1066,9 +1076,14 @@ export default function (pi: ExtensionAPI) {
     discoverMs: number,
     signal?: AbortSignal,
     options?: { expectedResumeId?: string; allowTaskId?: string },
-  ): Promise<string | undefined> {
+  ): Promise<{ id: string; launchTokenOnly: boolean } | undefined> {
     const targetCwd = canonicalDir(cwd);
     const deadline = Date.now() + discoverMs;
+    const toDiscovered = (row: Record<string, unknown>) => ({
+      id: row.id as string,
+      // CLI 显式标记 launchTokenOnly（覆盖 launch 态与 hook 后仍保留 launchId 别名的情况），兜底检查 agy history===false。
+      launchTokenOnly: row.launchTokenOnly === true || (provider === 'agy' && row.history === false),
+    });
     while (Date.now() < deadline) {
       if (signal?.aborted) throw Object.assign(new Error('Perch command aborted'), { name: 'AbortError' });
       const rows = await listProviderSessions(provider, signal);
@@ -1081,14 +1096,14 @@ export default function (pi: ExtensionAPI) {
           const id = typeof row.id === 'string' ? row.id : '';
           return id === `${provider}:${options.expectedResumeId}` || extractNativeResumeId(provider, id) === options.expectedResumeId;
         });
-        if (byResume && typeof byResume.id === 'string') return byResume.id;
+        if (byResume && typeof byResume.id === 'string') return toDiscovered(byResume);
       } else {
         const exact = candidates.find(row => {
           const rowCwd = typeof row.cwd === 'string' ? canonicalDir(row.cwd) : null;
           return rowCwd && targetCwd && rowCwd === targetCwd;
         });
-        if (exact && typeof exact.id === 'string') return exact.id;
-        if (candidates.length === 1 && typeof candidates[0].id === 'string') return candidates[0].id;
+        if (exact && typeof exact.id === 'string') return toDiscovered(exact);
+        if (candidates.length === 1 && typeof candidates[0].id === 'string') return toDiscovered(candidates[0]);
       }
       const remaining = deadline - Date.now();
       if (remaining <= 0) break;
@@ -1421,6 +1436,7 @@ export default function (pi: ExtensionAPI) {
       role: task.role,
       provider: inferredProvider,
       mode: inferredMode,
+      ...(task.launchTokenOnly ? { launchTokenOnly: true } : {}),
       model: task.model,
       requestedModel: task.requestedModel,
       thinkingLevel: task.thinkingLevel,
@@ -1529,6 +1545,7 @@ export default function (pi: ExtensionAPI) {
       role?: string;
       provider?: string;
       mode?: 'native' | 'managed';
+      launchTokenOnly?: boolean;
       model?: string;
       requestedModel?: string;
       thinkingLevel?: string;
@@ -1559,6 +1576,9 @@ export default function (pi: ExtensionAPI) {
     }
 
     if (ref.mode === 'native') {
+      if (ref.launchTokenOnly === true) {
+        throw new Error(`Cannot auto-resume native ${provider ?? 'worker'} session ${ref.id}: only a temporary launch token was recorded (real conversation ID is unavailable). Start a fresh worker with perch op=start and full handoff.`);
+      }
       const resumeId = extractNativeResumeId(provider, ref.id);
       if (!resumeId || !provider || !NATIVE_DEFAULT_PROVIDERS.has(provider)) {
         throw new Error(`Cannot auto-resume native ${provider ?? 'worker'} session ${ref.id}: resumable conversation ID is unavailable. Start a new worker with op=start.`);
@@ -1647,13 +1667,13 @@ export default function (pi: ExtensionAPI) {
           checkOperation(options.operation);
         }
 
-        let discoveredId: string | undefined;
+        let discovered: { id: string; launchTokenOnly: boolean } | undefined;
         try {
-          discoveredId = await waitForNewNativeSession(provider, cwd, beforeIds, discoverMs, options.signal, {
+          discovered = await waitForNewNativeSession(provider, cwd, beforeIds, discoverMs, options.signal, {
             expectedResumeId: resumeId,
             allowTaskId: ref.id,
           });
-          if (!discoveredId) {
+          if (!discovered) {
             throw new Error(`Auto-resumed native ${provider} pane opened, but no controllable session registered in time (${Math.round(discoverMs / 1000)}s). ${agyInlinePrompt !== undefined ? 'Inline task may be running; pane preserved. Inspect it before retrying or close it explicitly.' : 'Orphan pane closed.'}`);
           }
         } catch (error) {
@@ -1672,6 +1692,7 @@ export default function (pi: ExtensionAPI) {
           } else await closePaneRef(paneRef);
           throw error;
         }
+        const discoveredId = discovered.id;
 
         if (options.operation) options.operation.id = discoveredId;
         checkOperation(options.operation);
@@ -1697,6 +1718,7 @@ export default function (pi: ExtensionAPI) {
           ...(ref.role ? { role: ref.role } : {}),
           provider,
           mode: 'native',
+          ...(discovered.launchTokenOnly ? { launchTokenOnly: true } : {}),
           ...(ref.model ? { model: ref.model } : {}),
           ...(ref.requestedModel ? { requestedModel: ref.requestedModel } : {}),
           ...(ref.thinkingLevel ? { thinkingLevel: ref.thinkingLevel } : {}),
@@ -1880,6 +1902,9 @@ export default function (pi: ExtensionAPI) {
         cancelWatcher(target);
         ownedSessions.delete(target);
         pendingEvents.delete(target);
+        for (const key of turnPollCounts.keys()) {
+          if (key.startsWith(`wait:${target}:`) || key.startsWith(`history:${target}:`)) turnPollCounts.delete(key);
+        }
         tasks.delete(target);
         uncertainWorkers.delete(target);
         uncertainCloses.delete(target);
@@ -1892,6 +1917,10 @@ export default function (pi: ExtensionAPI) {
         const grant = unidentifiedBoardGrants.get(target);
         if (grant) boardBridge.revoke(grant);
         unidentifiedBoardGrants.delete(target);
+      }
+      if (pendingEvents.size === 0 && notificationTimer !== undefined) {
+        clearTimeout(notificationTimer);
+        notificationTimer = undefined;
       }
       updatePerchUi();
       return { id, closed: true, ...(paneClosed !== undefined ? { paneClosed } : {}) };
@@ -1923,6 +1952,7 @@ export default function (pi: ExtensionAPI) {
   async function pauseAndDrain() {
     sessionEpoch++;
     readFingerprints.clear();
+    turnPollCounts.clear();
     clearTimeout(notificationTimer);
     notificationTimer = undefined;
     pendingEvents.clear();
@@ -2628,15 +2658,15 @@ export default function (pi: ExtensionAPI) {
                 if (provider === 'agy' && agyInlineLaunchPrompt === undefined) {
                   return { fallback: false as const, id: undefined, started, paneRef, promptAlreadyDelivered: false };
                 }
-                let discoveredId: string | undefined;
+                let discovered: { id: string; launchTokenOnly: boolean } | undefined;
                 try {
-                  discoveredId = await waitForNewNativeSession(provider, cwd, beforeIds, discoverMs, signal);
+                  discovered = await waitForNewNativeSession(provider, cwd, beforeIds, discoverMs, signal);
                 } catch (error) {
                   if (agyInlineLaunchPrompt !== undefined && !stopping && epoch === sessionEpoch) retainUnidentifiedBoard(paneRef);
                   else await closePaneRef(paneRef);
                   throw error;
                 }
-                if (!discoveredId) {
+                if (!discovered) {
                   if (agyInlineLaunchPrompt !== undefined && !stopping && epoch === sessionEpoch) {
                     const pendingId = retainUnidentifiedBoard(paneRef);
                     throw new Error(`Native ${provider} pane opened, but no controllable session registered in time (${Math.round(discoverMs / 1000)}s). Inline task may be running; pane and board access preserved as ${pendingId}. Inspect it before retrying or close it explicitly.`);
@@ -2645,6 +2675,7 @@ export default function (pi: ExtensionAPI) {
                   await closePaneRef(paneRef);
                   throw new Error(`Native ${provider} pane opened, but no controllable session registered in time (${Math.round(discoverMs / 1000)}s). Orphan pane closed. Ensure perch integration install ${provider} is active, or retry with native=false.`);
                 }
+                const discoveredId = discovered.id;
                 checkOperation(operation);
                 if (operation) operation.id = discoveredId;
                 evictRetiredByName(taskName);
@@ -2659,6 +2690,7 @@ export default function (pi: ExtensionAPI) {
                   ...(roleCfg ? { role: roleCfg.name } : {}),
                   provider,
                   mode: 'native',
+                  ...(discovered.launchTokenOnly ? { launchTokenOnly: true } : {}),
                   historyStartsEmpty: true,
                   ...(resolvedNativeModel.model ? { model: resolvedNativeModel.model } : {}),
                   ...(resolvedNativeModel.requestedModel ? { requestedModel: resolvedNativeModel.requestedModel } : {}),
@@ -2911,16 +2943,25 @@ export default function (pi: ExtensionAPI) {
           }
         }
         if (params.op === 'wait') {
-          const forceNonBlocking = perchModeEnabled && (params.timeout === undefined || params.timeout > 0);
-          const effectiveTimeout = forceNonBlocking ? 0 : params.timeout;
-          const args = ['wait', targetId, '--json'];
-          if (effectiveTimeout !== undefined) {
-            if (!Number.isSafeInteger(effectiveTimeout) || effectiveTimeout < 0 || effectiveTimeout > 86400) {
-              throw new Error('timeout must be an integer between 0 and 86400 seconds');
-            }
-            args.push('--timeout', String(effectiveTimeout));
+          if (params.timeout !== undefined && (!Number.isSafeInteger(params.timeout) || params.timeout < 0 || params.timeout > 86400)) {
+            throw new Error('timeout must be an integer between 0 and 86400 seconds');
           }
           const observedTask = tasks.get(targetId);
+          const waitPollKey = observedTask ? `wait:${targetId}:${observedTask.identitySeq}:${observedTask.turnSeq}` : undefined;
+          const prevWaitPolls = waitPollKey ? (turnPollCounts.get(waitPollKey) ?? 0) : 0;
+          // 同轮首次 wait 维持 nonBlocking（鼓励主控结束 turn）；同轮第 2 次起对仍在运行的同一轮次 worker 切有界阻塞退避，遏制忙等风暴。
+          const repeatRunningPoll = perchModeEnabled && prevWaitPolls >= 1 && observedTask?.state === 'running';
+          const forceNonBlocking = perchModeEnabled && !repeatRunningPoll && (params.timeout === undefined || params.timeout > 0);
+          const effectiveTimeout = forceNonBlocking
+            ? 0
+            : repeatRunningPoll
+              ? Math.min(Math.max(1, params.timeout ?? 30), 30)
+              : params.timeout;
+          if (waitPollKey && observedTask?.state === 'running') turnPollCounts.set(waitPollKey, prevWaitPolls + 1);
+          const args = ['wait', targetId, '--json'];
+          if (effectiveTimeout !== undefined) {
+            args.push('--timeout', String(effectiveTimeout));
+          }
           const observedTurn = observedTask?.turnSeq;
           const observedFinish = observedTask?.finishSeq;
           const result = await runPerchCli(args, { signal });
@@ -3006,11 +3047,25 @@ export default function (pi: ExtensionAPI) {
           const version = task && task === observedTask && task.turnSeq === observedTurn && task.finishSeq === observedFinish && task.state === observedState
             ? workerReadVersion(targetId) : undefined;
           const details = messages ?? [];
-          return version ? emitRead(['history', epoch, ctx.sessionManager.getSessionId(), targetId, params.all === true, params.limit ?? null], details, [version, details], params.full === true, `Worker ${targetId}: ${task?.state ?? 'unknown'}, turn ${task?.turnSeq ?? 0}.`) : emit(details);
+          if (!version) return emit(details);
+          const historyPollKey = task ? `history:${targetId}:${task.identitySeq}:${task.turnSeq}` : undefined;
+          const prevHistPolls = historyPollKey ? (turnPollCounts.get(historyPollKey) ?? 0) : 0;
+          if (historyPollKey && task?.state === 'running') turnPollCounts.set(historyPollKey, prevHistPolls + 1);
+          const baseSummary = `Worker ${targetId}: ${task?.state ?? 'unknown'}, turn ${task?.turnSeq ?? 0}.`;
+          const waitHint = watchers.get(targetId)?.notify === true
+            ? 'End your turn now and wait for the automatic [Perch async update].'
+            : 'Wait briefly before checking again instead of polling in a tight loop.';
+          const summary = task?.state === 'running' && prevHistPolls >= 1
+            ? `${baseSummary} STOP POLLING: worker is still running with no new output. ${waitHint}`
+            : baseSummary;
+          return emitRead(['history', epoch, ctx.sessionManager.getSessionId(), targetId, params.all === true, params.limit ?? null], details, [version, details], params.full === true, summary);
         }
         if (params.op === 'resume') {
           const ref = resolved.retired ?? resolved.task;
           if (ref?.mode === 'native') {
+            if (ref.launchTokenOnly === true) {
+              throw new Error(`Cannot auto-resume native ${ref.provider ?? 'worker'} session ${targetId}: only a temporary launch token was recorded (real conversation ID is unavailable). Start a fresh worker with perch op=start and full handoff.`);
+            }
             const msg = params.text ?? params.prompt;
             if (msg && msg.trim()) {
               const heartbeatMs = resolveHeartbeatMs(params.heartbeatSeconds, config, perchModeEnabled);
@@ -3102,11 +3157,16 @@ export default function (pi: ExtensionAPI) {
     if (isManagedWorker) return;
 
     // 1. Perch workspace view (/perch mode) or active task ledger (plain mode)
+    // toolResult 续轮且无新未处理完成项时，不在 messages 尾部追加瞬态 custom/user 消息，避免破坏 __rk16__ 推理键前缀缓存。
+    const lastExisting = existing.length > 0 ? existing[existing.length - 1] : undefined;
+    const isToolLoopContinuation = Boolean(lastExisting && typeof lastExisting === 'object' && (lastExisting as { role?: string }).role === 'toolResult');
     const allTasks = [...tasks.values()];
     const active = allTasks.filter(task => task.state === 'running' || task.unhandled);
+    const unhandled = active.filter(task => task.unhandled);
     const resumableRetired = [...retiredWorkers.values()].filter(r => isResumableWorker(r));
-    if (perchModeEnabled && (allTasks.length || resumableRetired.length)) {
-      const unhandled = active.filter(task => task.unhandled);
+    if (isToolLoopContinuation && unhandled.length === 0) {
+      pendingLedgerAck = undefined;
+    } else if (perchModeEnabled && (allTasks.length || resumableRetired.length)) {
       pendingLedgerAck = unhandled.length ? new Map(unhandled.map(task => [task.id, task.finishSeq])) : undefined;
       additions.push({
         role: 'custom' as const,
@@ -3117,7 +3177,6 @@ export default function (pi: ExtensionAPI) {
         timestamp: Date.now(),
       });
     } else if (active.length) {
-      const unhandled = active.filter(task => task.unhandled);
       pendingLedgerAck = unhandled.length ? new Map(unhandled.map(task => [task.id, task.finishSeq])) : undefined;
       additions.push({
         role: 'custom' as const,
@@ -3216,6 +3275,7 @@ export default function (pi: ExtensionAPI) {
   pi.on('agent_start', (_event, ctx) => {
     pendingSendUntil = 0;
     if (isManagedWorker || isSubAgent(ctx)) return;
+    turnPollCounts.clear();
     mainAborted = false;
     mainContinuing = false;
   });

@@ -311,7 +311,7 @@ function claimMatches(claim, row) {
 // 还没有 hook 对话时，用本次窗格登记把前台 TUI 标成可发送；不写入任何提示词。
 function launchedSessionRow(row, claim) {
   return {
-    ...processRow(row), id: launchId(row, claim), kind: 'session', _agy: 'native', _nativeSource: 'launch',
+    ...processRow(row), id: launchId(row, claim), kind: 'session', _agy: 'native', _nativeSource: 'launch', _launchToken: claim.token,
     status: 'idle', send: true, sendReason: undefined,
   };
 }
@@ -561,8 +561,12 @@ async function sameDirectory(a, b) {
   }
 }
 
-export function parseAgyTranscript(text, limit = 20) {
+export function parseAgyTranscript(text, limit = 20, options = {}) {
   const messages = [];
+  // 仅在调用方确认会话处于 running 时追踪未出正文前的工具调用进度，使用 role:'progress' 避免污染终态 reply 与 coversTurn。
+  let activeToolCalls = 0;
+  let recentTools = [];
+  let lastToolAt = '';
   for (const rawLine of String(text ?? '').split('\n')) {
     const line = rawLine.trim();
     if (!line) continue;
@@ -572,11 +576,40 @@ export function parseAgyTranscript(text, limit = 20) {
     if (entry.type === 'USER_INPUT' && entry.source === 'USER_EXPLICIT' && typeof entry.content === 'string') {
       const match = userRequestTag.exec(entry.content);
       const body = (match ? match[1] : entry.content).trim();
-      if (body) messages.push({ role: 'user', text: body });
-    } else if (entry.type === 'PLANNER_RESPONSE' && typeof entry.content === 'string') {
-      const body = entry.content.trim();
-      if (body) messages.push({ role: 'assistant', text: body });
+      if (body) {
+        messages.push({ role: 'user', text: body });
+        activeToolCalls = 0;
+        recentTools = [];
+        lastToolAt = '';
+      }
+    } else if (entry.type === 'PLANNER_RESPONSE') {
+      const body = typeof entry.content === 'string' ? entry.content.trim() : '';
+      if (body) {
+        messages.push({ role: 'assistant', text: body });
+        activeToolCalls = 0;
+        recentTools = [];
+        lastToolAt = '';
+      } else if (Array.isArray(entry.tool_calls) && entry.tool_calls.length > 0) {
+        activeToolCalls += entry.tool_calls.length;
+        for (const call of entry.tool_calls) {
+          const name = typeof call?.name === 'string' ? call.name.trim() : '';
+          if (name) recentTools.push(name);
+        }
+        if (recentTools.length > 3) recentTools = recentTools.slice(-3);
+        if (typeof entry.created_at === 'string' && entry.created_at.trim()) lastToolAt = entry.created_at.trim();
+      }
     }
+  }
+  const showProgress = options?.includeRunningProgress === true
+    && activeToolCalls > 0
+    && messages.length > 0
+    && messages[messages.length - 1].role === 'user'
+    && (!Number.isFinite(limit) || limit >= 2);
+  if (showProgress) {
+    const kept = Number.isFinite(limit) ? messages.slice(-(limit - 1)) : messages;
+    const toolsText = recentTools.length ? `latest: ${recentTools.join(', ')}` : 'working';
+    const atText = lastToolAt ? ` @ ${lastToolAt}` : '';
+    return [...kept, { role: 'progress', text: `[running] ${activeToolCalls} tool call(s) in progress (${toolsText}${atText}).` }];
   }
   return Number.isFinite(limit) ? messages.slice(-limit) : messages;
 }
@@ -1144,7 +1177,7 @@ export function createNativeAdapter({
         const info = await file.stat();
         if (!info.isFile() || info.uid !== uid || info.size > transcriptLimit) throw new Error(nativeHistoryUnavailable);
         const text = await file.readFile('utf8');
-        return parseAgyTranscript(text, limit);
+        return parseAgyTranscript(text, limit, { includeRunningProgress: live.status === 'running' });
       } finally { await file.close(); }
     },
     // 1. 优先用完整稳定校验的 lookupNative 判定终态；
