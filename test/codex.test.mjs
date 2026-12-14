@@ -818,6 +818,10 @@ test('an old turn completion does not attach to an unresolved admission', async 
     await send(session, 'early');
     assert.deepEqual(await waitIdle(session, 1000), { status: 'completed' });
     await assert.rejects(send(session, 'late-reject-stale'), error => error.deliveryUnknown === true);
+    // 客户端 socket 可能先超时，等 bridge 也记录投递结果未知再释放迟到回执。
+    const unresolved = await waitIdle(session, 3000);
+    assert.equal(unresolved.status, 'failed');
+    assert.match(unresolved.error ?? '', /delivery is unknown/i);
     assert.equal((await lookupBridge(session.id)).status, 'failed');
     await writeFile(`${process.env.CODEX_FIXTURE_RELEASE}.late`, '');
     const deadline = Date.now() + 3000;
