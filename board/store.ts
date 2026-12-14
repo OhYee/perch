@@ -109,6 +109,56 @@ function priority(value: unknown): number {
   return value;
 }
 
+// 按当前状态构造合法跃迁提示，保留原有英文报错前缀以兼容既有断言。
+function stateError(prefix: string, item: Pick<ItemRow, 'state' | 'owner' | 'reviewer'>, next: string): Error {
+  return new Error(`${prefix} (current state: ${item.state}; ${next})`);
+}
+
+// 为 execute/review 分配失败补充当前状态与合法下一步操作指引。
+function assignStateError(item: Pick<ItemRow, 'state' | 'owner' | 'reviewer'>, role: Role): Error {
+  if (role === 'execute') {
+    const next = item.state === 'working'
+      ? `already assigned to ${item.owner ?? 'a worker'} — use perch op=send instead of re-assigning, or board op=release first`
+      : item.state === 'awaiting_review'
+        ? 'assign role="review", approve/accept, or cancel instead'
+        : item.state === 'reviewing'
+          ? 'approve, reject, or release first'
+          : 'item is closed — create a new item instead';
+    return stateError('item is not unassigned', item, next);
+  }
+  const next = item.state === 'unassigned'
+    ? 'assign role="execute" and submit first'
+    : item.state === 'working'
+      ? 'executor must submit first before assigning a reviewer'
+      : item.state === 'reviewing'
+        ? `already being reviewed by ${item.reviewer ?? 'a reviewer'} — approve, reject, or release first`
+        : 'item is closed';
+  return stateError('item is not awaiting review', item, next);
+}
+
+// 为 archive 校验失败生成对应当前状态的下一步操作提示。
+function archiveNextHint(state: ItemState): string {
+  if (state === 'unassigned') return 'cancel first before archiving';
+  if (state === 'working') return 'submit and approve/accept, or cancel first';
+  return 'approve/accept or cancel first';
+}
+
+// 为 submit 校验失败生成对应当前状态的下一步操作提示。
+function submitNextHint(state: ItemState): string {
+  if (state === 'unassigned') return 'assign role="execute" first';
+  if (state === 'awaiting_review') return 'already submitted; approve/accept or assign role="review"';
+  if (state === 'reviewing') return 'already in review; approve, reject, or release';
+  return 'item is closed';
+}
+
+// 为 approve/accept/reject 校验失败生成对应当前状态的下一步操作提示。
+function reviewNextHint(state: ItemState): string {
+  if (state === 'unassigned') return 'assign role="execute" and submit first';
+  if (state === 'working') return 'submit first before reviewing/approving';
+  if (state === 'awaiting_review') return 'assign role="review" first to reject, or manager can approve/accept directly';
+  return 'item is already closed';
+}
+
 const PROVIDER_PREFIX_RE = /^(omp|agy|codex|claude):(.+)$/i;
 const AGY_NATIVE_ID_RE = /^agy:native-[1-9]\d{0,9}\.[0-9a-f]{16}-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -504,8 +554,8 @@ export class BoardStore {
     if (role !== 'execute' && role !== 'review') throw new Error('role must be execute or review');
     this.db.transaction(() => {
       const work = this.item(item);
-      if (role === 'execute' && work.state !== 'unassigned') throw new Error('item is not unassigned');
-      if (role === 'review' && work.state !== 'awaiting_review') throw new Error('item is not awaiting review');
+      if (role === 'execute' && work.state !== 'unassigned') throw assignStateError(work, 'execute');
+      if (role === 'review' && work.state !== 'awaiting_review') throw assignStateError(work, 'review');
       this.requireNoPendingSpawn(work.id);
       if (this.db.query('SELECT 1 FROM spawns WHERE token = ?').get(token)) throw new Error('spawn token already exists');
       this.db.query("INSERT INTO spawns(token,item,role,state,director) VALUES(?,?,?,'pending',?)").run(token, work.id, role, director ?? null);
@@ -781,7 +831,7 @@ export class BoardStore {
         if (cmd.parentId != null) throw new Error('parentId cannot be changed');
         const item = this.item(cmd.item);
         this.requireNoPendingSpawn(item.id);
-        if (item.state === 'done' || item.state === 'cancelled' || item.state === 'archived') throw new Error('cannot edit a closed item');
+        if (item.state === 'done' || item.state === 'cancelled' || item.state === 'archived') throw stateError('cannot edit a closed item', item, 'create a new item instead');
         if (cmd.title === undefined && cmd.description === undefined && cmd.criteria === undefined && cmd.priority === undefined) throw new Error('no item fields to edit');
         const title = cmd.title === undefined ? item.title : itemTitle(cmd.title);
         const details = cmd.description === undefined ? item.description : description(cmd.description);
@@ -797,8 +847,8 @@ export class BoardStore {
         this.requireNoPendingSpawn(item.id, spawnToken);
         const worker = normalizeWorkerId(required(cmd.worker, 'worker'));
         if (cmd.role !== 'execute' && cmd.role !== 'review') throw new Error('role must be execute or review');
-        if (cmd.role === 'execute' && item.state !== 'unassigned') throw new Error('item is not unassigned');
-        if (cmd.role === 'review' && item.state !== 'awaiting_review') throw new Error('item is not awaiting review');
+        if (cmd.role === 'execute' && item.state !== 'unassigned') throw assignStateError(item, 'execute');
+        if (cmd.role === 'review' && item.state !== 'awaiting_review') throw assignStateError(item, 'review');
         if (worker !== 'main' && worker !== 'user') {
           const allBindings = this.db.query("SELECT worker, item, role, attempt FROM bindings WHERE worker NOT IN ('main', 'user')")
             .all() as (WorkerBinding & { worker: string })[];
@@ -825,7 +875,7 @@ export class BoardStore {
       }
       case 'progress': {
         const item = this.item(cmd.item);
-        if (item.state === 'done' || item.state === 'cancelled' || item.state === 'archived') throw new Error('cannot update a closed item');
+        if (item.state === 'done' || item.state === 'cancelled' || item.state === 'archived') throw stateError('cannot update a closed item', item, 'no further progress updates are allowed');
         this.requireCurrentWorker(actor, item);
         const text = required(cmd.text, 'text');
         if (cmd.handoff !== undefined && typeof cmd.handoff !== 'boolean') throw new Error('handoff must be a boolean');
@@ -834,7 +884,7 @@ export class BoardStore {
       }
       case 'submit': {
         const item = this.item(cmd.item);
-        if (item.state !== 'working') throw new Error('item is not working');
+        if (item.state !== 'working') throw stateError('item is not working', item, submitNextHint(item.state));
         this.requireCurrentWorker(actor, item, 'execute');
         if (actor.kind === 'main' && item.owner !== actor.id) throw new Error('main must be the assigned executor to submit');
         const text = required(cmd.text, 'evidence');
@@ -857,7 +907,7 @@ export class BoardStore {
           this.record('item', item.id, actor.id, `Approved: ${text}`, 'approve', item.attempt);
           return;
         }
-        if (item.state !== 'reviewing') throw new Error('item is not being reviewed');
+        if (item.state !== 'reviewing') throw stateError('item is not being reviewed', item, reviewNextHint(item.state));
         this.requireCurrentWorker(actor, item, 'review');
         if (actor.kind === 'main' && item.reviewer !== actor.id) throw new Error('main must be the assigned reviewer');
         this.requireIndependentReviewer(actor, item);
@@ -888,7 +938,7 @@ export class BoardStore {
           this.db.query("UPDATE items SET state = 'unassigned', owner = NULL WHERE id = ?").run(item.id);
         } else if (item.state === 'reviewing') {
           this.db.query("UPDATE items SET state = 'awaiting_review', reviewer = NULL WHERE id = ?").run(item.id);
-        } else throw new Error('item has no active assignment to release');
+        } else throw stateError('item has no active assignment to release', item, 'only working or reviewing items can be released');
         this.record('item', item.id, actor.id, `Released: ${text}`, 'release', item.attempt);
         return;
       }
@@ -896,7 +946,9 @@ export class BoardStore {
         this.requireManager(actor);
         const item = this.item(cmd.item);
         this.requireNoPendingSpawn(item.id);
-        if (item.state === 'done' || item.state === 'cancelled' || item.state === 'archived') throw new Error('item is already closed');
+        if (item.state === 'done' || item.state === 'cancelled' || item.state === 'archived') {
+          throw stateError('item is already closed', item, item.state === 'archived' ? 'no further transitions are allowed' : 'use op=archive to archive it');
+        }
         const text = required(cmd.text, 'reason');
         this.db.query("UPDATE items SET state = 'cancelled', owner = NULL, reviewer = NULL WHERE id = ?").run(item.id);
         this.db.query("DELETE FROM bindings WHERE item = ? AND worker NOT IN ('main', 'user')").run(item.id);
@@ -908,7 +960,7 @@ export class BoardStore {
         const item = this.item(cmd.item);
         this.requireNoPendingSpawn(item.id);
         if (item.state === 'archived') throw new Error('item is already archived');
-        if (item.state !== 'done' && item.state !== 'cancelled') throw new Error('only done or cancelled items can be archived');
+        if (item.state !== 'done' && item.state !== 'cancelled') throw stateError('only done or cancelled items can be archived', item, archiveNextHint(item.state));
         const note = cmd.text === undefined ? '' : required(cmd.text, 'reason');
         this.db.query("UPDATE items SET state = 'archived' WHERE id = ?").run(item.id);
         this.db.query("DELETE FROM bindings WHERE item = ? AND worker NOT IN ('main', 'user')").run(item.id);

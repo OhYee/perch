@@ -639,6 +639,7 @@ export default function (pi: ExtensionAPI) {
   const uncertainCloses = new Set<string>();
   const managedIdentities = new Map<string, { id: string; generation: string }>();
   const closeObservations = new Map<string, { status?: string; pid?: number; generation?: string; retry: boolean }>();
+  const missingGenerationCloseAttempts = new Map<string, number>();
   const nativeLaunchChains = new Map<string, Promise<void>>();
   const rightPaneStack: Array<{ id: string; sessionId: string }> = [];
   let idleReaperTimer: ReturnType<typeof setInterval> | undefined;
@@ -937,8 +938,10 @@ export default function (pi: ExtensionAPI) {
           error: undefined, heartbeatCount: 0,
         });
       }
-      if (generation) managedIdentities.set(id, { id, generation });
-      else managedIdentities.delete(id);
+      if (generation) {
+        managedIdentities.set(id, { id, generation });
+        missingGenerationCloseAttempts.delete(workerKey(id));
+      } else managedIdentities.delete(id);
       // 1. 身份确认后先承担归属责任，不能因代际已变而遗失实际恢复的进程。
       confirmed = true;
       ownedSessions.add(id);
@@ -1381,8 +1384,48 @@ export default function (pi: ExtensionAPI) {
         let status: TaskState;
         let queueFailure: { queuedNotDelivered: number; reason?: string } | undefined;
         let errorText: string | undefined;
+        let nonTerminalRetries = 0;
+        const MAX_WAIT_RECONNECTS = 5;
+        // 非终态 wait 或传输异常时先核验 liveStatus：仍在运行则退避重连，超限时仅发 running 提醒而不伪造 failed。
+        const recoverIfStillRunning = async (reason: string): Promise<'retry' | 'stop' | 'not_running'> => {
+          const live = await readLiveWorkerInfo(id, tasks.get(id)?.provider, controller.signal);
+          if (stopping || controller.signal.aborted || epoch !== sessionEpoch) return 'stop';
+          if (watchers.get(id)?.generation !== generation || (tasks.get(id)?.turnSeq ?? 0) !== expectedTurnSeq || closingWorkers.has(id)) return 'stop';
+          if (live?.status !== 'running') return 'not_running';
+          nonTerminalRetries += 1;
+          if (nonTerminalRetries <= MAX_WAIT_RECONNECTS) {
+            const backoffMs = Math.min(3000, 300 * 2 ** (nonTerminalRetries - 1));
+            await delay(backoffMs, undefined, { signal: controller.signal }).catch(() => {});
+            if (stopping || controller.signal.aborted || epoch !== sessionEpoch) return 'stop';
+            if (watchers.get(id)?.generation !== generation || (tasks.get(id)?.turnSeq ?? 0) !== expectedTurnSeq || closingWorkers.has(id)) return 'stop';
+            return 'retry';
+          }
+          if (watchers.get(id)?.generation === generation) {
+            if (entry.timer) clearInterval(entry.timer);
+            watchers.delete(id);
+          }
+          const task = ensureTask(id, {
+            state: 'running',
+            unhandled: notify,
+            finishSeq: ++finishCounter,
+            error: `Perch wait disconnected while worker is still running (${reason}); inspect with perch op=history or op=list.`,
+          });
+          updatePerchUi();
+          if (notify) deliverAsyncNotification(id, 'running', task, task.error, undefined, false);
+          return 'stop';
+        };
         for (;;) {
-          const result = await runPerchCli(['wait', id, '--json'], { signal: controller.signal });
+          let result: CliRunResult;
+          try {
+            result = await runPerchCli(['wait', id, '--json'], { signal: controller.signal });
+          } catch (waitError) {
+            if (stopping || controller.signal.aborted || epoch !== sessionEpoch) return;
+            const waitMsg = waitError instanceof Error ? waitError.message : String(waitError);
+            const action = await recoverIfStillRunning(waitMsg);
+            if (action === 'retry') continue;
+            if (action === 'stop') return;
+            throw waitError;
+          }
           if (stopping || controller.signal.aborted || epoch !== sessionEpoch) return;
           let waitResult: { status?: string; error?: string; reason?: string } | undefined;
           try { waitResult = parseJson(result.stdout) as typeof waitResult; } catch {}
@@ -1405,7 +1448,12 @@ export default function (pi: ExtensionAPI) {
             updatePerchUi();
             return;
           }
-          if (!terminalReceipt(result, id)) throw new Error('Perch wait did not confirm a terminal state; inspect the worker before retrying.');
+          if (!terminalReceipt(result, id)) {
+            const action = await recoverIfStillRunning(cliErrorMessage(result, 'non-terminal wait'));
+            if (action === 'retry') continue;
+            if (action === 'stop') return;
+            throw new Error('Perch wait did not confirm a terminal state; inspect the worker before retrying.');
+          }
           let parsed: { status?: string; error?: string; queuedNotDelivered?: number; reason?: string } | undefined;
           try { parsed = parseJson(result.stdout) as typeof parsed; } catch {}
           status = parsed?.status && ['completed', 'failed', 'needs_input', 'interrupted'].includes(parsed.status)
@@ -1481,6 +1529,9 @@ export default function (pi: ExtensionAPI) {
         }
         updatePerchUi();
         if (notify) deliverAsyncNotification(id, 'failed', task, message, undefined, receiptRecorded);
+      } finally {
+        if (entry.timer) clearInterval(entry.timer);
+        if (watchers.get(id)?.generation === generation) watchers.delete(id);
       }
     })();
   }
@@ -1924,6 +1975,23 @@ export default function (pi: ExtensionAPI) {
     };
   }
 
+  // 校验本地是否持有与目标 ID 匹配的托管启动代际，避免缺失代际时盲调 CLI close 误杀同 ID 替换或复用 PID 进程。
+  function hasManagedGeneration(id: string): boolean {
+    const identity = managedIdentities.get(id);
+    return !!identity && identity.id === id && typeof identity.generation === 'string' && identity.generation.length > 0;
+  }
+
+  // 记录并检测缺失代际的重复 close：首次交由 managedCloseArgs 返回自解释指引，第 2 次起触发同目标熔断止损。
+  function rejectMissingGenerationClose(id: string, key: string, force: boolean): never {
+    const attempts = (missingGenerationCloseAttempts.get(key) ?? 0) + 1;
+    missingGenerationCloseAttempts.set(key, attempts);
+    if (attempts >= 2) {
+      throw new Error(`STOP RETRYING close for ${id}: managed worker generation is still unavailable (blocked attempt #${attempts}). Repeating perch op=close (even with force=true) cannot bypass a missing startup generation — this guard prevents terminating a reused PID or same-ID replacement. Use perch op=send id="${id}" steer=true to halt a running worker, inspect with perch op=list/history, or verify the process externally and restart the parent session.`);
+    }
+    managedCloseArgs(id, managedIdentities.get(id), force, true);
+    throw new Error('Managed worker generation is unavailable; inspect the worker before closing.');
+  }
+
   async function closeTrackedWorker(
     id: string,
     signal?: AbortSignal,
@@ -1943,6 +2011,11 @@ export default function (pi: ExtensionAPI) {
     closingWorkers.add(id);
     let attempted = false;
     try {
+      // 缺失启动代际且无在途启动/恢复时立即拦截，既避免运行态分支误导“传 force=true”，也避免重试循环反复查询 list。
+      const preTask = tasks.get(id);
+      if (!pending.length && !preTask?.pane && (ownedSessions.has(id) || preTask?.mode === 'managed') && !hasManagedGeneration(id)) {
+        rejectMissingGenerationClose(id, key, options?.force === true);
+      }
       // 先占位再查询，防止查询期间另一条关闭或发送路径越过屏障。
       if (!options?.force && !pending.length) {
         const live = await readLiveWorkerInfo(id, tasks.get(id)?.provider, signal);
@@ -1962,7 +2035,11 @@ export default function (pi: ExtensionAPI) {
         paneClosed = await closePaneRef(pane);
         if (!paneClosed) throw new Error(`Close outcome for ${id} is unknown; inspect the pane before retrying.`);
       } else {
-        const args = managedCloseArgs(id, managedIdentities.get(id), options?.force === true, ownedSessions.has(id) || task?.mode === 'managed');
+        const isOwnedManaged = ownedSessions.has(id) || task?.mode === 'managed';
+        if (isOwnedManaged && !hasManagedGeneration(id)) {
+          rejectMissingGenerationClose(id, key, options?.force === true);
+        }
+        const args = managedCloseArgs(id, managedIdentities.get(id), options?.force === true, isOwnedManaged);
         attempted = true;
         const result = await runPerchCli(args, { signal, timeoutMs: 15000 });
         let receipt: { id?: string; closed?: boolean } | undefined;
@@ -1987,6 +2064,7 @@ export default function (pi: ExtensionAPI) {
         uncertainCloses.delete(target);
         managedIdentities.delete(target);
         closeObservations.delete(workerKey(target));
+        missingGenerationCloseAttempts.delete(workerKey(target));
         removePaneFromStack(target);
         if (closedTask) retireTask(closedTask);
         if (closedTask?.boardRoot) {
@@ -2067,6 +2145,7 @@ export default function (pi: ExtensionAPI) {
     sessionEpoch++;
     readFingerprints.clear();
     turnPollCounts.clear();
+    missingGenerationCloseAttempts.clear();
     clearTimeout(notificationTimer);
     notificationTimer = undefined;
     pendingEvents.clear();
@@ -2122,8 +2201,10 @@ export default function (pi: ExtensionAPI) {
         const parsed = parseJson(started.stdout) as { id?: string; _identity?: { id?: string; generation?: string } } | undefined;
         if (!parsed?.id) throw new Error('review session start did not return an ID');
         id = parsed.id;
-        if (parsed._identity?.id === id && typeof parsed._identity.generation === 'string' && parsed._identity.generation) managedIdentities.set(id, { id, generation: parsed._identity.generation });
-        else managedIdentities.delete(id);
+        if (parsed._identity?.id === id && typeof parsed._identity.generation === 'string' && parsed._identity.generation) {
+          managedIdentities.set(id, { id, generation: parsed._identity.generation });
+          missingGenerationCloseAttempts.delete(workerKey(id));
+        } else managedIdentities.delete(id);
         roleReviewers.set(role.name, id);
         ownedSessions.add(id);
         sent = await send(id);
@@ -2376,7 +2457,7 @@ export default function (pi: ExtensionAPI) {
       approval: 'write',
       loadMode: 'essential',
       strict: false,
-      description: 'Inspect and update this root session’s shared work items and decisions. Unchanged snapshot reads are summarized; pass full=true to read the full result again.\nCommon ops & exact params:\n- snapshot: list items/decisions (optional item or decision ID for details)\n- create: title (<=80 chars), description, criteria (optional parentId)\n- edit: item, optional title/description/criteria/priority\n- assign: item, worker, role ("execute" | "review")\n- progress: item, text (set handoff=true for durable findings/blockers/next steps)\n- submit / release / cancel: item, text\n- approve / accept: item, text (main can directly approve/accept awaiting_review items atomically)\n- archive: item (optional text; archives done or cancelled items)\n- reject: item, target ("same" | "pool"), text\n- decide: title, text (optional items[]) — NOTE: decision body uses "text", NOT "decision"!\n- note_decision: decision (ID), revision, text\n- replace: decision (ID), revision, title, text (optional items[])',
+      description: 'Inspect and update this root session’s shared work items and decisions. Unchanged snapshot reads are summarized; pass full=true to read the full result again.\nCommon ops & exact params:\n- snapshot: list items/decisions (optional item or decision ID for details)\n- create: title (<=80 chars), description, criteria (optional parentId)\n- edit: item, optional title/description/criteria/priority\n- assign: item, worker, role ("execute" | "review") — for already-live workers only; when spawning a new worker via perch op=start, pass item+boardRole on perch start instead of pre-calling board op=assign\n- progress: item, text (set handoff=true for durable findings/blockers/next steps)\n- submit / release / cancel: item, text\n- approve / accept: item, text (main can directly approve/accept awaiting_review items atomically)\n- archive: item (optional text; only done or cancelled items — approve/accept or cancel first)\n- reject: item, target ("same" | "pool"), text\n- decide: title, text (optional items[]) — NOTE: decision body uses "text", NOT "decision"!\n- note_decision: decision (ID), revision, text\n- replace: decision (ID), revision, title, text (optional items[])',
       parameters: type({
         op: 'string > 0',
         'item?': 'string | null',
@@ -2458,7 +2539,7 @@ export default function (pi: ExtensionAPI) {
       approval: 'exec',
       loadMode: 'essential',
       strict: false,
-      description: 'Delegate work to Perch worker agents (agy, omp, codex, claude). Use start to dispatch, send to reuse a worker, list to inspect workers, history to read a finished reply, and close when done. By default, active workers notify the director automatically when they finish; do not repeatedly poll history, wait, list, or board snapshot for progress. Read a completed reply or board item once when needed for a decision. Unchanged reads are summarized; use full=true to read the full result again.',
+      description: 'Delegate work to Perch worker agents (agy, omp, codex, claude). Use start to dispatch, send to reuse a worker, list to inspect workers, history to read a finished reply, and close when done. When binding a board item on start or send, ALWAYS pass BOTH item and boardRole ("execute" | "review") together, and do NOT pre-call board op=assign before perch op=start (perch start reserves and assigns the item atomically). By default, active workers notify the director automatically when they finish; do not repeatedly poll history, wait, list, or board snapshot for progress. Read a completed reply or board item once when needed for a decision. Unchanged reads are summarized; use full=true to read the full result again.',
       parameters: type({
         op: "'list' | 'start' | 'send' | 'wait' | 'history' | 'resume' | 'close'",
         'role?': 'string | null',
@@ -2631,7 +2712,10 @@ export default function (pi: ExtensionAPI) {
           const model = params.model ?? roleCfg?.model;
           if (params.prompt !== undefined && !params.prompt.trim()) throw new Error('prompt must not be empty');
           if ((params.item !== undefined) !== (params.boardRole !== undefined)) {
-            throw new Error('Binding a board item requires both item and boardRole (execute or review).');
+            const example = params.item !== undefined
+              ? `Pass boardRole="execute" (or "review") alongside item="${params.item}", e.g. { op: "start", ..., item: "${params.item}", boardRole: "execute" }. Do not pre-call board op=assign before perch op=start.`
+              : `Pass item="<board-item-id>" alongside boardRole="${params.boardRole}", e.g. { op: "start", ..., item: "i-...", boardRole: "${params.boardRole}" }.`;
+            throw new Error(`Binding a board item requires both item and boardRole (execute or review). ${example}`);
           }
 
           const heartbeatMs = resolveHeartbeatMs(params.heartbeatSeconds, config, perchModeEnabled);
@@ -2927,8 +3011,10 @@ export default function (pi: ExtensionAPI) {
             if (!started?.id) throw new Error('perch start did not return a session ID');
             const { _identity, ...publicStarted } = started;
             const managedIdentity = _identity?.id === started.id && typeof _identity.generation === 'string' && _identity.generation ? { id: started.id, generation: _identity.generation } : undefined;
-            if (managedIdentity) managedIdentities.set(started.id, managedIdentity);
-            else managedIdentities.delete(started.id);
+            if (managedIdentity) {
+              managedIdentities.set(started.id, managedIdentity);
+              missingGenerationCloseAttempts.delete(workerKey(started.id));
+            } else managedIdentities.delete(started.id);
             if (operation) operation.id = started.id;
             if (stopping || epoch !== sessionEpoch) {
               // 迟到启动也必须保留未确认关闭的名额，避免新主控再次超配。
@@ -3010,7 +3096,10 @@ export default function (pi: ExtensionAPI) {
           const rawMessage = params.text ?? params.prompt;
           if (!rawMessage || !rawMessage.trim()) throw new Error('perch send requires non-empty text');
           if ((params.item !== undefined) !== (params.boardRole !== undefined)) {
-            throw new Error('Binding a board item requires both item and boardRole (execute or review).');
+            const example = params.item !== undefined
+              ? `Pass boardRole="execute" (or "review") alongside item="${params.item}", e.g. { op: "send", id: "${targetId}", text: "...", item: "${params.item}", boardRole: "execute" }.`
+              : `Pass item="<board-item-id>" alongside boardRole="${params.boardRole}", e.g. { op: "send", id: "${targetId}", text: "...", item: "i-...", boardRole: "${params.boardRole}" }.`;
+            throw new Error(`Binding a board item requires both item and boardRole (execute or review). ${example}`);
           }
           const heartbeatMs = resolveHeartbeatMs(params.heartbeatSeconds, config, perchModeEnabled);
           const taskName = sanitizeName(params.name);
@@ -3834,14 +3923,57 @@ export default function (pi: ExtensionAPI) {
             }
             if (req.op === 'history') {
               if (!('limit' in req) || (req.limit !== null && (typeof req.limit !== 'number' || !Number.isSafeInteger(req.limit) || req.limit <= 0))) throw new Error('Invalid limit');
-              const rows = [];
-              for (const entry of ctx.sessionManager.getBranch()) {
-                if (entry.type !== 'message' || !['user', 'assistant'].includes(entry.message?.role)) continue;
-                const content = entry.message.content;
-                const text = typeof content === 'string' ? content : Array.isArray(content) ? content.filter(part => part.type === 'text').map(part => part.text).join('') : '';
-                if (text) rows.push({ role: entry.message.role, text });
+              const rows: Array<{ role: string; text: string }> = [];
+              // 仅在原生 TUI 处于 running 时追踪最近工具调用，使用 role:'progress' 避免污染终态正文。
+              let activeToolCalls = 0;
+              let recentTools: string[] = [];
+              let lastToolAt = '';
+              for (const entry of ctx.sessionManager.getBranch() as Array<{ type?: string; timestamp?: unknown; message?: { role?: string; content?: unknown; timestamp?: unknown } }>) {
+                if (entry.type !== 'message' || !['user', 'assistant'].includes(entry.message?.role ?? '')) continue;
+                const role = entry.message!.role!;
+                const content = entry.message!.content;
+                const parts = Array.isArray(content) ? content as Array<{ type?: string; text?: unknown; name?: unknown }> : [];
+                const text = typeof content === 'string'
+                  ? content
+                  : parts.filter(part => part?.type === 'text' && typeof part.text === 'string').map(part => part.text as string).join('');
+                if (text) rows.push({ role, text });
+                if (role === 'user') {
+                  activeToolCalls = 0;
+                  recentTools = [];
+                  lastToolAt = '';
+                } else {
+                  const calls = parts.filter(part => part && (part.type === 'toolCall' || part.type === 'tool_use'));
+                  if (calls.length > 0) {
+                    activeToolCalls += calls.length;
+                    for (const call of calls) {
+                      const toolName = typeof call.name === 'string' ? call.name.trim() : '';
+                      if (toolName) recentTools.push(toolName);
+                    }
+                    if (recentTools.length > 3) recentTools = recentTools.slice(-3);
+                    const rawTs = entry.timestamp ?? entry.message?.timestamp;
+                    if (typeof rawTs === 'string' && rawTs.trim()) lastToolAt = rawTs.trim();
+                    else if (typeof rawTs === 'number' && Number.isFinite(rawTs) && rawTs > 0) {
+                      try { lastToolAt = new Date(rawTs).toISOString(); } catch {}
+                    }
+                  } else if (text.trim()) {
+                    activeToolCalls = 0;
+                    recentTools = [];
+                    lastToolAt = '';
+                  }
+                }
               }
-              const selected = req.limit === null ? rows : rows.slice(-req.limit);
+              const showProgress = sessionStatus(ctx) === 'running'
+                && activeToolCalls > 0
+                && (req.limit === null || req.limit >= 2);
+              const selected = showProgress
+                ? [
+                    ...(req.limit === null ? rows : rows.slice(-(req.limit - 1))),
+                    {
+                      role: 'progress',
+                      text: `[running] ${activeToolCalls} tool call(s) in progress (${recentTools.length ? `latest: ${recentTools.join(', ')}` : 'working'}${lastToolAt ? ` @ ${lastToolAt}` : ''}).`,
+                    },
+                  ]
+                : (req.limit === null ? rows : rows.slice(-req.limit));
               const response = JSON.stringify({ ok: true, messages: selected });
               if (Buffer.byteLength(response) > 16 * 1024 * 1024) throw new Error('History exceeds response limit');
               socket.end(response + '\n');
@@ -3932,6 +4064,7 @@ export default function (pi: ExtensionAPI) {
     lastReviewedHash.clear();
     tasks.clear();
     retiredWorkers.clear();
+    missingGenerationCloseAttempts.clear();
     warnedPromptMessages.clear();
     rightPaneStack.length = 0;
     boardBridge.close();

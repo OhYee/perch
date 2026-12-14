@@ -15,7 +15,7 @@ export async function followConversation({ read, id, title, lang, style, quote, 
     while (!closed) {
       const result = await read();
       if (closed) break;
-      if (!Array.isArray(result) || result.some(m => !m || !['user', 'assistant'].includes(m.role) || typeof m.text !== 'string')) {
+      if (!Array.isArray(result) || result.some(m => !m || !['user', 'assistant', 'progress'].includes(m.role) || typeof m.text !== 'string')) {
         throw Error(tr('Invalid conversation history', '会话历史无效'));
       }
       const current = result.slice(-20).map(({ role, text }) => ({ role, text }));
@@ -37,7 +37,8 @@ export async function followConversation({ read, id, title, lang, style, quote, 
         print(tr('Conversation updated:', '会话已更新：'), 2);
       }
       for (const { role, text } of changed) {
-        print(`${style(`[${role === 'user' ? tr('user', '用户') : tr('assistant', '助手')}]`, 36)} ${multiline(text)}`);
+        const roleLabel = role === 'user' ? tr('user', '用户') : role === 'progress' ? tr('progress', '进度') : tr('assistant', '助手');
+        print(`${style(`[${roleLabel}]`, 36)} ${multiline(text)}`);
       }
       if (!current.length && (previous === null || previous.length)) print(tr('No chat messages yet.', '暂无聊天消息。'), 2);
       previous = current;

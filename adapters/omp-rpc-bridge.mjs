@@ -118,12 +118,107 @@ async function checkedState(timeoutMs) {
   return state;
 }
 
+// 综合判定 OMP 运行时是否已完全稳定（未流式输出且未处于自动重试）。
+function isStateSettled(state) {
+  return state?.isSettled === true && state.isStreaming !== true && state.isRetrying !== true;
+}
+
+// 比较两条时间戳，优先返回更晚的活动时间；无法解析时退回非空值。
+function fresherTimestamp(a, b) {
+  if (!a) return b;
+  if (!b) return a;
+  const ta = Date.parse(a);
+  const tb = Date.parse(b);
+  if (Number.isFinite(ta) && Number.isFinite(tb)) return tb >= ta ? b : a;
+  return b;
+}
+
+// 归一化消息或事件中的活动时间戳为 ISO 字符串，异常值返回空串。
+function formatActivityTimestamp(value) {
+  if (typeof value === 'string' && value.trim()) return value.trim();
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    try { return new Date(value).toISOString(); } catch {}
+  }
+  return '';
+}
+
+// 仅在运行态汇总最近未出终态正文前的工具调用与自动重试进度，绝不暴露工具参数。
+function summarizeRunningProgress(rawMessages, liveTurn) {
+  let msgToolCalls = 0;
+  let msgRecentTools = [];
+  let msgLastAt = '';
+  for (const message of rawMessages) {
+    if (message?.role === 'user') {
+      msgToolCalls = 0;
+      msgRecentTools = [];
+      msgLastAt = '';
+      continue;
+    }
+    if (message?.role !== 'assistant') continue;
+    const parts = Array.isArray(message.content) ? message.content : [];
+    const calls = parts.filter(part => part && (part.type === 'toolCall' || part.type === 'tool_use'));
+    const hasText = typeof message.content === 'string'
+      ? message.content.trim().length > 0
+      : parts.some(part => part?.type === 'text' && typeof part.text === 'string' && part.text.trim().length > 0);
+    if (calls.length > 0) {
+      msgToolCalls += calls.length;
+      for (const call of calls) {
+        const name = typeof call.name === 'string' ? call.name.trim() : '';
+        if (name) msgRecentTools.push(name);
+      }
+      if (msgRecentTools.length > 3) msgRecentTools = msgRecentTools.slice(-3);
+      const ts = formatActivityTimestamp(message.timestamp ?? message.createdAt ?? message.created_at);
+      if (ts) msgLastAt = ts;
+    } else if (hasText) {
+      msgToolCalls = 0;
+      msgRecentTools = [];
+      msgLastAt = '';
+    }
+  }
+  const liveCount = Number.isSafeInteger(liveTurn?.liveToolCalls) ? liveTurn.liveToolCalls : 0;
+  const totalToolCalls = Math.max(msgToolCalls, liveCount);
+  const liveRecentTools = Array.isArray(liveTurn?.liveRecentTools) ? liveTurn.liveRecentTools.slice(-3) : [];
+  // 实时 RPC 工具计数领先历史消息时，优先展示更新的实时工具列表与更晚时间戳。
+  const recentTools = liveCount > msgToolCalls && liveRecentTools.length
+    ? liveRecentTools
+    : (msgRecentTools.length ? msgRecentTools : liveRecentTools);
+  const lastAt = fresherTimestamp(msgLastAt, formatActivityTimestamp(liveTurn?.lastActivityAt));
+  const atText = lastAt ? ` @ ${lastAt}` : '';
+  if (totalToolCalls > 0) {
+    const toolsText = recentTools.length ? `latest: ${recentTools.join(', ')}` : 'working';
+    return { role: 'progress', text: `[running] ${totalToolCalls} tool call(s) in progress (${toolsText}${atText}).` };
+  }
+  if (liveTurn?.retrying) {
+    return { role: 'progress', text: `[running] auto-retrying after transient stream error${atText}.` };
+  }
+  return null;
+}
+
+// 确认终态前核验实时状态：若在途期间收到新收敛信号则置 recheckFinalize 循环复查，避免同 chunk 竞态死锁。
 async function finishCompleted(turn) {
-  if (turn.finalizing || turn.done) return;
+  if (turn.done) return;
+  if (turn.finalizing) {
+    turn.recheckFinalize = true;
+    return;
+  }
   turn.finalizing = true;
   try {
-    await checkedState();
-    endTurn(turn, { turnId: turn.id, status: 'completed' });
+    for (;;) {
+      turn.recheckFinalize = false;
+      const state = await checkedState();
+      if (turn.done) return;
+      if (turn.retrying || !isStateSettled(state)) {
+        if (turn.recheckFinalize) continue;
+        turn.finalizing = false;
+        return;
+      }
+      if (turn.lastAssistantStopReason === 'error') {
+        endTurn(turn, { turnId: turn.id, status: 'failed', error: turn.lastAssistantError || 'OMP turn ended with stopReason=error' });
+        return;
+      }
+      endTurn(turn, { turnId: turn.id, status: 'completed' });
+      return;
+    }
   } catch (error) {
     endTurn(turn, { turnId: turn.id, status: 'failed', error: error.message });
   }
@@ -201,6 +296,47 @@ function acceptFrame(frame) {
   }
   const turn = active;
   if (!turn || turn.done) return;
+  if (frame.type === 'tool_execution_start') {
+    turn.liveToolCalls = (turn.liveToolCalls ?? 0) + 1;
+    const toolName = typeof frame.toolName === 'string' ? frame.toolName.trim() : '';
+    if (toolName) {
+      turn.liveRecentTools = [...(turn.liveRecentTools ?? []), toolName].slice(-3);
+    }
+    turn.lastActivityAt = new Date().toISOString();
+    return;
+  }
+  if (frame.type === 'tool_execution_end') {
+    turn.lastActivityAt = new Date().toISOString();
+    return;
+  }
+  if (frame.type === 'auto_retry_start') {
+    turn.retrying = true;
+    turn.lastActivityAt = new Date().toISOString();
+    return;
+  }
+  if (frame.type === 'auto_retry_end') {
+    turn.retrying = false;
+    turn.lastActivityAt = new Date().toISOString();
+    if (turn.yielded) void finishCompleted(turn);
+    return;
+  }
+  if (frame.type === 'message_end' && frame.message?.role === 'assistant') {
+    turn.lastAssistantStopReason = typeof frame.message.stopReason === 'string' ? frame.message.stopReason : undefined;
+    turn.lastAssistantError = typeof frame.message.errorMessage === 'string' && frame.message.errorMessage.trim()
+      ? frame.message.errorMessage.slice(0, 512)
+      : undefined;
+    const parts = Array.isArray(frame.message.content) ? frame.message.content : [];
+    const hasToolCall = parts.some(part => part && (part.type === 'toolCall' || part.type === 'tool_use'));
+    const hasText = typeof frame.message.content === 'string'
+      ? frame.message.content.trim().length > 0
+      : parts.some(part => part?.type === 'text' && typeof part.text === 'string' && part.text.trim().length > 0);
+    if (hasText && !hasToolCall) {
+      turn.liveToolCalls = 0;
+      turn.liveRecentTools = [];
+    }
+    turn.lastActivityAt = new Date().toISOString();
+    return;
+  }
   if (frame.type === 'prompt_result' && frame.id === turn.id) {
     if (frame.status === 'aborted') endTurn(turn, { turnId: turn.id, status: 'interrupted' });
     else if (frame.status === 'error') endTurn(turn, { turnId: turn.id, status: 'failed', error: typeof frame.error?.message === 'string' ? frame.error.message.slice(0, 512) : 'OMP prompt failed' });
@@ -253,8 +389,8 @@ async function initialize() {
 }
 
 function liveStatus(state) {
-  if (active || pendingSteers.size || state.isSettled === false) return 'running';
-  return state.isSettled === true ? 'idle' : 'unknown';
+  if (active || pendingSteers.size || state.isSettled === false || state.isStreaming === true || state.isRetrying === true) return 'running';
+  return isStateSettled(state) ? 'idle' : 'unknown';
 }
 
 // 提取 OMP 运行时真实生效的思考档位与模型标识，仅在非空时透传。
@@ -282,7 +418,7 @@ async function waitForIdle(timeoutMs, socket) {
     if (socket.destroyed) return null;
     if (active?.result?.status === 'needs_input') return { status: 'needs_input' };
     // 查询期间发生纠偏或回执，旧快照不能证明纠偏后的状态已稳定。
-    if (!hadPendingSteer && generation === steerGeneration && !active && pendingSteers.size === 0 && state.isSettled === true) {
+    if (!hadPendingSteer && generation === steerGeneration && !active && pendingSteers.size === 0 && isStateSettled(state)) {
       if (latest?.result && ['failed', 'interrupted'].includes(latest.result.status)) {
         return { status: latest.result.status, ...(latest.result.error ? { error: latest.result.error } : {}) };
       }
@@ -305,19 +441,19 @@ async function handleRequest(req, socket) {
       const state = await checkedState();
       // 首轮尚未获准入回执时不可纠偏，避免消息先于首轮送达或重复投递。
       if (active && !active.admitted) throw new Error('OMP prompt admission is pending; steer was not delivered');
-      if (active || state.isSettled !== true) {
+      if (active || !isStateSettled(state)) {
         await rpc('steer', { message: req.text });
         return { steered: true, ...(active ? { turnId: active.id } : {}) };
       }
     }
     if (active) throw new Error('OMP session is busy');
-    const turn = { id: randomUUID(), admitted: false, yielded: false, finalizing: false, done: false, result: null };
+    const turn = { id: randomUUID(), admitted: false, yielded: false, finalizing: false, recheckFinalize: false, done: false, result: null };
     active = turn;
     const rolePrefix = pendingRolePrefix;
     pendingRolePrefix = undefined;
     try {
       const state = await checkedState();
-      if (state.isSettled !== true) {
+      if (!isStateSettled(state)) {
         if (req.steer === true) {
           if (active === turn) active = null;
           await rpc('steer', { message: req.text });
@@ -350,7 +486,7 @@ async function handleRequest(req, socket) {
     destroyOtherConnections(socket);
     if (child.exitCode === null && child.signalCode === null) {
       const exited = new Promise(resolve => child.once('exit', resolve));
-      if (state?.isSettled) child.stdin.end();
+      if (isStateSettled(state)) child.stdin.end();
       else child.kill('SIGTERM');
       const force = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, 1000);
       force.unref?.();
@@ -362,7 +498,7 @@ async function handleRequest(req, socket) {
     child.unref?.();
     // OMP lazily writes its journal after the first turn. Preserve an empty
     // conversation on explicit close, never replace or truncate an existing journal.
-    if (state?.messageCount === 0 && state?.isSettled) {
+    if (state?.messageCount === 0 && isStateSettled(state)) {
       const header = { type: 'session', version: 3, id: sessionId, cwd: process.cwd(), timestamp: new Date().toISOString() };
       await writeFile(sessionFile, JSON.stringify(header) + '\n', { flag: 'wx', mode: 0o600 }).catch(error => { if (error.code !== 'EEXIST') throw error; });
     }
@@ -381,8 +517,14 @@ async function handleRequest(req, socket) {
       const text = typeof message.content === 'string' ? message.content : Array.isArray(message.content) ? message.content.filter(part => part?.type === 'text' && typeof part.text === 'string').map(part => part.text).join('') : '';
       if (text) messages.push({ role: message.role, text });
     }
-    await checkedState();
-    const selected = req.limit === null ? messages : messages.slice(-req.limit);
+    const finalState = await checkedState();
+    const isRunning = liveStatus(finalState) === 'running';
+    const progress = isRunning && (req.limit === null || req.limit >= 2)
+      ? summarizeRunningProgress(result.data.messages, active)
+      : null;
+    const selected = progress
+      ? [...(req.limit === null ? messages : messages.slice(-(req.limit - 1))), progress]
+      : (req.limit === null ? messages : messages.slice(-req.limit));
     if (Buffer.byteLength(JSON.stringify(selected)) > 16 * 1024 * 1024) throw new Error('OMP history exceeds response limit');
     return { messages: selected };
   }

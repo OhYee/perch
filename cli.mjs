@@ -20,7 +20,7 @@ import { parseAgyModel } from './adapters/agy-model.mjs';
 const providers = ['omp', 'codex', 'claude', 'agy'];
 const labels = {
   session: '会话', process: '进程', yes: '是', no: '否', live: '实时', persisted: '已保存',
-  user: '用户', assistant: '助手', system: '系统', tool: '工具', developer: '开发者',
+  user: '用户', assistant: '助手', progress: '进度', system: '系统', tool: '工具', developer: '开发者',
   completed: '已完成', timeout: '等待超时', needs_input: '需要人工输入', failed: '失败', interrupted: '已中断',
 };
 let lang = 'en';

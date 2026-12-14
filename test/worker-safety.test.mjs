@@ -48,6 +48,7 @@ test('owned close uses its original generation and never falls back to a bare cl
   assert.deepEqual(args, ['--perch-internal-managed', JSON.stringify(original), 'close', id, '--force', '--json']);
   assert.notEqual(JSON.parse(args[1]).generation, 'new-generation');
   assert.throws(() => managedCloseArgs(id, undefined, true, true), /generation/i);
+  assert.throws(() => managedCloseArgs(id, undefined, false, true), /Managed worker generation is unavailable.*Do not repeat.*force=true/is);
   assert.throws(() => managedCloseArgs(id, { id: 'omp:other', generation: 'new-generation' }, true, true), /generation/i);
   assert.deepEqual(managedCloseArgs(id, undefined, false, false), ['close', id, '--json']);
 });
