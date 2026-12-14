@@ -147,8 +147,8 @@ process.stdin.on('end', () => {
   h.ctx.mode = mode;
   await h.handlers.get('session_start')({}, h.ctx);
   const pending = [];
-  const call = params => {
-    const promise = h.tools.get('perch').execute('race', params, undefined, undefined, h.ctx);
+  const call = (params, signal) => {
+    const promise = h.tools.get('perch').execute('race', params, signal, undefined, h.ctx);
     pending.push(promise); promise.catch(() => {}); return promise;
   };
   const calls = async () => (await readFile(join(dir, 'calls'), 'utf8').catch(() => '')).trim().split('\n').filter(Boolean).map(JSON.parse);
@@ -473,6 +473,59 @@ test('idle reaper waits for a fresh completion after unknown delivery', t => wit
   await reap();
   assert.equal((await closes()).length, 1);
 }, idleReapOptions));
+
+for (const outcome of ['monitor not ready', 'aborted send', 'watcher stops during probe']) {
+  test(`unknown steer preserves completion notification and capacity after ${outcome}`, t => withRaceFixture(async f => {
+    const id = await completeRaceWorker(f);
+    const history = [{ role: 'user', text: 'active task' }, { role: 'assistant', text: 'active task completed' }];
+    const watcherStops = outcome === 'watcher stops during probe';
+    const notReady = { code: 2, reply: { id, status: 'timeout', reason: 'monitor_not_ready', error: 'wait unavailable' } };
+    await f.plan({ wait: { gate: 'active-steer-turn', ...(watcherStops ? notReady : {}) } });
+    await f.call({ op: 'send', id, text: 'active task', notify: true });
+    await f.entered('active-steer-turn');
+
+    const aborted = outcome === 'aborted send';
+    await f.plan({
+      send: aborted ? { gate: 'steer-in-flight' } : { code: 1, reply: { accepted: null } },
+      ...(watcherStops ? { wait: { gate: 'restarted-steer-turn' } } : {}),
+      'wait:probe': { ...notReady, ...(watcherStops ? { gate: 'steer-probe' } : {}) },
+      'history:all': { reply: history },
+    });
+    const controller = new AbortController();
+    const steered = f.call({ op: 'send', id, text: 'extra instruction', steer: true, notify: false }, controller.signal);
+    if (watcherStops) {
+      await f.entered('steer-probe');
+      await f.release('active-steer-turn');
+      await until(async () => (await f.call({ op: 'list', owned: true })).details[0]?.error === 'wait unavailable');
+      await f.release('steer-probe');
+    }
+    if (aborted) {
+      await f.entered('steer-in-flight');
+      controller.abort();
+      await assert.rejects(steered, { name: 'AbortError' });
+    } else {
+      assert.equal((await steered).details.accepted, null);
+    }
+
+    const later = Date.now() + 1000;
+    const clock = t.mock.method(Date, 'now', () => later);
+    try { await f.h.handlers.get('before_agent_start')({}, f.h.ctx); }
+    finally { clock.mock.restore(); }
+    assert.equal((await f.calls()).some(c => c.args[0] === 'close'), false);
+    const start = () => f.call({ op: 'start', provider: 'omp', native: false });
+    await assert.rejects(start(), /maxConcurrent/);
+
+    await f.release(watcherStops ? 'restarted-steer-turn' : 'active-steer-turn');
+    await until(() => f.h.sentMessages.length === 1);
+    const { message } = f.h.sentMessages[0];
+    assert.equal(message.details.workers[0].status, 'completed');
+    assert.match(message.content, /turn #2.*active task completed/);
+    if (!aborted) assert.equal((await steered).details.notify, true);
+    assert.equal(await f.state(id), 'completed');
+    assert.ok((await start()).details.id);
+    assert.equal((await f.calls()).some(c => c.args[0] === 'close'), false);
+  }, idleReapOptions));
+}
 
 for (const gated of [false, true]) {
   test(`idle reaper protects a same-ID replacement${gated ? ' while resume is pending' : ''}`, t => withRaceFixture(async f => {

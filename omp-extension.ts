@@ -975,6 +975,7 @@ export default function (pi: ExtensionAPI) {
   ): Promise<{ accepted: boolean | null; running?: boolean; notify: boolean; warning?: string }> {
     checkOperation(options.operation);
     const task = tasks.get(id);
+    const monitoredSteerTurn = options.steer && task?.state === 'running' && watchers.get(id)?.notify ? task.turnSeq : undefined;
     if (task?.pendingRoleInFlight) throw new Error('The first role prompt is still being delivered.');
     const pendingRole = task?.pendingRolePrompt;
     if (task && pendingRole) {
@@ -988,6 +989,15 @@ export default function (pi: ExtensionAPI) {
       const current = tasks.get(id);
       if (options.monitor || current) uncertainWorkers.add(id);
       if (!current || stopping || (options.operation && options.operation.epoch !== sessionEpoch)) return;
+      if (options.steer && current.state === 'running') {
+        // 未确认的 steer 不替换正在运行的轮次。保留 watcher，隔离发送前发起的显式 wait。
+        tasks.set(id, { ...current, finishedAt: undefined, acknowledgedAt: undefined, pendingRoleInFlight: false });
+        const notify = options.notify || (current === task && current.turnSeq === monitoredSteerTurn);
+        if (!watchers.has(id) && !options.operation?.closed && (notify || options.monitor)) {
+          startWatcher(id, options.heartbeatMs, notify);
+        }
+        return watchers.get(id);
+      }
       cancelWatcher(id);
       terminalReads.get(id)?.controller.abort();
       terminalReads.delete(id);
@@ -1089,10 +1099,11 @@ export default function (pi: ExtensionAPI) {
             warning: 'Delivery confirmation timed out, but the worker is running; async watcher attached. Do not resend.',
           };
         }
-        markUncertainDelivery();
+        const watcher = markUncertainDelivery();
         return {
           accepted: null,
-          notify: false,
+          ...(watcher ? { running: true } : {}),
+          notify: watcher?.notify === true,
           warning: `Delivery outcome is unknown; do not resend. ${cliErrorMessage(result, 'perch send failed')}`,
         };
       }
