@@ -11,6 +11,7 @@ if (argv.length !== 2 || argv[0] !== 'acp' || argv[1] !== '--dangerously-skip-pe
 
 let sessionId = `fixture/opaque:${randomUUID()}`;
 let model = 'fixture-default';
+let thoughtLevel = 'high';
 let messages = [];
 let closeAllowed = true;
 const privateText = 'fixture-private-provider-value';
@@ -28,7 +29,10 @@ const options = () => [{
   options: [{ group: 'available', name: 'Available', options: [
     { value: 'fixture-default', name: 'Default' }, { value: 'fixture-model', name: 'Fixture' },
   ] }],
-}];
+}, ...(model === 'fixture-model' ? [{
+  category: 'thought_level', id: 'select-effort', name: 'Thinking Level', type: 'select', currentValue: thoughtLevel,
+  options: ['low', 'medium', 'high', 'xhigh'].map(value => ({ value, name: value })),
+}] : [])];
 
 // 由测试明确放行首个真实进度和终态，避免依赖子进程启动速度。
 function gate(phase, callback) {
@@ -129,8 +133,12 @@ createInterface({ input: process.stdin }).on('line', line => {
       if (store) writeFileSync(store, JSON.stringify({ sessionId, model, messages }));
       return result(id, { sessionId, configOptions: options() });
     case 'session/set_config_option':
-      if (params?.sessionId !== sessionId || params.configId !== 'select-model' || params.value !== 'fixture-model') return error(id, -32602);
-      if (startup !== 'ignore-model') model = params.value;
+      if (params?.sessionId !== sessionId) return error(id, -32602);
+      if (params.configId === 'select-model' && params.value === 'fixture-model') {
+        if (startup !== 'ignore-model') model = params.value;
+      } else if (params.configId === 'select-effort' && model === 'fixture-model' && params.value === 'medium') {
+        thoughtLevel = params.value;
+      } else return error(id, -32602);
       return result(id, { configOptions: options() });
     case 'session/load': {
       if (startup === 'deny-load' || !store || !existsSync(store)) return error(id, -32602);

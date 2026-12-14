@@ -139,6 +139,27 @@ test('AGY native launches an interactive argv with an optional literal prompt an
   await assert.rejects(readFile(marker), { code: 'ENOENT' });
 });
 
+test('AGY native maps a model suffix to a hyphen and rejects invalid suffixes', async t => {
+  const f = await fixture(t);
+  const run = model => f.run('start', 'agy', '--native', '--pane', 'right', '--model', model);
+  const result = run('gemini-4-hydrogen:medium');
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(await f.providers(), [
+    ['--dangerously-skip-permissions', '--model', 'gemini-4-hydrogen-medium'],
+  ]);
+  for (const [model, error] of [
+    ['gemini-4-hydrogen:max', /Invalid Antigravity CLI thought level/],
+    ['gemini-4-hydrogen:', /Expected an Antigravity CLI model in model:level format/],
+    [':medium', /Expected an Antigravity CLI model in model:level format/],
+    ['gemini-4-hydrogen:medium:high', /Expected an Antigravity CLI model in model:level format/],
+  ]) {
+    const invalid = run(model);
+    assert.equal(invalid.status, 1);
+    assert.match(invalid.stderr, error);
+  }
+  assert.equal((await f.panes()).length, 1);
+});
+
 test('AGY native start records the opened pane without adding a prompt', async t => {
   const f = await fixture(t);
   const result = f.run('start', 'agy', '--native', '--pane', 'right', '--json');

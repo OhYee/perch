@@ -167,6 +167,28 @@ test('managed AGY starts only an empty owned ACP session and preserves provider 
   assert.deepEqual(methods((await f.trace()).slice(offset)), ['initialize', 'session/new']);
 });
 
+test('managed AGY selects the bare model before setting its thought level', async t => {
+  const f = await fixture(t);
+  const result = await f.run(['start', 'agy', '--model', 'fixture-model:medium', '--json']);
+  assert.equal(result.status, 0, result.stderr);
+  f.own(await lookupBridge(json(result).id));
+  const requests = (await f.trace()).filter(event => event.method === 'session/set_config_option');
+  assert.deepEqual(requests.map(({ params }) => [params.configId, params.value]), [
+    ['select-model', 'fixture-model'], ['select-effort', 'medium'],
+  ]);
+});
+
+test('managed AGY rejects invalid model suffixes before launching the provider', async t => {
+  const f = await fixture(t);
+  for (const [model, error] of [
+    ['fixture-model:max', /Invalid Antigravity CLI thought level/],
+    ['fixture-model:', /Expected an Antigravity CLI model in model:level format/],
+    [':medium', /Expected an Antigravity CLI model in model:level format/],
+    ['fixture-model:medium:high', /Expected an Antigravity CLI model in model:level format/],
+  ]) await assert.rejects(f.start(model), error);
+  assert.deepEqual(await f.trace(), []);
+});
+
 test('AGY admission ignores foreign session, RPC IDs and metadata; wait follows one in-flight turn', { timeout: 15000 }, async t => {
   const f = await fixture(t);
   const row = await f.start();

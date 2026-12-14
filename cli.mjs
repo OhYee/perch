@@ -15,6 +15,7 @@ import { followConversation } from './view.mjs';
 import { sendTerminalInput, supportedTerminalKeys } from './terminal-input.mjs';
 import { cliInvocation, embeddedAgySkill, embeddedOmpExtension, getVersion, repository, kind, entry } from './portable-runtime.mjs';
 import { loadPerchConfig, renderPerchSystemPromptWithWarnings } from './perch-config.mjs';
+import { parseAgyModel } from './adapters/agy-model.mjs';
 
 const providers = ['omp', 'codex', 'claude', 'agy'];
 const labels = {
@@ -240,7 +241,10 @@ async function ensureAgyTrustedWorkspace(cwd) {
 
 function buildNativeCommand(provider, nativeExecutable, values, initialPrompt, providerArgs = []) {
   const command = ['/usr/bin/env', ...nativeEnvironment(provider), nativeExecutable, ...nativeYoloArgs(provider, providerArgs)];
-  if (values.model !== undefined) command.push('--model', values.model);
+  if (values.model !== undefined) {
+    const { model, thoughtLevel } = provider === 'agy' ? parseAgyModel(values.model) : values;
+    command.push('--model', thoughtLevel === undefined ? model : `${model}-${thoughtLevel}`);
+  }
   if (values.resume !== undefined) {
     if (provider === 'agy') command.push(`--resume=${values.resume}`);
     else command.push('--resume', values.resume);
@@ -255,12 +259,12 @@ function buildNativeCommand(provider, nativeExecutable, values, initialPrompt, p
 }
 
 async function launchPane(values, session, provider, cwd, nativeExecutable, initialPrompt, providerArgs = []) {
+  const command = nativeExecutable ? buildNativeCommand(provider, nativeExecutable, values, initialPrompt, providerArgs) : null;
   if (nativeExecutable && provider === 'agy') {
     await ensureAgyTrustedWorkspace(cwd);
   }
   if (nativeExecutable && values.pane === 'right' && values.target !== undefined) {
     const direction = values.split ?? 'down';
-    const command = buildNativeCommand(provider, nativeExecutable, values, initialPrompt, providerArgs);
     let stdout;
     try {
       ({ stdout } = await promisify(execFile)('tern', ['split', values.target, direction, '--cwd', cwd, '--json', '--', ...command], { maxBuffer: 1024 * 1024 }));
@@ -276,8 +280,8 @@ async function launchPane(values, session, provider, cwd, nativeExecutable, init
   }
   const args = ['--mode', 'right'];
   if (values.pane !== 'right') args.push('--backend', values.pane, '--session', values.workspace, '--tab', values.tab);
-  if (nativeExecutable) {
-    args.push('--cwd', cwd, '--', ...buildNativeCommand(provider, nativeExecutable, values, initialPrompt, providerArgs));
+  if (command) {
+    args.push('--cwd', cwd, '--', ...command);
   } else {
     args.push('--wait-output', '[as-ready]', '--');
     const environment = provider === 'codex'
