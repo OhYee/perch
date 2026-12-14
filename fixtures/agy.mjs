@@ -29,7 +29,7 @@ const options = () => [{
   options: [{ group: 'available', name: 'Available', options: [
     { value: 'fixture-default', name: 'Default' }, { value: 'fixture-model', name: 'Fixture' },
   ] }],
-}, ...(model === 'fixture-model' ? [{
+}, ...(model === 'fixture-model' && startup !== 'no-thought-level' ? [{
   category: 'thought_level', id: 'select-effort', name: 'Thinking Level', type: 'select', currentValue: thoughtLevel,
   options: ['low', 'medium', 'high', 'xhigh'].map(value => ({ value, name: value })),
 }] : [])];
@@ -137,7 +137,8 @@ createInterface({ input: process.stdin }).on('line', line => {
       if (params.configId === 'select-model' && params.value === 'fixture-model') {
         if (startup !== 'ignore-model') model = params.value;
       } else if (params.configId === 'select-effort' && model === 'fixture-model' && params.value === 'medium') {
-        thoughtLevel = params.value;
+        if (startup === 'reject-thought-level') return error(id, -32602);
+        if (startup !== 'ignore-thought-level') thoughtLevel = params.value;
       } else return error(id, -32602);
       return result(id, { configOptions: options() });
     case 'session/load': {

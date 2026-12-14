@@ -168,14 +168,42 @@ test('managed AGY starts only an empty owned ACP session and preserves provider 
 });
 
 test('managed AGY selects the bare model before setting its thought level', async t => {
-  const f = await fixture(t);
-  const result = await f.run(['start', 'agy', '--model', 'fixture-model:medium', '--json']);
-  assert.equal(result.status, 0, result.stderr);
-  f.own(await lookupBridge(json(result).id));
-  const requests = (await f.trace()).filter(event => event.method === 'session/set_config_option');
-  assert.deepEqual(requests.map(({ params }) => [params.configId, params.value]), [
-    ['select-model', 'fixture-model'], ['select-effort', 'medium'],
-  ]);
+  for (const source of ['explicit model', 'role configuration']) {
+    await t.test(source, async t => {
+      const f = await fixture(t);
+      const args = source === 'explicit model' ? ['agy', '--model', 'fixture-model:medium'] : ['--role', 'worker'];
+      if (source === 'role configuration') {
+        await mkdir(join(f.cwd, '.perch'));
+        await writeFile(join(f.cwd, '.perch', 'config.yml'), 'roles:\n  worker:\n    provider: agy\n    model: fixture-model:medium\n');
+      }
+      const result = await f.run(['start', ...args, '--json']);
+      assert.equal(result.status, 0, result.stderr);
+      f.own(await lookupBridge(json(result).id));
+      const requests = (await f.trace()).filter(event => event.method === 'session/set_config_option');
+      assert.deepEqual(requests.map(({ params }) => [params.configId, params.value]), [
+        ['select-model', 'fixture-model'], ['select-effort', 'medium'],
+      ]);
+    });
+  }
+});
+
+test('managed AGY fails startup when the provider cannot apply the requested thought level', async t => {
+  for (const [startup, message, configIds] of [
+    ['no-thought-level', 'Requested Antigravity CLI thought level is unavailable', ['select-model']],
+    ['reject-thought-level', 'Antigravity CLI did not confirm the requested thought level', ['select-model', 'select-effort']],
+    ['ignore-thought-level', 'Antigravity CLI did not confirm the requested thought level', ['select-model', 'select-effort']],
+  ]) {
+    await t.test(startup, async t => {
+      const f = await fixture(t, startup);
+      const result = await f.run(['start', 'agy', '--model', 'fixture-model:medium', '--json']);
+      assert.equal(result.status, 1, result.stderr);
+      assert.equal(result.stderr.trim(), message);
+      assert.equal(result.stdout, '');
+      assert.deepEqual(await listManaged(), []);
+      const requests = (await f.trace()).filter(event => event.method === 'session/set_config_option');
+      assert.deepEqual(requests.map(({ params }) => params.configId), configIds);
+    });
+  }
 });
 
 test('managed AGY rejects invalid model suffixes before launching the provider', async t => {
