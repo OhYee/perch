@@ -319,3 +319,97 @@ test('commitSpawn normalizes worker ID so director ownership matches normalized 
   // director 必须写入规范化绑定行，因此按 director 释放必须成功
   assert.equal(store.releaseWorker(rawWorker.toLowerCase(), 'closed', 'dir-a'), true);
 });
+
+test('board state-machine errors preserve original prefixes and include current state with valid transition hints', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'perch-board-state-hints-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new BoardStore(join(dir, 'board.sqlite'));
+  t.after(() => store.close());
+
+  const main = { kind: 'main', id: 'main' };
+  const item = store.apply(main, { op: 'create', title: 'Transition hint item', criteria: 'done' }).items[0];
+
+  // unassigned -> archive / review / submit / approve / release
+  assert.throws(
+    () => store.apply(main, { op: 'archive', item: item.id }),
+    /only done or cancelled items can be archived \(current state: unassigned;.*cancel/i,
+  );
+  assert.throws(
+    () => store.apply(main, { op: 'assign', item: item.id, worker: 'omp:rev-1', role: 'review' }),
+    /item is not awaiting review \(current state: unassigned;.*execute.*submit/i,
+  );
+  assert.throws(
+    () => store.beginSpawn('tok-review-early', item.id, 'review', 'dir-1'),
+    /item is not awaiting review \(current state: unassigned;.*execute.*submit/i,
+  );
+  assert.throws(
+    () => store.apply(main, { op: 'submit', item: item.id, text: 'x' }),
+    /item is not working \(current state: unassigned;.*assign/i,
+  );
+  assert.throws(
+    () => store.apply(main, { op: 'release', item: item.id, text: 'x' }),
+    /item has no active assignment to release \(current state: unassigned;.*working or reviewing/i,
+  );
+
+  // working -> execute assign / beginSpawn / review / archive / approve
+  store.apply(main, { op: 'assign', item: item.id, worker: 'omp:exec-1', role: 'execute' });
+  assert.throws(
+    () => store.apply(main, { op: 'assign', item: item.id, worker: 'omp:exec-2', role: 'execute' }),
+    /item is not unassigned \(current state: working;.*omp:exec-1.*send.*release/i,
+  );
+  assert.throws(
+    () => store.beginSpawn('tok-dup-exec', item.id, 'execute', 'dir-1'),
+    /item is not unassigned \(current state: working;.*omp:exec-1/i,
+  );
+  assert.throws(
+    () => store.apply(main, { op: 'assign', item: item.id, worker: 'omp:rev-1', role: 'review' }),
+    /item is not awaiting review \(current state: working;.*submit/i,
+  );
+  assert.throws(
+    () => store.apply(main, { op: 'approve', item: item.id, text: 'ok' }),
+    /item is not being reviewed \(current state: working;.*submit/i,
+  );
+  assert.throws(
+    () => store.apply(main, { op: 'archive', item: item.id }),
+    /only done or cancelled items can be archived \(current state: working;.*submit.*cancel/i,
+  );
+
+  // awaiting_review -> execute assign / reject / archive
+  store.apply({ kind: 'worker', id: 'omp:exec-1', attempt: 1 }, { op: 'submit', item: item.id, text: 'done' });
+  assert.throws(
+    () => store.apply(main, { op: 'assign', item: item.id, worker: 'omp:exec-2', role: 'execute' }),
+    /item is not unassigned \(current state: awaiting_review;.*review.*approve/i,
+  );
+  assert.throws(
+    () => store.apply(main, { op: 'reject', item: item.id, target: 'same', text: 'fix' }),
+    /item is not being reviewed \(current state: awaiting_review;.*assign role="review"/i,
+  );
+  assert.throws(
+    () => store.apply(main, { op: 'archive', item: item.id }),
+    /only done or cancelled items can be archived \(current state: awaiting_review;.*approve.*cancel/i,
+  );
+
+  // done -> cancel
+  store.apply(main, { op: 'approve', item: item.id, text: 'ok' });
+  assert.throws(
+    () => store.apply(main, { op: 'cancel', item: item.id, text: 'no' }),
+    /item is already closed \(current state: done;.*archive/i,
+  );
+});
+
+test('board web UI displayError falls back to errorLabels prefix when store errors include current state hints', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const script = await readFile(new URL('../board/assets/board-web.js', import.meta.url), 'utf8');
+  const labelsMatch = /const errorLabels = (\{[\s\S]*?\n  \});/.exec(script);
+  const fnMatch = /(function displayError\(error, fallback\) \{[\s\S]*?\n  \})/.exec(script);
+  assert.ok(labelsMatch && fnMatch, 'expected errorLabels and displayError in board-web.js');
+  const displayError = new Function(`const errorLabels = ${labelsMatch[1]};\n${fnMatch[1]}\nreturn displayError;`)();
+  assert.equal(
+    displayError(new Error('only done or cancelled items can be archived (current state: working; submit and approve/accept, or cancel first)'), '归档失败'),
+    '只能归档已完成或已取消的工作项。',
+  );
+  assert.equal(
+    displayError(new Error('item is not unassigned (current state: working; already assigned to omp:exec-1)'), '分配失败'),
+    '工作项不处于待分配状态，请刷新看板。',
+  );
+});

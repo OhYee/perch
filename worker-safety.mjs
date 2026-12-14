@@ -26,7 +26,9 @@ export function canAutoReap(task, uncertain, busy, now, thresholdMs) {
 export function managedCloseArgs(id, identity, force, owned) {
   const close = ['close', id, ...(force ? ['--force'] : []), '--json'];
   if (!owned && !identity) return close;
-  if (!identity || identity.id !== id || typeof identity.generation !== 'string' || !identity.generation) throw new Error('Managed worker generation is unavailable; inspect the worker before closing.');
+  if (!identity || identity.id !== id || typeof identity.generation !== 'string' || !identity.generation) {
+    throw new Error('Managed worker generation is unavailable; inspect the worker before closing. Do not repeat perch op=close (force=true cannot bypass a missing startup generation). Inspect status with perch op=list/history, steer a running worker with perch op=send steer=true, or verify the target process and close it externally.');
+  }
   return ['--perch-internal-managed', JSON.stringify(identity), ...close];
 }
 

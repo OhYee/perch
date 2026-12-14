@@ -118,7 +118,8 @@ OTHER DEALINGS IN THE SOFTWARE.
   function displayError(error, fallback) {
     if (!(error instanceof Error)) return fallback;
     if (error.name === 'TypeError') return `${fallback}，请检查看板是否仍在运行。`;
-    const known = errorLabels[error.message];
+    const baseMessage = error.message.replace(/ \(current state: [\s\S]*\)$/, '');
+    const known = errorLabels[error.message] ?? errorLabels[baseMessage];
     if (known) return known;
     const required = /^(\w+) must be a nonempty string$/.exec(error.message);
     const names = { title: '标题', criteria: '验收标准', text: '内容', evidence: '证据', reason: '原因', worker: '工作代理标识' };

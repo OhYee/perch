@@ -2057,3 +2057,224 @@ if (cmd === 'start') {
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('missing-generation close trips per-target retry circuit breaker without misleading force=true hint and resets after resume', () => withRaceFixture(async f => {
+  const id = 'omp:missing-gen-breaker';
+  await f.plan({
+    start: { reply: { id, provider: 'omp' } },
+    list: { reply: [{ id, provider: 'omp', status: 'running', pid: 42 }] },
+  });
+  await f.call({ op: 'start', provider: 'omp' });
+  await f.plan({
+    list: { reply: [{ id, provider: 'omp', status: 'running', pid: 42 }] },
+  });
+
+  // 首次非 force 关闭即识别缺失代际：不误导提示 "pass force=true"，且不触发 CLI list/close
+  await assert.rejects(
+    f.call({ op: 'close', id }),
+    err => /Managed worker generation is unavailable/i.test(err.message)
+      && /Do not repeat/i.test(err.message)
+      && !/or pass force=true to close it/i.test(err.message),
+  );
+  // 第 2 次（含 force=true）触发同目标重试熔断，依然严格守住代际边界不调 CLI close
+  await assert.rejects(
+    f.call({ op: 'close', id, force: true }),
+    /STOP RETRYING.*generation.*blocked attempt #2/i,
+  );
+  const callsBeforeResume = await f.calls();
+  assert.equal(callsBeforeResume.filter(c => c.args[0] === 'close').length, 0);
+  assert.equal(callsBeforeResume.filter(c => c.args[0] === 'list').length, 0);
+
+  // 通过 resume 获取真实代际后，熔断清零，受代际保护的 close 恢复可用
+  await f.plan({
+    resume: { reply: { id, provider: 'omp', _identity: { id, generation: 'gen-restored' } } },
+    close: { generation: 'gen-restored', reply: { id, closed: true } },
+  });
+  await f.call({ op: 'resume', id });
+  const closed = await f.call({ op: 'close', id, force: true });
+  assert.equal(closed.details.closed, true);
+  assert.deepEqual((await f.calls()).find(c => c.args[0] === 'close')?.guard, { id, generation: 'gen-restored' });
+}));
+
+test('OMP watcher reconnects on non-terminal wait while liveStatus is running instead of reporting false failed', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'perch-omp-wait-reconnect-'));
+  const home = join(dir, 'home');
+  const bin = join(dir, 'fake-perch');
+  const waitCountFile = join(dir, 'wait-count');
+  const releaseGate = join(dir, 'release-wait');
+  const boardRoot = join(dir, 'main.jsonl');
+  await mkdir(join(home, '.config', 'perch'), { recursive: true });
+  const script = `#!${process.execPath}
+const { existsSync, readFileSync, writeFileSync } = require('node:fs');
+const rawArgs = process.argv.slice(2);
+const args = rawArgs[0] === '--perch-internal-managed' ? rawArgs.slice(2) : rawArgs;
+const cmd = args[0];
+const countFile = process.env.PERCH_WAIT_COUNT;
+const releaseGate = process.env.PERCH_RELEASE_WAIT;
+const id = 'omp:55555555-5555-4555-8555-555555555555';
+if (cmd === 'start') {
+  console.log(JSON.stringify({ id, provider: 'omp', _identity: { id, generation: 'start:' + id } }));
+} else if (cmd === 'send') {
+  console.log(JSON.stringify({ accepted: true }));
+} else if (cmd === 'list') {
+  const status = existsSync(releaseGate) ? 'idle' : 'running';
+  console.log(JSON.stringify([{ id, provider: 'omp', kind: 'session', status, send: true, history: true, wait: true, close: true }]));
+} else if (cmd === 'wait') {
+  const n = existsSync(countFile) ? Number(readFileSync(countFile, 'utf8')) + 1 : 1;
+  writeFileSync(countFile, String(n));
+  if (n <= 2) {
+    // 模拟流卡顿导致的非终态退出（空 stdout / 非法回执，触发 !terminalReceipt）
+    console.error('OMP local endpoint timed out');
+    process.exit(1);
+  }
+  const deadline = Date.now() + 5000;
+  const poll = () => {
+    if (existsSync(releaseGate) || Date.now() >= deadline) {
+      console.log(JSON.stringify({ id, status: 'completed' }));
+      return;
+    }
+    setTimeout(poll, 15);
+  };
+  poll();
+} else if (cmd === 'history') {
+  console.log(JSON.stringify([{ role: 'user', text: 'long task' }, { role: 'assistant', text: 'Completed after reconnect' }]));
+} else if (cmd === 'close') {
+  console.log(JSON.stringify({ id, closed: true }));
+}
+`;
+  const previous = {
+    HOME: process.env.HOME,
+    PERCH_CONFIG_DIR: process.env.PERCH_CONFIG_DIR,
+    PERCH_BIN: process.env.PERCH_BIN,
+    PERCH_WAIT_COUNT: process.env.PERCH_WAIT_COUNT,
+    PERCH_RELEASE_WAIT: process.env.PERCH_RELEASE_WAIT,
+    PERCH_HEARTBEAT_MS: process.env.PERCH_HEARTBEAT_MS,
+  };
+  await writeFile(bin, script, { mode: 0o700 });
+  process.env.HOME = home;
+  process.env.PERCH_CONFIG_DIR = join(home, '.config', 'perch');
+  process.env.PERCH_BIN = bin;
+  process.env.PERCH_WAIT_COUNT = waitCountFile;
+  process.env.PERCH_RELEASE_WAIT = releaseGate;
+  process.env.PERCH_HEARTBEAT_MS = '0';
+
+  const h = createHarness(dir);
+  h.ctx.sessionManager.getSessionFile = () => boardRoot;
+  await h.handlers.get('session_start')({}, h.ctx);
+  try {
+    const board = h.tools.get('board');
+    const perch = h.tools.get('perch');
+    const item = (await board.execute('b-1', { op: 'create', title: 'Reconnect task', criteria: 'done' }, undefined, undefined, h.ctx)).details.item.id;
+    await perch.execute('s-1', {
+      op: 'start', provider: 'omp', native: false, prompt: 'long task', item, boardRole: 'execute', notify: true,
+    }, undefined, undefined, h.ctx);
+
+    // 等待第 3 次重连后的 wait 就绪，期间绝不能向主控发送 false failed 或写失败回执
+    await until(() => readFile(waitCountFile, 'utf8').then(v => Number(v) >= 3, () => false), 5000);
+    assert.equal(h.sentMessages.some(e => e.message?.details?.workers?.some(w => w.status === 'failed')), false);
+    const storeDuring = new BoardStore(boardPath(boardRoot));
+    try {
+      const receipts = storeDuring.snapshot().items.find(row => row.id === item).history.filter(entry => entry.kind === 'receipt');
+      assert.equal(receipts.length, 0, 'must not record false failure receipt while liveStatus is running');
+    } finally { storeDuring.close(); }
+
+    await writeFile(releaseGate, 'done');
+    await until(() => h.sentMessages.some(e => e.message?.customType === 'perch-worker-event'), 5000);
+    assert.equal(h.sentMessages.at(-1)?.message?.details?.workers?.[0]?.status, 'completed');
+  } finally {
+    await h.handlers.get('session_shutdown')?.({}, h.ctx).catch(() => {});
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('OMP watcher emits non-terminal running notice instead of failed when wait disconnects exceed reconnect ceiling while liveStatus is running', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'perch-omp-wait-ceiling-'));
+  const home = join(dir, 'home');
+  const bin = join(dir, 'fake-perch');
+  const boardRoot = join(dir, 'main.jsonl');
+  await mkdir(join(home, '.config', 'perch'), { recursive: true });
+  const script = `#!${process.execPath}
+const rawArgs = process.argv.slice(2);
+const args = rawArgs[0] === '--perch-internal-managed' ? rawArgs.slice(2) : rawArgs;
+const cmd = args[0];
+const id = 'omp:66666666-6666-4666-8666-666666666666';
+if (cmd === 'start') {
+  console.log(JSON.stringify({ id, provider: 'omp', _identity: { id, generation: 'start:' + id } }));
+} else if (cmd === 'send') {
+  console.log(JSON.stringify({ accepted: true }));
+} else if (cmd === 'list') {
+  console.log(JSON.stringify([{ id, provider: 'omp', kind: 'session', status: 'running', send: true, history: true, wait: true, close: true }]));
+} else if (cmd === 'wait') {
+  console.error('OMP local endpoint timed out');
+  process.exit(1);
+} else if (cmd === 'close') {
+  console.log(JSON.stringify({ id, closed: true }));
+}
+`;
+  const previous = {
+    HOME: process.env.HOME,
+    PERCH_CONFIG_DIR: process.env.PERCH_CONFIG_DIR,
+    PERCH_BIN: process.env.PERCH_BIN,
+    PERCH_HEARTBEAT_MS: process.env.PERCH_HEARTBEAT_MS,
+  };
+  await writeFile(bin, script, { mode: 0o700 });
+  process.env.HOME = home;
+  process.env.PERCH_CONFIG_DIR = join(home, '.config', 'perch');
+  process.env.PERCH_BIN = bin;
+  process.env.PERCH_HEARTBEAT_MS = '0';
+
+  const h = createHarness(dir);
+  h.ctx.sessionManager.getSessionFile = () => boardRoot;
+  await h.handlers.get('session_start')({}, h.ctx);
+  try {
+    const board = h.tools.get('board');
+    const perch = h.tools.get('perch');
+    const item = (await board.execute('b-1', { op: 'create', title: 'Ceiling task', criteria: 'done' }, undefined, undefined, h.ctx)).details.item.id;
+    const started = await perch.execute('s-1', {
+      op: 'start', provider: 'omp', native: false, prompt: 'long task', item, boardRole: 'execute', notify: true,
+    }, undefined, undefined, h.ctx);
+
+    await until(() => h.sentMessages.some(e => e.message?.customType === 'perch-worker-event'), 15000);
+    const workerEvents = h.sentMessages.filter(e => e.message?.customType === 'perch-worker-event');
+    assert.equal(workerEvents.some(e => e.message?.details?.workers?.some(w => w.status === 'failed')), false, 'must never emit terminal failed while liveStatus is running');
+    assert.equal(workerEvents.at(-1)?.message?.details?.workers?.[0]?.status, 'running');
+    const listed = (await perch.execute('l-1', { op: 'list', owned: true }, undefined, undefined, h.ctx)).details;
+    assert.equal(listed.find(r => r.id === started.details.id)?.state, 'running');
+    const store = new BoardStore(boardPath(boardRoot));
+    try {
+      const receipts = store.snapshot().items.find(row => row.id === item).history.filter(entry => entry.kind === 'receipt');
+      assert.equal(receipts.length, 0, 'must not write Worker failed receipt when worker is still running');
+    } finally { store.close(); }
+  } finally {
+    await h.handlers.get('session_shutdown')?.({}, h.ctx).catch(() => {});
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('perch start/send item+boardRole validation gives actionable parameter examples and tool description warns against pre-assign', () => withRaceFixture(async f => {
+  const perchTool = f.h.tools.get('perch');
+  assert.match(perchTool.description, /item.*boardRole/i);
+  assert.match(perchTool.description, /board op=assign/i);
+
+  await assert.rejects(
+    f.call({ op: 'start', provider: 'omp', item: 'i-123' }),
+    /Binding a board item requires both item and boardRole \(execute or review\)\..*boardRole="execute".*item="i-123"/i,
+  );
+  await assert.rejects(
+    f.call({ op: 'start', provider: 'omp', boardRole: 'review' }),
+    /Binding a board item requires both item and boardRole \(execute or review\)\..*item="<board-item-id>".*boardRole="review"/i,
+  );
+  const id = (await f.call({ op: 'start', provider: 'omp' })).details.id;
+  await assert.rejects(
+    f.call({ op: 'send', id, text: 'work', item: 'i-456' }),
+    /Binding a board item requires both item and boardRole \(execute or review\)\..*boardRole="execute".*item="i-456"/i,
+  );
+}));

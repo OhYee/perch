@@ -1077,3 +1077,280 @@ createInterface({ input: process.stdin }).on('line', line => {
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('managed OMP bridge does not report completed on stopReason=error or during auto-retry and exposes running toolCall progress in history', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'agent-session-omp-stall-progress-'));
+  const before = { PATH: process.env.PATH, XDG_STATE_HOME: process.env.XDG_STATE_HOME };
+  const releaseRetry = join(dir, 'release-retry');
+  const stallOmp = `#!${process.execPath}
+const { randomUUID } = require('node:crypto');
+const { existsSync } = require('node:fs');
+const { join } = require('node:path');
+const { createInterface } = require('node:readline');
+const sessionDir = process.argv[process.argv.indexOf('--session-dir') + 1];
+const sessionId = randomUUID();
+const sessionFile = join(sessionDir, '2026-01-01_' + sessionId + '.jsonl');
+const releaseFile = ${JSON.stringify(releaseRetry)};
+const messages = [];
+let busy = false;
+let retrying = false;
+const send = frame => process.stdout.write(JSON.stringify(frame) + '\\n');
+send({ type: 'ready', supportedProtocolVersions: [2] });
+createInterface({ input: process.stdin }).on('line', line => {
+  const req = JSON.parse(line);
+  if (req.type === 'negotiate_protocol') return send({ type: 'response', id: req.id, command: req.type, success: true, data: { protocolVersion: 2 } });
+  if (req.type === 'get_state') return send({
+    type: 'response', id: req.id, command: req.type, success: true,
+    data: { sessionId, sessionFile, messageCount: messages.length, isStreaming: busy, isRetrying: retrying, isSettled: !busy && !retrying },
+  });
+  if (req.type === 'get_messages') return send({ type: 'response', id: req.id, command: req.type, success: true, data: { messages } });
+  if (req.type === 'prompt') {
+    busy = true;
+    messages.push({ role: 'user', content: req.message });
+    send({ type: 'response', id: req.id, command: 'prompt', success: true, data: { agentInvoked: true } });
+    if (req.message === 'stall-and-retry') {
+      messages.push({
+        role: 'assistant',
+        timestamp: '2026-12-14T16:10:00Z',
+        content: [
+          { type: 'toolCall', name: 'bash', arguments: { command: 'SECRET_TOKEN=xyz' } },
+          { type: 'toolCall', name: 'read', arguments: { path: '/secret/file' } },
+        ],
+      });
+      send({ type: 'tool_execution_start', toolName: 'bash' });
+      // 模拟流卡顿：先收到 stopReason=error，随即进入自动重试且短暂上报 prompt_result(completed)
+      send({ type: 'message_end', message: { role: 'assistant', stopReason: 'error', errorMessage: 'stream stalled' } });
+      retrying = true;
+      send({ type: 'auto_retry_start' });
+      send({ type: 'prompt_result', id: req.id, agentInvoked: true, status: 'completed', sessionSettled: true });
+      const timer = setInterval(() => {
+        if (!existsSync(releaseFile)) return;
+        clearInterval(timer);
+        retrying = false;
+        const okMsg = { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'Recovered final answer' }] };
+        messages.push(okMsg);
+        send({ type: 'message_end', message: okMsg });
+        send({ type: 'auto_retry_end', success: true });
+        busy = false;
+        send({ type: 'session_settled' });
+      }, 15);
+      return;
+    }
+    if (req.message === 'terminal-stop-error') {
+      send({ type: 'message_end', message: { role: 'assistant', stopReason: 'error', errorMessage: 'upstream 502' } });
+      busy = false;
+      send({ type: 'prompt_result', id: req.id, agentInvoked: true, status: 'completed', sessionSettled: true });
+      return;
+    }
+  }
+});
+`;
+  let session;
+  try {
+    await writeFile(join(dir, 'omp'), stallOmp, { mode: 0o700 });
+    process.env.PATH = `${dir}:${before.PATH}`;
+    process.env.XDG_STATE_HOME = dir;
+    session = await start({ cwd: dir });
+
+    await send(session, 'stall-and-retry');
+    await sleep(40);
+    // 流卡顿自动重试期间必须仍处于 running，且 waitIdle(0) 返回 timeout（绝不能误报 completed）
+    assert.equal((await list()).find(row => row.id === session.id)?.status, 'running');
+    assert.deepEqual(await waitIdle(session, 0), { status: 'timeout' });
+
+    // 运行期 history 应暴露 toolCall 进度摘要（role: 'progress'），且不泄露工具参数；limit=1 保留真实消息
+    const runningHistory = await history(session, 20);
+    assert.equal(runningHistory.length, 2);
+    assert.deepEqual(runningHistory[0], { role: 'user', text: 'stall-and-retry' });
+    assert.equal(runningHistory[1].role, 'progress');
+    assert.match(runningHistory[1].text, /\[running\].*tool call\(s\) in progress.*bash.*read/i);
+    assert.doesNotMatch(runningHistory[1].text, /SECRET_TOKEN|\/secret\/file/);
+    assert.deepEqual(await history(session, 1), [{ role: 'user', text: 'stall-and-retry' }]);
+
+    // 重试恢复成功后，waitIdle 返回 completed，且终态 history 不含 synthetic progress
+    await writeFile(releaseRetry, 'go');
+    assert.deepEqual(await waitIdle(session, 2000), { status: 'completed' });
+    const doneHistory = await history(session, 20);
+    assert.deepEqual(doneHistory, [
+      { role: 'user', text: 'stall-and-retry' },
+      { role: 'assistant', text: 'Recovered final answer' },
+    ]);
+
+    // 最终 assistant 消息停在 stopReason=error 且未恢复时，不能误报 completed，必须报 failed
+    await send(session, 'terminal-stop-error');
+    const failed = await waitIdle(session, 2000);
+    assert.equal(failed.status, 'failed');
+    assert.match(failed.error ?? '', /upstream 502/);
+
+    await close(session);
+    session = null;
+  } finally {
+    if (session) { try { await close(session); } catch { try { process.kill(session.pid, 'SIGKILL'); } catch {} } }
+    for (const [key, value] of Object.entries(before)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('native OMP TUI history surfaces active toolCall progress only while running', async () => {
+  const handlers = new Map();
+  let busy = true;
+  const sessionId = randomUUID();
+  const branch = [
+    { type: 'message', message: { role: 'user', content: 'run tests' } },
+    { type: 'message', timestamp: '2026-12-14T16:12:00Z', message: { role: 'assistant', content: [{ type: 'toolCall', name: 'bash', arguments: { command: 'secret' } }] } },
+    { type: 'message', message: { role: 'toolResult', content: 'ok' } },
+  ];
+  const pi = { on: (event, handler) => handlers.set(event, handler), registerCommand: () => {}, getSessionName: () => 'NativeTool', sendUserMessage: async () => {} };
+  const context = { mode: 'tui', cwd: '/fixture', isIdle: () => !busy, hasPendingMessages: () => false, sessionManager: { getSessionId: () => sessionId, getBranch: () => branch } };
+  extension(pi);
+  await handlers.get('session_start')({}, context);
+  try {
+    let session;
+    for (let attempt = 0; attempt < 50 && !session; attempt++) {
+      session = (await list()).find(row => row._sessionId === sessionId);
+      if (!session) await sleep(20);
+    }
+    assert.ok(session);
+    const running = await history(session, 20);
+    assert.equal(running.length, 2);
+    assert.equal(running[1].role, 'progress');
+    assert.match(running[1].text, /\[running\] 1 tool call\(s\) in progress.*bash.*2026-12-14T16:12:00Z/i);
+    assert.doesNotMatch(running[1].text, /secret/);
+    assert.deepEqual(await history(session, 1), [{ role: 'user', text: 'run tests' }]);
+    busy = false;
+    assert.deepEqual(await history(session, 20), [{ role: 'user', text: 'run tests' }]);
+
+    // 非法越界数字时间戳不应触发 RangeError 导致 history 失败
+    branch.push({ type: 'message', timestamp: 1e20, message: { role: 'assistant', content: [{ type: 'toolCall', name: 'edit' }] } });
+    busy = true;
+    const withBadTs = await history(session, 20);
+    assert.equal(withBadTs.length, 2);
+    assert.equal(withBadTs[1].role, 'progress');
+    assert.match(withBadTs[1].text, /\[running\] 2 tool call\(s\) in progress.*edit/i);
+  } finally {
+    await handlers.get('session_shutdown')({}, context);
+  }
+});
+
+test('managed OMP bridge avoids same-chunk finalize deadlock and surfaces latest live tool calls when ahead of get_messages', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'agent-session-omp-race-progress-'));
+  const before = { PATH: process.env.PATH, XDG_STATE_HOME: process.env.XDG_STATE_HOME };
+  const raceOmp = `#!${process.execPath}
+const { randomUUID } = require('node:crypto');
+const { join } = require('node:path');
+const { createInterface } = require('node:readline');
+const sessionDir = process.argv[process.argv.indexOf('--session-dir') + 1];
+const sessionId = randomUUID();
+const sessionFile = join(sessionDir, '2026-01-01_' + sessionId + '.jsonl');
+const messages = [];
+let busy = false;
+let retrying = false;
+let sameChunkMode = false;
+let sameChunkStateCalls = 0;
+const emit = frame => process.stdout.write(JSON.stringify(frame) + '\\n');
+emit({ type: 'ready', supportedProtocolVersions: [2] });
+createInterface({ input: process.stdin }).on('line', line => {
+  const req = JSON.parse(line);
+  if (req.type === 'negotiate_protocol') return emit({ type: 'response', id: req.id, command: req.type, success: true, data: { protocolVersion: 2 } });
+  if (req.type === 'get_state') {
+    if (sameChunkMode) {
+      sameChunkStateCalls += 1;
+      if (sameChunkStateCalls === 1) {
+        // 同 chunk 竞态：先发 auto_retry_end + session_settled（落入 finalizing===true），紧接着返回旧的未稳定 get_state 快照。
+        retrying = false;
+        busy = false;
+        const okMsg = { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'same-chunk recovered' }] };
+        messages.push(okMsg);
+        const burst = [
+          { type: 'message_end', message: okMsg },
+          { type: 'auto_retry_end', success: true },
+          { type: 'session_settled' },
+          { type: 'response', id: req.id, command: 'get_state', success: true, data: { sessionId, sessionFile, messageCount: messages.length, isStreaming: false, isRetrying: true, isSettled: false } },
+        ];
+        sameChunkMode = false;
+        process.stdout.write(burst.map(f => JSON.stringify(f)).join('\\n') + '\\n');
+        return;
+      }
+    }
+    return emit({
+      type: 'response', id: req.id, command: req.type, success: true,
+      data: { sessionId, sessionFile, messageCount: messages.length, isStreaming: busy, isRetrying: retrying, isSettled: !busy && !retrying },
+    });
+  }
+  if (req.type === 'get_messages') return emit({ type: 'response', id: req.id, command: req.type, success: true, data: { messages } });
+  if (req.type === 'prompt') {
+    busy = true;
+    messages.push({ role: 'user', content: req.message });
+    emit({ type: 'response', id: req.id, command: 'prompt', success: true, data: { agentInvoked: true } });
+    if (req.message === 'same-chunk-race') {
+      retrying = true;
+      sameChunkMode = true;
+      sameChunkStateCalls = 0;
+      emit({ type: 'message_end', message: { role: 'assistant', stopReason: 'error', errorMessage: 'transient' } });
+      emit({ type: 'auto_retry_start' });
+      emit({ type: 'prompt_result', id: req.id, agentInvoked: true, status: 'completed', sessionSettled: true });
+      return;
+    }
+    if (req.message === 'multi-tool-live') {
+      // 历史消息仅有 1 条较早的 read 工具调用，实时 RPC 已推进到 grep/edit/bash 共 3 次调用
+      messages.push({
+        role: 'assistant',
+        timestamp: '2020-01-01T00:00:00Z',
+        content: [{ type: 'toolCall', name: 'read', arguments: { path: '/tmp/a' } }],
+      });
+      emit({ type: 'tool_execution_start', toolName: 'grep' });
+      emit({ type: 'tool_execution_start', toolName: 'edit' });
+      emit({ type: 'tool_execution_start', toolName: 'bash' });
+      return;
+    }
+    if (req.message === 'text-resets-live') {
+      emit({ type: 'tool_execution_start', toolName: 'bash' });
+      const textOnly = { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'mid-turn update' }] };
+      messages.push(textOnly);
+      emit({ type: 'message_end', message: textOnly });
+      return;
+    }
+  }
+});
+`;
+  let session;
+  try {
+    await writeFile(join(dir, 'omp'), raceOmp, { mode: 0o700 });
+    process.env.PATH = `${dir}:${before.PATH}`;
+    process.env.XDG_STATE_HOME = dir;
+    session = await start({ cwd: dir });
+
+    // 1. 同 chunk 竞态下必须重查 get_state 并收敛为 completed，不能永久死锁在 running
+    await send(session, 'same-chunk-race');
+    assert.deepEqual(await waitIdle(session, 2000), { status: 'completed' });
+    assert.equal((await list()).find(r => r.id === session.id)?.status, 'idle');
+
+    // 2. 实时工具调用计数领先 get_messages 时，latest 优先展示实时最新工具且时间戳为较新值
+    await send(session, 'multi-tool-live');
+    await sleep(30);
+    const liveHist = await history(session, 20);
+    const progress = liveHist.at(-1);
+    assert.equal(progress?.role, 'progress');
+    assert.match(progress.text, /\[running\] 3 tool call\(s\) in progress \(latest: grep, edit, bash @ /);
+    assert.doesNotMatch(progress.text, /2020-01-01T00:00:00Z/);
+
+    await close(session);
+    session = null;
+
+    // 3. 纯文本 assistant message_end 后重置 liveToolCalls，不再残留旧工具计数
+    session = await start({ cwd: dir });
+    await send(session, 'text-resets-live');
+    await sleep(30);
+    const afterText = await history(session, 20);
+    assert.deepEqual(afterText, [
+      { role: 'user', text: 'text-resets-live' },
+      { role: 'assistant', text: 'mid-turn update' },
+    ]);
+    await close(session);
+    session = null;
+  } finally {
+    if (session) { try { await close(session); } catch { try { process.kill(session.pid, 'SIGKILL'); } catch {} } }
+    for (const [key, value] of Object.entries(before)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+    await rm(dir, { recursive: true, force: true });
+  }
+});

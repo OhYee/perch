@@ -485,6 +485,6 @@ export async function history(session, limit) {
   }
   if (typeof session._path !== 'string') throw new Error(unavailable);
   const result = await request(session._path, { op: 'history', id: runtimeId(session), limit: limit === Infinity ? null : limit });
-  if (!Array.isArray(result.messages) || result.messages.some(m => !m || !['user', 'assistant'].includes(m.role) || typeof m.text !== 'string')) throw new Error('Invalid OMP history response');
+  if (!Array.isArray(result.messages) || result.messages.some(m => !m || !['user', 'assistant', 'progress'].includes(m.role) || typeof m.text !== 'string')) throw new Error('Invalid OMP history response');
   return result.messages;
 }
