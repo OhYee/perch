@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import net from 'node:net';
-import { bridgeDir, history, list, lookupBridge, mergeNativeSessions, parseTranscript, privateBridgeDir, request, send, terminalSafeText, trackPending, waitIdle } from '../adapters/claude.mjs';
+import { bridgeDir, close, history, list, lookupBridge, mergeNativeSessions, parseTranscript, privateBridgeDir, request, send, terminalSafeText, trackPending, waitIdle } from '../adapters/claude.mjs';
 
 let environmentDir;
 let originalEnvironment;
@@ -287,4 +287,35 @@ test('a socket claiming a non-Claude process is not discovered as a bridge', asy
     assert.equal((await list()).some(session => session.id === `claude:${id}`), false);
   }
   finally { await fixture.close(); }
+});
+
+test('Claude close requires an affirmative receipt and keeps the original generation', async () => {
+  const original = net.createConnection;
+  const session = { id: `claude:${randomUUID()}`, _managed: true, close: true, _generation: 'old-generation' };
+  let response, sent;
+  net.createConnection = () => {
+    const socket = new EventEmitter();
+    socket.setEncoding = () => socket;
+    socket.setTimeout = () => socket;
+    socket.destroy = () => socket;
+    socket.write = data => {
+      sent = JSON.parse(data);
+      queueMicrotask(() => response === null ? socket.emit('end') : socket.emit('data', `${JSON.stringify(response)}\n`));
+      return true;
+    };
+    queueMicrotask(() => socket.emit('connect'));
+    return socket;
+  };
+  try {
+    response = { closed: false };
+    await assert.rejects(close(session), error => error.deliveryUnknown === true);
+    assert.equal(sent.generation, 'old-generation');
+    assert.equal(sent.request.op, 'close');
+    response = { error: 'Claude session generation changed' };
+    await assert.rejects(close(session), /generation changed/);
+    response = null;
+    await assert.rejects(close(session), error => error.deliveryUnknown === true);
+    response = { closed: true };
+    await close(session);
+  } finally { net.createConnection = original; }
 });

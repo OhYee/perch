@@ -327,6 +327,6 @@ test('MCP help documents managed prompt injection without changing CLI start', (
   }
   const start = spawnSync(process.execPath, [cli, 'start', '--help', '--lang', 'en'], { encoding: 'utf8', timeout: 5000 });
   assert.equal(start.status, 0, start.stderr);
-  assert.match(start.stdout, /Role prompts are not injected/);
+  assert.match(start.stdout, /Managed sessions apply them on their first send/);
   assert.match(start.stdout, /without sending a prompt/);
 });

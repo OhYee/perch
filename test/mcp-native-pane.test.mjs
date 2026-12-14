@@ -447,6 +447,11 @@ test('native perch_start enforces configured role guardrail and injects workerPr
   await rt.callTool('perch_send', { id: started.id, text: 'turn 2' });
   const secondSend = calls.filter(args => args[0] === 'send').at(-1);
   assert.equal(secondSend.at(-1), 'turn 2');
+
+  await rt.callTool('perch_start', { role: 'coder', native: true, pane: 'right', prompt: 'initial task' });
+  const inlineStart = calls.filter(args => args[0] === 'start').at(-1);
+  assert.ok(inlineStart.includes('--role'));
+  assert.ok(inlineStart.includes('--prompt=initial task'), 'CLI owns the one-time role wrapping');
 });
 
 

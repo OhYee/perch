@@ -4,6 +4,10 @@ import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import fs from 'node:fs';
+import net from 'node:net';
+import { EventEmitter } from 'node:events';
+import { syncBuiltinESMExports } from 'node:module';
 import extension from '../omp-extension.ts';
 import { BoardStore } from '../board/store.ts';
 import { boardPath } from '../board/runtime.ts';
@@ -90,7 +94,7 @@ async function withRaceFixture(run) {
   const dir = await mkdtemp(join(tmpdir(), 'perch-tool-race-'));
   const bin = join(dir, 'fake-perch');
   const previous = {};
-  const env = { PERCH_BIN: bin, PERCH_RACE_DIR: dir, PERCH_HEARTBEAT_MS: '0',
+  const env = { PERCH_BIN: bin, PERCH_RACE_DIR: dir, PERCH_HEARTBEAT_MS: '0', PERCH_MANAGED_WORKER: '0',
     PI_CODING_AGENT_DIR: join(dir, 'agent'), PERCH_CONFIG_DIR: join(dir, 'config') };
   for (const [key, value] of Object.entries(env)) { previous[key] = process.env[key]; process.env[key] = value; }
   await mkdir(join(dir, '.perch'));
@@ -100,7 +104,9 @@ async function withRaceFixture(run) {
 const fs = require('node:fs');
 const path = require('node:path');
 const dir = process.env.PERCH_RACE_DIR;
-const args = process.argv.slice(2);
+const rawArgs = process.argv.slice(2);
+const guard = rawArgs[0] === '--perch-internal-managed' ? JSON.parse(rawArgs[1]) : undefined;
+const args = guard ? rawArgs.slice(2) : rawArgs;
 const chunks = [];
 process.stdin.on('data', chunk => chunks.push(chunk));
 process.stdin.on('end', () => {
@@ -109,16 +115,18 @@ process.stdin.on('end', () => {
   const key = cmd + (cmd === 'wait' && args.includes('--timeout') ? ':probe' : cmd === 'history' && (args.includes('--all') || args.includes('--limit')) ? ':watch' : '');
   const historyKey = cmd === 'history' && args.includes('--all') ? 'history:all' : cmd === 'history' && args.includes('--limit') ? 'history:tail' : '';
   const spec = plan[historyKey] || plan[key] || {};
-  fs.appendFileSync(path.join(dir, 'calls'), JSON.stringify({args, gate: spec.gate, text: Buffer.concat(chunks).toString()}) + '\\n');
+  fs.appendFileSync(path.join(dir, 'calls'), JSON.stringify({args, guard, gate: spec.gate, text: Buffer.concat(chunks).toString()}) + '\\n');
+  if (cmd === 'close' && spec.generation && guard && guard.generation !== spec.generation) { console.error('generation changed'); process.exit(1); }
   if (spec.overflow) { process.stdout.write('x'.repeat(17 * 1024 * 1024)); return; }
   let reply;
   if (cmd === 'start') {
     const countPath = path.join(dir, 'count');
     const count = fs.existsSync(countPath) ? Number(fs.readFileSync(countPath)) + 1 : 1;
     fs.writeFileSync(countPath, String(count));
-    reply = { id: 'omp:race-' + count, provider: 'omp' };
+    const id = 'omp:race-' + count;
+    reply = { id, provider: 'omp', _identity: { id, generation: 'generation:' + id } };
   } else if (cmd === 'send') reply = { accepted: true };
-  else if (cmd === 'resume') reply = { id: args[1], provider: 'omp' };
+  else if (cmd === 'resume') reply = { id: args[1], provider: 'omp', _identity: { id: args[1], generation: 'generation:' + args[1] } };
   else if (cmd === 'close') reply = { id: args[1], closed: true };
   else if (cmd === 'wait') reply = { id: args[1], status: 'completed' };
   else reply = [];
@@ -156,6 +164,133 @@ process.stdin.on('end', () => {
     await rm(dir, { recursive: true, force: true });
   }
 }
+
+// 显式观察两次不同状态，模拟未知关闭后的新证据。
+async function observeCloseChange(f, id) {
+  for (const status of ['idle', 'running']) {
+    await f.plan({ list: { reply: [{ id, status, pid: 42, _identity: { id, generation: 'generation:' + id } }] } });
+    await f.call({ op: 'list' });
+  }
+  await f.plan({});
+}
+
+test('native OMP role is scoped, restored only after rejection, and consumed once', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'perch-native-role-memory-'));
+  await mkdir(join(dir, '.perch'));
+  await writeFile(join(dir, '.perch/config.yml'), 'roles:\n  coder:\n    provider: omp\n    constraints: role-scope\n');
+  const keys = ['HOME', 'PI_CODING_AGENT_DIR', 'PERCH_CONFIG_DIR', 'PERCH_MANAGED_WORKER', 'PERCH_NATIVE_ROLE_ID', 'PERCH_NATIVE_ROLE_NAME', 'PERCH_NATIVE_ROLE_RESUME'];
+  const previous = Object.fromEntries(keys.map(key => [key, process.env[key]]));
+  Object.assign(process.env, { HOME: dir, PI_CODING_AGENT_DIR: join(dir, 'agent'), PERCH_CONFIG_DIR: join(dir, 'config'), PERCH_NATIVE_ROLE_ID: 'a'.repeat(32), PERCH_NATIVE_ROLE_NAME: 'coder' });
+  delete process.env.PERCH_MANAGED_WORKER;
+  delete process.env.PERCH_NATIVE_ROLE_RESUME;
+  const shared = `/tmp/agent-session-${process.getuid()}`;
+  const originals = { mkdirSync: fs.mkdirSync, lstatSync: fs.lstatSync, chmodSync: fs.chmodSync, unlinkSync: fs.unlinkSync, createServer: net.createServer };
+  let accept, server;
+  fs.mkdirSync = (path, ...args) => path === shared ? undefined : originals.mkdirSync(path, ...args);
+  fs.lstatSync = (path, ...args) => path === shared ? { isDirectory: () => true, uid: process.getuid(), mode: 0o700 } : originals.lstatSync(path, ...args);
+  fs.chmodSync = (path, ...args) => String(path).startsWith(`${shared}/`) ? undefined : originals.chmodSync(path, ...args);
+  fs.unlinkSync = (path, ...args) => String(path).startsWith(`${shared}/`) ? undefined : originals.unlinkSync(path, ...args);
+  net.createServer = handler => {
+    accept = handler;
+    server = Object.assign(new EventEmitter(), { listening: false, listen(_path, ready) { this.listening = true; ready(); }, close() { this.listening = false; } });
+    return server;
+  };
+  syncBuiltinESMExports();
+  const handlers = new Map(), messages = [], branches = new Map();
+  const firstId = '11111111-1111-4111-8111-111111111111', otherId = '22222222-2222-4222-8222-222222222222';
+  let sessionId = firstId, mode = 'success', release;
+  branches.set(firstId, []); branches.set(otherId, []);
+  const pi = {
+    on: (name, handler) => handlers.set(name, handler),
+    registerCommand: () => {},
+    appendEntry: (customType, data) => branches.get(sessionId).push({ type: 'custom', customType, data }),
+    sendUserMessage: text => {
+      messages.push(text);
+      if (mode === 'reject') return Promise.reject(Object.assign(new Error('rejected'), { deliveryUnknown: false }));
+      if (mode === 'unknown') return Promise.reject(new Error('unknown'));
+      if (mode === 'hold') return new Promise(resolve => { release = resolve; });
+      return Promise.resolve();
+    },
+  };
+  const ctx = { cwd: dir, mode: 'tui', agent: { kind: 'main', id: 'main' }, isIdle: () => true, hasPendingMessages: () => false,
+    sessionManager: { getSessionId: () => sessionId, getBranch: () => branches.get(sessionId) } };
+  const request = value => new Promise(resolve => {
+    const socket = Object.assign(new EventEmitter(), { setEncoding() {}, setTimeout() {}, end(text) { resolve(JSON.parse(text)); } });
+    accept(socket);
+    socket.emit('data', `${JSON.stringify(value)}\n`);
+  });
+  try {
+    extension(pi);
+    assert.equal(process.env.PERCH_NATIVE_ROLE_ID, undefined);
+    await handlers.get('session_start')({}, ctx);
+    let id = (await request({ op: 'info' })).id;
+    assert.equal((await request({ op: 'send', id, text: 'x'.repeat(512 * 1024) })).ok, false);
+    assert.equal(messages.length, 0);
+    await handlers.get('session_before_switch')({}, ctx); sessionId = otherId; await handlers.get('session_switch')({}, ctx);
+    id = (await request({ op: 'info' })).id;
+    assert.equal((await request({ op: 'send', id, text: 'other task' })).ok, true);
+    assert.equal(messages.at(-1), 'other task');
+    await handlers.get('session_before_switch')({}, ctx); sessionId = firstId; await handlers.get('session_switch')({}, ctx);
+    id = (await request({ op: 'info' })).id;
+    mode = 'reject';
+    assert.equal((await request({ op: 'send', id, text: 'first' })).ok, false);
+    assert.equal(branches.get(firstId).at(-1).data.state, 'pending');
+    mode = 'hold';
+    const first = request({ op: 'send', id, text: 'retry' });
+    assert.equal((await request({ op: 'send', id, text: 'concurrent' })).ok, false);
+    release();
+    assert.equal((await first).ok, true);
+    assert.equal(messages.at(-1).split('role-scope').length - 1, 1);
+    mode = 'success';
+    assert.equal((await request({ op: 'send', id, text: 'follow-up' })).ok, true);
+    assert.equal(messages.at(-1), 'follow-up');
+    branches.get(otherId).push({ type: 'custom', customType: 'perch-native-role', data: { sessionId: otherId, launchId: 'b'.repeat(32), role: 'coder', state: 'pending' } });
+    await handlers.get('session_before_switch')({}, ctx); sessionId = otherId; await handlers.get('session_switch')({}, ctx);
+    id = (await request({ op: 'info' })).id;
+    mode = 'unknown';
+    const beforeUnknown = messages.length;
+    const unknown = await request({ op: 'send', id, text: 'unknown outcome' });
+    assert.equal(unknown.deliveryUnknown, true);
+    assert.equal(messages.length, beforeUnknown + 1);
+    assert.equal(branches.get(otherId).at(-1).data.state, 'consumed');
+    await handlers.get('session_before_switch')({}, ctx); sessionId = firstId; await handlers.get('session_switch')({}, ctx);
+    await handlers.get('session_before_switch')({}, ctx); sessionId = otherId; await handlers.get('session_switch')({}, ctx);
+    id = (await request({ op: 'info' })).id;
+    mode = 'success';
+    assert.equal((await request({ op: 'send', id, text: 'explicit follow-up' })).ok, true);
+    assert.equal(messages.at(-1), 'explicit follow-up');
+    await handlers.get('session_shutdown')({}, ctx);
+    sessionId = firstId;
+    branches.get(firstId).push({ type: 'custom', customType: 'perch-native-role', data: { sessionId: firstId, launchId: 'a'.repeat(32), role: 'coder', state: 'pending' } });
+    const restart = async target => {
+      sessionId = target;
+      Object.assign(process.env, { PERCH_NATIVE_ROLE_ID: 'c'.repeat(32), PERCH_NATIVE_ROLE_NAME: 'coder', PERCH_NATIVE_ROLE_RESUME: '1' });
+      handlers.clear(); extension(pi); await handlers.get('session_start')({}, ctx);
+      return (await request({ op: 'info' })).id;
+    };
+    id = await restart(firstId);
+    assert.equal((await request({ op: 'send', id, text: 'after resume' })).ok, true);
+    assert.equal(messages.at(-1).split('role-scope').length - 1, 1);
+    await handlers.get('session_shutdown')({}, ctx);
+    id = await restart(firstId);
+    assert.equal((await request({ op: 'send', id, text: 'already consumed' })).ok, true);
+    assert.equal(messages.at(-1), 'already consumed');
+    await handlers.get('session_shutdown')({}, ctx);
+    const missing = '33333333-3333-4333-8333-333333333333';
+    branches.set(missing, []);
+    id = await restart(missing);
+    const beforeMissing = messages.length;
+    assert.equal((await request({ op: 'send', id, text: 'missing history' })).ok, false);
+    assert.equal(messages.length, beforeMissing);
+    await handlers.get('session_shutdown')({}, ctx);
+  } finally {
+    Object.assign(fs, { mkdirSync: originals.mkdirSync, lstatSync: originals.lstatSync, chmodSync: originals.chmodSync, unlinkSync: originals.unlinkSync });
+    net.createServer = originals.createServer;
+    syncBuiltinESMExports();
+    for (const [key, value] of Object.entries(previous)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 test('OMP limit reserves idle send before its first asynchronous receipt', () => withRaceFixture(async f => {
   const a = (await f.call({ op: 'start', provider: 'omp' })).details.id;
@@ -213,6 +348,163 @@ test('OMP close with unknown outcome retains ownership and forbids automatic res
   await assert.rejects(f.call({ op: 'resume', id }), /close|unknown/i);
   assert.equal(await f.state(id), 'idle');
   assert.equal((await f.calls()).filter(c => ['send', 'resume'].includes(c.args[0])).length, 0);
+}));
+
+test('unknown close is not retried 39 times without new evidence', () => withRaceFixture(async f => {
+  const id = (await f.call({ op: 'start', provider: 'omp' })).details.id;
+  await f.plan({ close: { reply: { id, closed: null } } });
+  for (let i = 0; i < 39; i++) await assert.rejects(f.call({ op: 'close', id, force: true }), /unknown|inspect/i);
+  assert.equal((await f.calls()).filter(c => c.args[0] === 'close').length, 1);
+}));
+
+test('owned first close cannot close a same-ID replacement or release its board item', () => withRaceFixture(async f => {
+  const root = join(f.dir, 'main.jsonl');
+  f.h.ctx.sessionManager.getSessionFile = () => root;
+  const item = (await f.h.tools.get('board').execute('board', { op: 'create', title: 'guarded', criteria: 'done' }, undefined, undefined, f.h.ctx)).details.item.id;
+  const id = (await f.call({ op: 'start', provider: 'omp', item, boardRole: 'execute' })).details.id;
+  await f.plan({ close: { generation: 'replacement-generation' } });
+  await assert.rejects(f.call({ op: 'close', id, force: true }), /unknown|generation/i);
+  const close = (await f.calls()).find(call => call.args[0] === 'close');
+  assert.equal(close.guard.generation, `generation:${id}`);
+  const store = new BoardStore(boardPath(root));
+  try { assert.equal(store.snapshot().items.find(row => row.id === item).state, 'working'); }
+  finally { store.close(); }
+}));
+
+test('owned close without a startup generation never calls the CLI', () => withRaceFixture(async f => {
+  const id = 'omp:no-generation';
+  await f.plan({ start: { reply: { id, provider: 'omp' } } });
+  await f.call({ op: 'start', provider: 'omp' });
+  await f.plan({});
+  await assert.rejects(f.call({ op: 'close', id, force: true }), /generation/i);
+  assert.equal((await f.calls()).filter(call => call.args[0] === 'close').length, 0);
+}));
+
+test('shutdown retains board ownership when a same-ID replacement rejects the original generation', () => withRaceFixture(async f => {
+  const root = join(f.dir, 'main.jsonl');
+  f.h.ctx.sessionManager.getSessionFile = () => root;
+  const item = (await f.h.tools.get('board').execute('board', { op: 'create', title: 'shutdown guard', criteria: 'done' }, undefined, undefined, f.h.ctx)).details.item.id;
+  const id = (await f.call({ op: 'start', provider: 'omp', item, boardRole: 'execute' })).details.id;
+  await f.plan({ close: { generation: 'replacement-generation' } });
+  await f.h.handlers.get('session_shutdown')({}, f.h.ctx);
+  const close = (await f.calls()).find(call => call.args[0] === 'close');
+  assert.equal(close.guard.generation, `generation:${id}`);
+  const store = new BoardStore(boardPath(root));
+  try { assert.equal(store.snapshot().items.find(row => row.id === item).state, 'working'); }
+  finally { store.close(); }
+}));
+
+test('automatic reviewer retains startup generation for shutdown', () => withRaceFixture(async f => {
+  await writeFile(join(f.dir, '.perch/config.yml'), 'roles:\n  reviewer:\n    provider: omp\n    reviewMode: turn\n');
+  f.h.ctx.sessionManager.getBranch = () => [{ type: 'custom', customType: 'perch-mode', data: { enabled: true } }];
+  await f.h.handlers.get('session_switch')({}, f.h.ctx);
+  f.h.handlers.get('message_end')({ message: { role: 'assistant', stopReason: 'stop', content: 'review this reply' } }, f.h.ctx);
+  await until(async () => (await f.calls()).some(call => call.args[0] === 'history'));
+  await f.plan({ close: { generation: 'replacement-generation' } });
+  await f.h.handlers.get('session_shutdown')({}, f.h.ctx);
+  const calls = await f.calls();
+  const started = calls.find(call => call.args[0] === 'start');
+  const closed = calls.find(call => call.args[0] === 'close');
+  assert.ok(started);
+  assert.equal(closed.guard.generation, `generation:${closed.args[1]}`);
+}));
+
+test('close reserves target before its live status query', () => withRaceFixture(async f => {
+  const id = (await f.call({ op: 'start', provider: 'omp' })).details.id;
+  await f.plan({ list: { gate: 'checking' } });
+  const close = f.call({ op: 'close', id });
+  await f.entered('checking');
+  const second = f.call({ op: 'close', id, force: true }).then(() => null, error => error);
+  await f.release('checking');
+  assert.match((await second)?.message ?? '', /closing/i);
+  await close;
+  assert.equal((await f.calls()).filter(c => c.args[0] === 'close').length, 1);
+}));
+
+test('unknown close permits a retry after a newly observed state change', () => withRaceFixture(async f => {
+  const id = (await f.call({ op: 'start', provider: 'omp' })).details.id;
+  await f.plan({ close: { reply: { id, closed: null } } });
+  await assert.rejects(f.call({ op: 'close', id, force: true }), /unknown/i);
+  await observeCloseChange(f, id);
+  await f.call({ op: 'close', id, force: true });
+  assert.deepEqual((await f.calls()).filter(c => c.args[0] === 'close').at(-1).guard, { id, generation: 'generation:' + id });
+  assert.equal((await f.calls()).filter(c => c.args[0] === 'close').length, 2);
+}));
+
+test('incomplete worker IDs cannot reach the close command', () => withRaceFixture(async f => {
+  await assert.rejects(f.call({ op: 'close', id: 'omp:01a269e?', force: true }), /complete/i);
+  assert.equal((await f.calls()).filter(c => c.args[0] === 'close').length, 0);
+}));
+
+test('a list started before unknown close cannot authorize retry', () => withRaceFixture(async f => {
+  const id = (await f.call({ op: 'start', provider: 'omp' })).details.id;
+  await f.plan({ list: { gate: 'old-list', reply: [{ id, status: 'idle' }] }, close: { reply: { id, closed: null } } });
+  const old = f.call({ op: 'list' });
+  await f.entered('old-list');
+  await assert.rejects(f.call({ op: 'close', id, force: true }), /unknown/i);
+  await f.release('old-list');
+  await old;
+  await assert.rejects(f.call({ op: 'close', id, force: true }), /unknown/i);
+  assert.equal((await f.calls()).filter(c => c.args[0] === 'close').length, 1);
+}));
+
+test('shutdown does not repeat an unknown close', () => withRaceFixture(async f => {
+  const id = (await f.call({ op: 'start', provider: 'omp' })).details.id;
+  await f.plan({ close: { reply: { id, closed: null } } });
+  await assert.rejects(f.call({ op: 'close', id, force: true }), /unknown/i);
+  await f.h.handlers.get('session_shutdown')({}, f.h.ctx);
+  assert.equal((await f.calls()).filter(c => c.args[0] === 'close').length, 1);
+}));
+
+test('successful forced close does not add discovery queries', () => withRaceFixture(async f => {
+  const id = (await f.call({ op: 'start', provider: 'omp' })).details.id;
+  await f.call({ op: 'close', id, force: true });
+  assert.deepEqual((await f.calls()).map(call => call.args[0]), ['start', 'close']);
+}));
+
+test('a role started without a prompt wraps only its first send', () => withRaceFixture(async f => {
+  await writeFile(join(f.dir, '.perch/config.yml'), 'maxConcurrent: 1\nworkerPromptPrefix: worker-prefix\nroles:\n  coder:\n    provider: omp\n    constraints: role-constraint\n');
+  const id = (await f.call({ op: 'start', role: 'coder' })).details.id;
+  await f.call({ op: 'send', id, text: 'first-task', notify: false });
+  await f.call({ op: 'send', id, text: 'follow-up', notify: false });
+  const sends = (await f.calls()).filter(call => call.args[0] === 'send');
+  assert.match(sends[0].text, /worker-prefix/);
+  assert.match(sends[0].text, /role-constraint/);
+  assert.match(sends[0].text, /first-task/);
+  assert.equal(sends[1].text, 'follow-up');
+}));
+
+test('role instructions survive a close and resume before the first message', () => withRaceFixture(async f => {
+  await writeFile(join(f.dir, '.perch/config.yml'), 'maxConcurrent: 1\nworkerPromptPrefix: worker-prefix\nroles:\n  coder:\n    provider: omp\n    constraints: role-constraint\n');
+  const id = (await f.call({ op: 'start', role: 'coder' })).details.id;
+  await f.call({ op: 'close', id, force: true });
+  await f.call({ op: 'send', id, text: 'first-task', notify: false });
+  await f.call({ op: 'send', id, text: 'follow-up', notify: false });
+  const sends = (await f.calls()).filter(call => call.args[0] === 'send');
+  assert.equal(sends[0].text.split('role-constraint').length - 1, 1);
+  assert.ok(sends[0].text.endsWith('first-task'));
+  assert.equal(sends[1].text, 'follow-up');
+}));
+
+test('first send after board reassignment includes only the current binding', () => withRaceFixture(async f => {
+  await writeFile(join(f.dir, '.perch/config.yml'), 'maxConcurrent: 1\nroles:\n  coder:\n    provider: omp\n    constraints: role-constraint\n');
+  const root = join(f.dir, 'main.jsonl');
+  f.h.ctx.sessionManager.getSessionFile = () => root;
+  const board = f.h.tools.get('board');
+  const create = title => board.execute('board', { op: 'create', title, criteria: 'done' }, undefined, undefined, f.h.ctx);
+  const first = (await create('old task')).details.item.id;
+  const second = (await create('new task')).details.item.id;
+  const id = (await f.call({ op: 'start', role: 'coder', item: first, boardRole: 'execute' })).details.id;
+  const store = new BoardStore(boardPath(root));
+  try { store.apply({ kind: 'main', id: 'main' }, { op: 'release', item: first, text: 'reassigned' }); }
+  finally { store.close(); }
+  await f.call({ op: 'send', id, item: second, boardRole: 'execute', text: 'first', notify: false });
+  await f.call({ op: 'send', id, text: 'follow-up', notify: false });
+  const sends = (await f.calls()).filter(call => call.args[0] === 'send');
+  assert.ok(!sends[0].text.includes(first));
+  assert.ok(sends[0].text.includes(second));
+  assert.equal(sends[0].text.split('role-constraint').length - 1, 1);
+  assert.equal(sends[1].text, 'follow-up');
 }));
 
 test('OMP close waits for in-flight resume and prevents its prompt from being delivered', () => withRaceFixture(async f => {
@@ -293,7 +585,7 @@ test('OMP unknown late-recovery cleanup keeps capacity reserved until explicit c
   await pending;
   await assert.rejects(f.call({ op: 'resume', id }), /closing|unknown/);
   await assert.rejects(f.call({ op: 'start', provider: 'omp' }), /maxConcurrent/);
-  await f.plan({});
+  await observeCloseChange(f, id);
   await f.call({ op: 'close', id });
   await f.call({ op: 'resume', id });
 }));
@@ -373,6 +665,7 @@ for (const closeReply of [{ closed: false }, { closed: true, id: 'omp:wrong' }, 
     await f.call({ op: 'wait', id, timeout: 0 });
     await assert.rejects(f.call({ op: 'send', id, text: 'no replay' }), /unknown|closing/);
     await assert.rejects(f.call({ op: 'start', provider: 'omp' }), /maxConcurrent/);
+    await observeCloseChange(f, id);
     await f.call({ op: 'close', id });
     await f.call({ op: 'start', provider: 'omp' });
   }));
@@ -398,7 +691,7 @@ test('OMP late-start cleanup with unknown close outcome retains its reserved slo
   await f.release('late-start');
   assert.match((await pending).message ?? '', /session|changed/);
   assert.equal((await f.calls()).filter(c => c.args[0] === 'send').length, 0);
-  await f.plan({});
+  await observeCloseChange(f, 'omp:race-1');
   await assert.rejects(f.call({ op: 'start', provider: 'omp' }), /maxConcurrent/);
   await f.call({ op: 'close', id: 'omp:race-1' });
   await f.call({ op: 'start', provider: 'omp' });
@@ -1143,6 +1436,7 @@ process.stdin.on('end', () => {
         id: 'agy:native-999.0123456789abcdef-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
         provider: 'agy',
         kind: 'session',
+        pid: 999,
         status: 'idle',
         send: true,
         wait: true,
@@ -1184,9 +1478,13 @@ process.stdin.on('end', () => {
     PERCH_HEARTBEAT_MS: process.env.PERCH_HEARTBEAT_MS,
     PERCH_NATIVE_DISCOVER_MS: process.env.PERCH_NATIVE_DISCOVER_MS,
     PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR,
+    PATH: process.env.PATH,
   };
   await writeFile(bin, nativeScript);
   await chmod(bin, 0o700);
+  await writeFile(join(dir, 'tern'), `#!${process.execPath}\nconsole.log(JSON.stringify({pane:'pane-42',foreground:{pid:999}}));\n`);
+  await chmod(join(dir, 'tern'), 0o700);
+  process.env.PATH = `${dir}:${process.env.PATH}`;
   process.env.PERCH_BIN = bin;
   process.env.PERCH_FIXTURE_LOG = logPath;
   process.env.PERCH_FIXTURE_LAUNCHED = launchedMarker;

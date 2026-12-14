@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { parseArgs, promisify } from 'node:util';
 import { execFile } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { access, lstat, mkdir, open, readFile, realpath, rename, stat, unlink } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -14,7 +14,7 @@ import { overview, commandHelp, sessionStatus } from './help.mjs';
 import { followConversation } from './view.mjs';
 import { sendTerminalInput, supportedTerminalKeys } from './terminal-input.mjs';
 import { cliInvocation, embeddedAgySkill, embeddedOmpExtension, getVersion, repository, kind, entry } from './portable-runtime.mjs';
-import { loadPerchConfig, renderPerchSystemPromptWithWarnings } from './perch-config.mjs';
+import { buildWorkerPrompt, loadPerchConfig, renderPerchSystemPromptWithWarnings } from './perch-config.mjs';
 import { parseAgyModel } from './adapters/agy-model.mjs';
 
 const providers = ['omp', 'codex', 'claude', 'agy'];
@@ -82,6 +82,11 @@ function managedIdentity(session) {
   }
   return { id: session.id, generation };
 }
+
+// 私有调用保留启动代际；旧桥没有代际时仍保持原有启动行为。
+function optionalManagedIdentity(session) {
+  try { return managedIdentity(session); } catch { return undefined; }
+}
 async function adapter(name) {
   if (!providers.includes(name)) throw Error(tr(`Unknown provider: ${quote(name)}`, `未知提供方：${quote(name)}`));
   if (name === 'omp') return import('./adapters/omp.mjs');
@@ -136,13 +141,13 @@ async function resolveExecutable(name) {
   throw Error(tr(`Executable not found or not executable: ${quote(name)}`, `找不到可执行文件或无执行权限：${quote(name)}`));
 }
 
-function nativeEnvironment(provider) {
-  if (provider === 'agy') return [`HOME=${resolve(homedir())}`];
+function nativeEnvironment(provider, roleBootstrap) {
+  if (provider === 'agy') return ['-u', 'PERCH_NATIVE_ROLE_ID', '-u', 'PERCH_NATIVE_ROLE_NAME', '-u', 'PERCH_NATIVE_ROLE_RESUME', '-u', 'PERCH_PARENT_WRAPPED', '-u', 'PERCH_LAUNCH_ID', `HOME=${resolve(homedir())}`, ...(roleBootstrap ? [`PERCH_NATIVE_ROLE_ID=${roleBootstrap.id}`, `PERCH_NATIVE_ROLE_NAME=${roleBootstrap.role}`] : [])];
   const names = provider === 'codex' ? ['CODEX_HOME']
     : provider === 'claude' ? ['CLAUDE_CONFIG_DIR']
       : ['OMP_PROFILE', 'PI_PROFILE', 'PI_CONFIG_DIR', 'PI_CODING_AGENT_DIR', 'XDG_STATE_HOME'];
   const paths = new Set(['CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'PI_CODING_AGENT_DIR', 'XDG_STATE_HOME']);
-  const unset = [], assignments = [];
+  const unset = ['-u', 'PERCH_NATIVE_ROLE_ID', '-u', 'PERCH_NATIVE_ROLE_NAME', '-u', 'PERCH_NATIVE_ROLE_RESUME', '-u', 'PERCH_PARENT_WRAPPED', '-u', 'PERCH_LAUNCH_ID'], assignments = [];
   for (const name of names) {
     const value = process.env[name];
     if (value === undefined) unset.push('-u', name);
@@ -150,7 +155,9 @@ function nativeEnvironment(provider) {
   }
   if (provider === 'omp' && process.env.PERCH_MANAGED_WORKER === '1') {
     assignments.push('PERCH_MANAGED_WORKER=1');
+    if (/^[a-f0-9]{32}$/.test(process.env.PERCH_LAUNCH_ID ?? '')) assignments.push(`PERCH_LAUNCH_ID=${process.env.PERCH_LAUNCH_ID}`);
   }
+  if (provider === 'omp' && roleBootstrap) assignments.push(`PERCH_NATIVE_ROLE_ID=${roleBootstrap.id}`, `PERCH_NATIVE_ROLE_NAME=${roleBootstrap.role}`, ...(roleBootstrap.resume ? ['PERCH_NATIVE_ROLE_RESUME=1'] : []));
   return [...unset, ...assignments];
 }
 
@@ -239,8 +246,8 @@ async function ensureAgyTrustedWorkspace(cwd) {
   }
 }
 
-function buildNativeCommand(provider, nativeExecutable, values, initialPrompt, providerArgs = []) {
-  const command = ['/usr/bin/env', ...nativeEnvironment(provider), nativeExecutable, ...nativeYoloArgs(provider, providerArgs)];
+function buildNativeCommand(provider, nativeExecutable, values, initialPrompt, providerArgs = [], roleBootstrap) {
+  const command = ['/usr/bin/env', ...nativeEnvironment(provider, roleBootstrap), nativeExecutable, ...nativeYoloArgs(provider, providerArgs)];
   if (values.model !== undefined) {
     const { model, thoughtLevel } = provider === 'agy' ? parseAgyModel(values.model) : values;
     command.push('--model', thoughtLevel === undefined ? model : `${model}-${thoughtLevel}`);
@@ -258,8 +265,8 @@ function buildNativeCommand(provider, nativeExecutable, values, initialPrompt, p
   return command;
 }
 
-async function launchPane(values, session, provider, cwd, nativeExecutable, initialPrompt, providerArgs = []) {
-  const command = nativeExecutable ? buildNativeCommand(provider, nativeExecutable, values, initialPrompt, providerArgs) : null;
+async function launchPane(values, session, provider, cwd, nativeExecutable, initialPrompt, providerArgs = [], roleBootstrap) {
+  const command = nativeExecutable ? buildNativeCommand(provider, nativeExecutable, values, initialPrompt, providerArgs, roleBootstrap) : null;
   if (nativeExecutable && provider === 'agy') {
     await ensureAgyTrustedWorkspace(cwd);
   }
@@ -308,8 +315,10 @@ async function launchPane(values, session, provider, cwd, nativeExecutable, init
   }
   return { backend: result.backend, id: result.pane };
 }
-function publicSession({ id, provider, kind = 'session', pid, cwd, title, status, thinkingLevel, send, history, wait = false, close = false, sendReason, historyReason, historyMode, _launchToken }) {
-  return { id, provider, kind, pid, cwd, title: typeof title === 'string' && title.trim() ? title : null, status: typeof status === 'string' && Object.hasOwn(sessionStatus, status) ? status : 'unknown', ...(typeof thinkingLevel === 'string' && thinkingLevel ? { thinkingLevel } : {}), ...(_launchToken ? { launchTokenOnly: true } : {}), send, history, wait, close, sendReason, historyReason, historyMode };
+function publicSession(session) {
+  const { id, provider, kind = 'session', pid, cwd, title, status, thinkingLevel, send, history, wait = false, close = false, sendReason, historyReason, historyMode, _launchToken, launchId } = session;
+  const identity = process.env.PERCH_INCLUDE_IDENTITIES === '1' ? optionalManagedIdentity(session) : undefined;
+  return { id, provider, kind, pid, cwd, title: typeof title === 'string' && title.trim() ? title : null, status: typeof status === 'string' && Object.hasOwn(sessionStatus, status) ? status : 'unknown', ...(typeof thinkingLevel === 'string' && thinkingLevel ? { thinkingLevel } : {}), ...(_launchToken ? { launchTokenOnly: true } : {}), ...(typeof launchId === 'string' ? { launchId } : {}), ...(identity ? { _identity: identity } : {}), send, history, wait, close, sendReason, historyReason, historyMode };
 }
 
 async function readStdin(limit, tooLarge) {
@@ -728,10 +737,12 @@ async function run([command, ...args]) {
     const providerArgs = boundary === -1 ? [] : args.slice(boundary + 1);
     let cwd;
     let roleCfg;
+    let roleConfig;
     if (values.role !== undefined) {
       cwd = await realpath(values.cwd ?? process.cwd());
       if (!(await stat(cwd)).isDirectory()) throw Error(tr('--cwd must be a directory', '--cwd 必须是目录'));
-      const roles = loadPerchConfig({ cwd }).roles;
+      roleConfig = loadPerchConfig({ cwd });
+      const roles = roleConfig.roles;
       roleCfg = Object.hasOwn(roles, values.role) ? roles[values.role] : undefined;
       if (!roleCfg) throw Error(tr(`Unknown role: ${quote(values.role)}`, `未知角色：${quote(values.role)}`));
       if (providers.includes(id)) {
@@ -784,23 +795,40 @@ async function run([command, ...args]) {
       }
       let executable = await resolveExecutable(values.executable ?? id);
       if (id === 'claude') executable = await api.validateNativeExecutable(executable);
-      const pane = await launchPane(values, null, id, cwd, executable, argument, providerArgs);
+      const nativePrompt = argument !== undefined && roleCfg ? buildWorkerPrompt(argument, roleConfig, roleCfg) : argument;
+      const directRole = roleCfg && argument === undefined && process.env.PERCH_PARENT_WRAPPED !== '1';
+      if (directRole && values.resume && id === 'agy') console.error(tr('AGY resumed role state cannot be verified; Perch send requires an initial prompt or a managed session.', '无法确认 AGY 恢复会话的岗位状态；使用 Perch 发送需提供初始提示词或使用托管会话。'));
+      const roleBootstrap = directRole && ['omp', 'agy'].includes(id) ? { id: id === 'agy' ? randomUUID() : randomBytes(16).toString('hex'), role: roleCfg.name, resume: Boolean(values.resume) } : undefined;
+      if (directRole && ['codex', 'claude'].includes(id)) {
+        console.error(tr('This native provider cannot safely bind a later first message to the role; supply an initial prompt or use a managed session.', '该原生提供方暂不能安全绑定后续首条消息的岗位；请提供初始提示词或使用托管会话。'));
+      }
+      const pane = await launchPane(values, null, id, cwd, executable, nativePrompt, providerArgs, roleBootstrap);
       if (id === 'agy') {
         const { recordPaneLaunch } = await import('./adapters/agy-native.mjs');
-        await recordPaneLaunch(pane);
+        const token = await recordPaneLaunch(pane, roleBootstrap);
+        if (roleBootstrap && !token) throw Error('AGY role launch receipt is unavailable; the opened pane was preserved for inspection.');
       }
       return values.json ? json({ provider: id, ...(roleCfg ? { role: roleCfg.name } : {}), mode: 'native', pane }) : console.log(`${tr('Native pane created', '已创建原生窗格')}: ${quote(pane.backend)} ${quote(pane.id)}`);
     }
-    const session = await api.start({ cwd, model: values.model, executable: values.executable, providerArgs });
+    const previousRolePrefix = process.env.PERCH_PENDING_ROLE_PREFIX;
+    delete process.env.PERCH_PENDING_ROLE_PREFIX;
+    if (heldIdentity === undefined && roleCfg) process.env.PERCH_PENDING_ROLE_PREFIX = buildWorkerPrompt('', roleConfig, roleCfg).trim();
+    let session;
+    try { session = await api.start({ cwd, model: values.model, executable: values.executable, providerArgs }); }
+    finally {
+      if (previousRolePrefix === undefined) delete process.env.PERCH_PENDING_ROLE_PREFIX;
+      else process.env.PERCH_PENDING_ROLE_PREFIX = previousRolePrefix;
+    }
     const thinking = typeof session.thinkingLevel === 'string' && session.thinkingLevel ? { thinkingLevel: session.thinkingLevel } : {};
     if (heldIdentity === null) return json({ id: session.id, provider: id, ...(roleCfg ? { role: roleCfg.name } : {}), ...thinking, _identity: managedIdentity(session) });
-    if (values.pane === undefined) return values.json ? json({ id: session.id, provider: id, ...(roleCfg ? { role: roleCfg.name } : {}), ...thinking }) : console.log(`${style(tr('Started', '已启动'), 32)}: ${style(quote(session.id), 36)}`);
+    const privateIdentity = process.env.PERCH_RETURN_IDENTITY === '1' && values.json ? optionalManagedIdentity(session) : undefined;
+    if (values.pane === undefined) return values.json ? json({ id: session.id, provider: id, ...(roleCfg ? { role: roleCfg.name } : {}), ...thinking, ...(privateIdentity ? { _identity: privateIdentity } : {}) }) : console.log(`${style(tr('Started', '已启动'), 32)}: ${style(quote(session.id), 36)}`);
     try {
       const pane = await launchPane(values, session, id, cwd);
-      return values.json ? json({ id: session.id, provider: id, ...(roleCfg ? { role: roleCfg.name } : {}), ...thinking, pane }) : console.log(`${style(tr('Started', '已启动'), 32)}: ${style(quote(session.id), 36)}\n${tr('Pane', '窗格')}: ${quote(pane.backend)} ${quote(pane.id)}`);
+      return values.json ? json({ id: session.id, provider: id, ...(roleCfg ? { role: roleCfg.name } : {}), ...thinking, ...(privateIdentity ? { _identity: privateIdentity } : {}), pane }) : console.log(`${style(tr('Started', '已启动'), 32)}: ${style(quote(session.id), 36)}\n${tr('Pane', '窗格')}: ${quote(pane.backend)} ${quote(pane.id)}`);
     } catch (error) {
       const message = diagnostic(error.message);
-      if (values.json) json({ id: session.id, provider: id, ...(roleCfg ? { role: roleCfg.name } : {}), ...thinking, pane: null, error: message });
+      if (values.json) json({ id: session.id, provider: id, ...(roleCfg ? { role: roleCfg.name } : {}), ...thinking, ...(privateIdentity ? { _identity: privateIdentity } : {}), pane: null, error: message });
       else console.log(`${style(tr('Started', '已启动'), 32)}: ${style(quote(session.id), 36)}`);
       console.error(style(`${tr('Pane launch failed', '窗格启动失败')}: ${multiline(message)}`, 31, process.stderr));
       process.exitCode = 1;
@@ -851,7 +879,8 @@ async function run([command, ...args]) {
   if (command === 'resume') {
     if (!api.resume) throw Error(tr('resume supports managed OMP and AGY sessions only', 'resume 只支持 OMP 和 agy 托管会话'));
     const session = await api.resume(id);
-    return values.json ? json({ id: session.id, provider: session.provider }) : console.log(`${style(tr('Available', '会话可用'), 32)}: ${style(quote(session.id), 36)}`);
+    const identity = process.env.PERCH_RETURN_IDENTITY === '1' ? optionalManagedIdentity(session) : undefined;
+    return values.json ? json({ id: session.id, provider: session.provider, ...(identity ? { _identity: identity } : {}) }) : console.log(`${style(tr('Available', '会话可用'), 32)}: ${style(quote(session.id), 36)}`);
   }
   const direct = nativeAgy ? await api.lookupNative(id) : await api.lookupBridge?.(id);
   // agy 的已知句柄只查对应桥接或原生进程；旧句柄失效时不扫描其他对话。

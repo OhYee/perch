@@ -587,6 +587,30 @@ test('managed OMP RPC tracks only its own admitted turns and never approves UI',
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('managed OMP bridge applies role instructions only to the first admitted turn', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'agent-session-omp-role-'));
+  const before = { PATH: process.env.PATH, XDG_STATE_HOME: process.env.XDG_STATE_HOME, PERCH_PENDING_ROLE_PREFIX: process.env.PERCH_PENDING_ROLE_PREFIX };
+  let session;
+  try {
+    await writeFile(join(dir, 'omp'), fakeOmp);
+    await chmod(join(dir, 'omp'), 0o700);
+    process.env.PATH = `${dir}:${before.PATH}`;
+    process.env.XDG_STATE_HOME = dir;
+    process.env.PERCH_PENDING_ROLE_PREFIX = 'role instructions';
+    session = await start({ cwd: dir });
+    await send(session, 'first task');
+    await waitIdle(session, 1000);
+    await send(session, 'follow up');
+    await waitIdle(session, 1000);
+    const users = (await history(session, 20)).filter(entry => entry.role === 'user').map(entry => entry.text);
+    assert.deepEqual(users, ['role instructions\n\nfirst task', 'follow up']);
+  } finally {
+    if (session) await close(session).catch(() => {});
+    for (const [key, value] of Object.entries(before)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 test('managed OMP reports running after a cancelled UI request, not the latched wait outcome', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'agent-session-omp-status-'));
   const before = { PATH: process.env.PATH, XDG_STATE_HOME: process.env.XDG_STATE_HOME, OMP_FIXTURE_UI: process.env.OMP_FIXTURE_UI };

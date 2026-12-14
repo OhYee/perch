@@ -12,6 +12,8 @@ import {
   validLimit, validTimeout,
 } from './agy-managed.mjs';
 
+let pendingRolePrefix = process.env.PERCH_PENDING_ROLE_PREFIX;
+delete process.env.PERCH_PENDING_ROLE_PREFIX;
 const [operation, id, model, thoughtLevel] = process.argv.slice(2);
 const loading = operation === 'load';
 const generation = randomUUID();
@@ -145,6 +147,7 @@ function releaseRequests(turn) {
   turn.permissions.clear();
 }
 function finishTurn(turn, result, error) {
+  if (!turn.accepted && error && error.deliveryUnknown !== true && turn.rolePrefix) pendingRolePrefix = turn.rolePrefix;
   active = null;
   turn.admission?.(error);
   releaseRequests(turn);
@@ -307,9 +310,9 @@ function nativeFrame(message) {
   finishTurn(turn, turn.truncated && result.stopReason !== 'cancelled' ? failed('truncated') : stops[result.stopReason]);
 }
 
-function startPromptTurn(text, connection, reply) {
+function startPromptTurn(text, connection, reply, rolePrefix) {
   // 先占用唯一轮次，再写 ACP；只有可归属的事件或有效的最终回复才确认。
-  const turn = { id: ++nextId, text, queued: !connection, permissions: new Map(), messageIds: new Map() };
+  const turn = { id: ++nextId, text, rolePrefix, queued: !connection, permissions: new Map(), messageIds: new Map() };
   active = turn;
   if (connection && reply) {
     const timer = setTimeout(() => turn.admission?.(failure('unknown', true)), admissionMs);
@@ -343,7 +346,9 @@ function sendPrompt(params, connection, reply) {
     return reply(failure('busy'));
   }
   if (!usable()) return reply(failure('absent'));
-  startPromptTurn(text, connection, reply);
+  const rolePrefix = pendingRolePrefix;
+  pendingRolePrefix = undefined;
+  startPromptTurn(rolePrefix ? `${rolePrefix}\n\n${text}` : text, connection, reply, rolePrefix);
 }
 
 function wait(params, connection, reply) {

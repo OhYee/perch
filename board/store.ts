@@ -626,7 +626,7 @@ export class BoardStore {
   }
 
   /** 1. 按实例释放预留；2. 在同一写事务中核对任务、角色和代际再释放绑定。 */
-  recoverDirector(director: string, reason: string, releaseBindings = true): void {
+  recoverDirector(director: string, reason: string, releaseBindings = true, preserveWorkers: readonly string[] = []): void {
     required(director, 'director');
     required(reason, 'reason');
     this.db.transaction(() => {
@@ -637,6 +637,8 @@ export class BoardStore {
       const bindings = this.db.query('SELECT worker, item, role, attempt FROM bindings WHERE director = ?')
         .all(director) as (WorkerBinding & { worker: string })[];
       for (const binding of bindings) {
+        // 未确认关闭的 worker 仍可能执行；解绑 director 后保留任务，避免重启恢复时释放。
+        if (preserveWorkers.some(worker => sameWorkerIdentity(worker, binding.worker))) continue;
         const item = this.item(binding.item);
         if (item.attempt !== binding.attempt) continue;
         const active = binding.role === 'execute'

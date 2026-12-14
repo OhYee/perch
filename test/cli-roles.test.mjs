@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createHash } from 'node:crypto';
 
 const cli = fileURLToPath(new URL('../cli.mjs', import.meta.url));
 
@@ -94,10 +95,101 @@ test('role model defaults, explicit override and native prompt are passed as lit
   assert.equal(forwarded.status, 0, forwarded.stderr);
   const panes = await f.panes();
   assert.equal(panes.length, 3);
-  assert.deepEqual(panes[0].slice(-4), ['--model', 'project-model:high', '--', prompt]);
-  assert.deepEqual(panes[1].slice(-4), ['--model', 'override:low', '--', prompt]);
+  assert.deepEqual(panes[0].slice(-4, -1), ['--model', 'project-model:high', '--']);
+  assert.deepEqual(panes[1].slice(-4, -1), ['--model', 'override:low', '--']);
+  for (const pane of panes.slice(0, 2)) {
+    assert.match(pane.at(-1), /\[Role: scout/);
+    assert.equal(pane.at(-1).split('[Role: scout').length - 1, 1);
+    assert.ok(pane.at(-1).endsWith(prompt));
+  }
   assert.deepEqual(panes[2].slice(-4), ['--model', 'project-model:high', '--thinking', 'low']);
   await assert.rejects(readFile(join(f.project, 'should-not-exist')), { code: 'ENOENT' });
+});
+
+test('native OMP role bootstrap is fresh and excluded for parent-wrapped starts', async t => {
+  const f = await fixture(t);
+  f.env.PERCH_NATIVE_ROLE_ID = 'inherited-id';
+  f.env.PERCH_NATIVE_ROLE_NAME = 'inherited-role';
+  const direct = f.run('start', '--role', 'scout', '--cwd', f.project, '--native', '--pane', 'right', '--json');
+  assert.equal(direct.status, 0, direct.stderr);
+  f.env.PERCH_PARENT_WRAPPED = '1';
+  const wrapped = f.run('start', '--role', 'scout', '--cwd', f.project, '--native', '--pane', 'right', '--json');
+  assert.equal(wrapped.status, 0, wrapped.stderr);
+  const [first, second] = await f.panes();
+  assert.ok(first.some(arg => /^PERCH_NATIVE_ROLE_ID=[a-f0-9]{32}$/.test(arg)));
+  assert.ok(first.includes('PERCH_NATIVE_ROLE_NAME=scout'));
+  assert.ok(!first.includes('PERCH_NATIVE_ROLE_ID=inherited-id'));
+  assert.ok(!second.some(arg => arg.startsWith('PERCH_NATIVE_ROLE_ID=')));
+  assert.ok(!second.some(arg => arg.startsWith('PERCH_NATIVE_ROLE_NAME=')));
+  delete f.env.PERCH_PARENT_WRAPPED;
+  const resumed = f.run('start', '--role', 'scout', '--cwd', f.project, '--native', '--pane', 'right', '--resume', '11111111-1111-4111-8111-111111111111', '--json');
+  assert.equal(resumed.status, 0, resumed.stderr);
+  assert.ok((await f.panes()).at(-1).includes('PERCH_NATIVE_ROLE_RESUME=1'));
+});
+
+test('native AGY role uses the same random token in its command and private receipt', async t => {
+  const f = await fixture(t);
+  await writeFile(join(f.project, '.perch', 'config.yml'), 'roles:\n  worker:\n    provider: agy\n    constraints: stay scoped\n');
+  await writeFile(join(f.bin, 'agy'), '#!/bin/sh\nexit 90\n', { mode: 0o755 });
+  const scope = createHash('sha256').update(resolve(f.home)).digest('hex').slice(0, 16);
+  const dir = join(process.platform === 'darwin' ? '/private/tmp' : '/tmp', `agent-session-agy-native-${process.getuid()}-${scope}`);
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const result = f.run('start', '--role', 'worker', '--cwd', f.project, '--native', '--pane', 'right', '--json');
+  assert.equal(result.status, 0, result.stderr);
+  const [pane] = await f.panes();
+  const token = pane.find(arg => arg.startsWith('PERCH_NATIVE_ROLE_ID='))?.split('=')[1];
+  assert.match(token ?? '', /^[0-9a-f-]{36}$/);
+  assert.ok(pane.includes('PERCH_NATIVE_ROLE_NAME=worker'));
+  assert.ok((await readdir(dir)).includes(`pane-${token}.json`));
+  const receipt = JSON.parse(await readFile(join(dir, `pane-${token}.json`), 'utf8'));
+  assert.equal(receipt.role, 'worker');
+  assert.equal(receipt.roleState, 'pending');
+  const resume = f.run('start', '--role', 'worker', '--cwd', f.project, '--native', '--pane', 'right', '--resume', 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', '--json');
+  assert.equal(resume.status, 0, resume.stderr);
+  assert.match(resume.stderr, /role state cannot be verified/);
+  const resumedPane = (await f.panes()).at(-1);
+  const resumedToken = resumedPane.find(arg => arg.startsWith('PERCH_NATIVE_ROLE_ID='))?.split('=')[1];
+  assert.notEqual(resumedToken, token);
+  assert.equal(JSON.parse(await readFile(join(dir, `pane-${resumedToken}.json`), 'utf8')).roleState, 'unknown');
+});
+
+test('managed start with a viewer returns the original private generation', async t => {
+  const f = await fixture(t);
+  const preload = join(f.root, 'fake-bridge.mjs');
+  const id = 'omp:11111111-1111-4111-8111-111111111111';
+  const generation = 'omp:123:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  await writeFile(preload, `
+    import cp from 'node:child_process';
+    import { EventEmitter } from 'node:events';
+    import { syncBuiltinESMExports } from 'node:module';
+    const original = cp.spawn;
+    cp.spawn = (cmd, args, opts) => {
+      if (!args.some(arg => String(arg).endsWith('omp-rpc-bridge.mjs'))) return original(cmd, args, opts);
+      const child = Object.assign(new EventEmitter(), { pid: 123, exitCode: null, signalCode: null, connected: true,
+        send(value, callback) { queueMicrotask(() => { callback?.(); child.emit('message', { accepted: value.accept }); }); },
+        disconnect() { this.connected = false; this.emit('disconnect'); }, unref() {} });
+      queueMicrotask(() => child.emit('message', { ready: true, startupToken: 'fixture-token', session: { id: ${JSON.stringify(id)}, provider: 'omp', send: true, wait: true, close: true, _runtimeId: ${JSON.stringify(generation)} } }));
+      return child;
+    };
+    syncBuiltinESMExports();
+  `);
+  f.env.NODE_OPTIONS = `--import=${preload}`;
+  f.env.PERCH_RETURN_IDENTITY = '1';
+  const result = f.run('start', '--role', 'scout', '--cwd', f.project, '--pane', 'right', '--json');
+  assert.equal(result.status, 0, result.stderr);
+  const data = JSON.parse(result.stdout);
+  assert.deepEqual(data._identity, { id, generation });
+  assert.deepEqual(data.pane, { backend: 'tern', id: 'fixture' });
+});
+
+test('native Codex without a prompt warns without changing its launch mode', async t => {
+  const f = await fixture(t);
+  await writeFile(join(f.bin, 'codex'), '#!/bin/sh\nexit 90\n', { mode: 0o755 });
+  const result = f.run('start', '--role', 'other', '--cwd', f.project, '--native', '--pane', 'right', '--json');
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /initial prompt or use a managed session/);
+  assert.equal(JSON.parse(result.stdout).mode, 'native');
+  assert.equal((await f.panes()).length, 1);
 });
 
 test('role starts retain provider argument and native validation rules', async t => {
@@ -192,7 +284,10 @@ test('explicit native prompt disambiguates provider names and rejects conflictin
     ['start', '--role', 'scout', '--prompt', 'hello'],
     ['start', '--role', 'scout', '--prompt', '', '--native', '--pane', 'right'],
   ]) assert.notEqual(f.run(...args, '--cwd', f.project).status, 0);
-  assert.deepEqual((await f.panes()).map(args => args.at(-1)), ['omp', 'codex', 'hello']);
+  for (const [index, args] of (await f.panes()).entries()) {
+    assert.match(args.at(-1), /\[Role: scout/);
+    assert.ok(args.at(-1).endsWith(['omp', 'codex', 'hello'][index]));
+  }
 });
 
 test('role configuration and launch use the same resolved working directory', async t => {

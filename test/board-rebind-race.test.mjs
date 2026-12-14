@@ -46,6 +46,25 @@ test('board rebind handles missing, active and released assignments', async t =>
   assert.equal(store.snapshot().items[0].owner, 'after-close');
 });
 
+test('director recovery retains uncertain workers while releasing confirmed workers', async t => {
+  const { store } = await board(t);
+  const create = title => store.apply(main, { op: 'create', title, criteria: 'done' }).items.find(item => item.title === title).id;
+  const uncertain = create('uncertain');
+  const closed = create('closed');
+  store.beginSpawn('uncertain-token', uncertain, 'execute', 'director-a');
+  store.commitSpawn('uncertain-token', 'omp:uncertain');
+  store.beginSpawn('closed-token', closed, 'execute', 'director-a');
+  store.commitSpawn('closed-token', 'omp:closed');
+  store.recoverDirector('director-a', 'director stopped', true, ['omp:uncertain']);
+  const snapshot = store.snapshot();
+  assert.equal(snapshot.items.find(item => item.id === uncertain).state, 'working');
+  assert.equal(snapshot.items.find(item => item.id === closed).state, 'unassigned');
+  assert.equal(store.bindingForWorker('omp:uncertain').item, uncertain);
+  assert.ok(!store.directors().includes('director-a'));
+  store.recoverDirector('director-a', 'later recovery');
+  assert.equal(store.snapshot().items.find(item => item.id === uncertain).state, 'working');
+});
+
 test('rebinding a previous worker keeps its first attempt for late receipts', async t => {
   const { store } = await board(t);
   const item = assign(store, 'work', 'worker-a');

@@ -9,6 +9,7 @@ import { promisify } from 'node:util';
 import { processes } from './processes.mjs';
 import { entry } from '../portable-runtime.mjs';
 import { paneForegroundPid as defaultPaneForegroundPid, sendTerminalInput } from '../terminal-input.mjs';
+import { buildWorkerPrompt, loadPerchConfig } from '../perch-config.mjs';
 
 const exec = promisify(execFile);
 const uid = process.getuid();
@@ -311,7 +312,7 @@ function claimMatches(claim, row) {
 // 还没有 hook 对话时，用本次窗格登记把前台 TUI 标成可发送；不写入任何提示词。
 function launchedSessionRow(row, claim) {
   return {
-    ...processRow(row), id: launchId(row, claim), kind: 'session', _agy: 'native', _nativeSource: 'launch', _launchToken: claim.token,
+    ...processRow(row), id: launchId(row, claim), kind: 'session', _agy: 'native', _nativeSource: 'launch', _launchToken: claim.token, ...(claim.role ? { _nativeRoleRequired: true } : {}),
     status: 'idle', send: true, sendReason: undefined,
   };
 }
@@ -331,32 +332,65 @@ async function readPrivateJson(directory, name) {
   } catch { return null; }
 }
 
+// 在输入锁内核对窗格、进程代际、首个 hook 对话和岗位，缺失证据时不发送。
+async function nativeRoleClaim(directory, live) {
+  const processClaim = await readPrivateJson(directory, `launch-${live.pid}.json`);
+  const report = await readReceipt(directory, live.pid);
+  const idMatch = nativeId.exec(live.id);
+  const validProcess = processClaim && idMatch && processClaim.pid === live.pid && generation(processClaim) === idMatch[2];
+  const token = live._launchToken ?? (validProcess ? processClaim.token : undefined);
+  const pane = token && conversationId.test(token) ? await readPrivateJson(directory, `pane-${token}.json`) : null;
+  if (!pane?.role && !processClaim?.role && !report?.roleLaunchId) throw new Error('AGY native role handshake is unavailable; inspect the original pane.');
+  if (!validProcess || !pane || pane.version !== 1 || pane.token !== token || pane.role !== processClaim.role
+      || !['pending', 'consumed'].includes(pane.roleState) || report?.source !== 'hook'
+      || report.generation !== idMatch[2] || report.tty !== processClaim.tty || report.roleLaunchId !== token
+      || report.roleName !== pane.role || report.roleConversation !== report.conversation || !report.conversation) {
+    throw new Error('AGY native role handshake is unavailable; inspect the original pane.');
+  }
+  return { token, role: pane.role, state: pane.roleState, conversation: report.roleConversation };
+}
+
+// 复用私有窗格收据持久化单次消费状态；调用者必须持有该终端的输入锁。
+async function setNativeRoleState(directory, original, token, role, state) {
+  const path = join(directory, `pane-${token}.json`);
+  const claim = await readPrivateJson(directory, `pane-${token}.json`);
+  if (!claim || claim.token !== token || claim.role !== role || !['pending', 'consumed'].includes(claim.roleState)) throw new Error(nativeInputUnavailable);
+  const temporary = join(directory, `.role-${randomUUID()}`);
+  try {
+    const file = await open(temporary, 'wx', 0o600);
+    try { await file.writeFile(JSON.stringify({ ...claim, roleState: state })); await file.sync(); } finally { await file.close(); }
+    if (!sameFile(original, await privateReceiptDirectory(directory))) throw new Error(nativeInputUnavailable);
+    await rename(temporary, path);
+  } finally { await unlink(temporary).catch(() => {}); }
+}
+
 // 把窗格登记绑定到进程代际，之后列表不必再查询窗格。
-async function writeProcessClaim(directory, row, token) {
+async function writeProcessClaim(directory, row, token, role) {
   const temporary = join(directory, `.launch-${randomUUID()}`);
   const file = await open(temporary, 'wx', 0o600);
   try {
     await file.chmod(0o600);
-    await file.writeFile(JSON.stringify({ version: 1, token, pid: row.pid, birth: row.birth, tty: row.tty }));
+    await file.writeFile(JSON.stringify({ version: 1, token, pid: row.pid, birth: row.birth, tty: row.tty, ...(role ? { role } : {}) }));
   } finally { await file.close(); }
   try { await rename(temporary, join(directory, `launch-${row.pid}.json`)); }
   finally { await unlink(temporary).catch(() => {}); }
 }
 
 // 1. 记下本次 start 打开的窗格，不改 agy 参数，也不写入提示词；2. 目录和文件都只给当前用户读写。
-export async function recordPaneLaunch(pane) {
+export async function recordPaneLaunch(pane, roleBootstrap) {
   const id = pane?.id === undefined || pane?.id === null ? '' : String(pane.id);
   if (!['tern', 'tmux', 'herdr'].includes(pane?.backend) || !id || id.length > 256 || /[\x00-\x1f\x7f]/u.test(id)) return null;
   const directory = nativeReceiptDirectory();
   try {
     try { await mkdir(directory, { mode: 0o700 }); } catch (error) { if (error.code !== 'EEXIST') throw error; }
     await privateReceiptDirectory(directory);
-    const token = randomUUID();
+    const token = roleBootstrap?.id ?? randomUUID();
+    if (!conversationId.test(token) || (roleBootstrap && (typeof roleBootstrap.role !== 'string' || !roleBootstrap.role))) return null;
     const path = join(directory, `pane-${token}.json`);
     const file = await open(path, 'wx', 0o600);
     try {
       await file.chmod(0o600);
-      await file.writeFile(JSON.stringify({ version: 1, token, backend: pane.backend, pane: id, createdAt: Date.now() }));
+      await file.writeFile(JSON.stringify({ version: 1, token, backend: pane.backend, pane: id, createdAt: Date.now(), ...(roleBootstrap ? { role: roleBootstrap.role, roleState: roleBootstrap.resume ? 'unknown' : 'pending' } : {}) }));
     } finally { await file.close(); }
     return token;
   } catch { return null; }
@@ -395,7 +429,7 @@ async function activeLaunches(rows, panePid) {
     let pid;
     try { pid = await panePid({ backend: claim.backend, id: claim.pane }); } catch { pid = undefined; }
     const row = rows.get(pid);
-    const bound = { version: 1, token, pid, birth: row?.birth, tty: row?.tty };
+    const bound = { version: 1, token, pid, birth: row?.birth, tty: row?.tty, ...(typeof claim.role === 'string' && claim.role ? { role: claim.role } : {}) };
     if (!claimMatches(bound, row)) continue;
     fresh.push(bound);
     take(pid, bound);
@@ -405,7 +439,7 @@ async function activeLaunches(rows, panePid) {
     const name = `launch-${bound.pid}.json`;
     const current = names.includes(name) ? await readPrivateJson(directory, name) : null;
     if (current?.token === bound.token && current.birth === bound.birth && current.tty === bound.tty && current.pid === bound.pid) continue;
-    try { await writeProcessClaim(directory, rows.get(bound.pid), bound.token); }
+    try { await writeProcessClaim(directory, rows.get(bound.pid), bound.token, bound.role); }
     catch { byPid.delete(bound.pid); }
   }
   for (const [pid, claim] of byPid) if (!claim) byPid.delete(pid);
@@ -633,6 +667,7 @@ async function hookReportFrom(input, row, observedAt) {
   const event = input?.hookEventName;
   const cwdOk = acp(row) ? typeof input?.cwd === 'string' && isAbsolute(input.cwd) : row.cwd && await sameDirectory(input?.cwd, row.cwd);
   const valid = transcriptPath !== null && hookEvents.has(event) && cwdOk;
+  const roleLaunchId = valid && event === 'SessionStart' && conversationId.test(process.env.PERCH_NATIVE_ROLE_ID ?? '') && typeof process.env.PERCH_NATIVE_ROLE_NAME === 'string' && process.env.PERCH_NATIVE_ROLE_NAME ? process.env.PERCH_NATIVE_ROLE_ID : undefined;
   const hasPendingTurn = event === 'SessionStart' && typeof input?.lastUserInput === 'string' && input.lastUserInput.trim().length > 0;
   const status = !valid ? 'unknown'
     : event === 'PreInvocation' || hasPendingTurn ? 'running'
@@ -649,6 +684,7 @@ async function hookReportFrom(input, row, observedAt) {
     conversation: valid ? id : null,
     transcriptPath: valid ? transcriptPath : null,
     title: valid ? safeTitle(input?.conversationTitle) : null,
+    ...(roleLaunchId ? { roleLaunchId, roleName: process.env.PERCH_NATIVE_ROLE_NAME, roleConversation: id } : {}),
     status,
     _event: valid ? event : null,
   };
@@ -679,6 +715,7 @@ async function readReceipt(directory, pid, conversation = null) {
       if (source === 'hook') {
         if (report.conversation !== null && !validTranscriptPath(report.conversation, report.transcriptPath)) return null;
         if (report.turnSeq !== undefined && (!Number.isSafeInteger(report.turnSeq) || report.turnSeq < 0)) return null;
+        if (report.roleLaunchId !== undefined && (!conversationId.test(report.roleLaunchId) || typeof report.roleName !== 'string' || !report.roleName || !conversationId.test(report.roleConversation ?? ''))) return null;
       }
       return { ...report, source };
     } finally { await file.close(); }
@@ -791,6 +828,9 @@ async function writeReceipt(report, conversation = null) {
     if (existing && !privateReceipt(existing, false)) throw new Error(storageUnavailable);
     const previous = existing && await readReceipt(directory, next.pid, conversation);
     if (previous?.observedAt > next.observedAt) return undefined;
+    if (previous?.generation === next.generation && previous.roleLaunchId) {
+      next = { ...next, roleLaunchId: previous.roleLaunchId, roleName: previous.roleName, roleConversation: previous.roleConversation };
+    }
     if (previous?.generation === next.generation) {
       if (previous.observedAt === next.observedAt && previous.conversation !== next.conversation) {
         next = { ...next, conversation: null, transcriptPath: null, title: null, status: 'unknown' };
@@ -1058,7 +1098,7 @@ export function createNativeAdapter({
     const launch = (await activeLaunches(rows, resolvePane)).get(pid);
     const hookOk = !!report && rows.has(pid) && stable.tui && !acpClaims.tuiConflicts?.has(report.conversation);
     if (hookOk) {
-      const session = sessionRow(rows.get(pid), report);
+      const session = { ...sessionRow(rows.get(pid), report), ...(launch?.role || report.roleLaunchId ? { _nativeRoleRequired: true } : {}) };
       if (session.id === id) return session;
       if (launch && id === launchId(row, launch)) return { ...session, id, _launchToken: launch.token };
       return undefined;
@@ -1122,7 +1162,7 @@ export function createNativeAdapter({
         const report = reports.get(row.pid);
         const launch = launches.get(row.pid);
         if (report && stable.tui && !claims.tuiConflicts?.has(report.conversation)) {
-          const session = sessionRow(row, report);
+          const session = { ...sessionRow(row, report), ...(launch?.role || report.roleLaunchId ? { _nativeRoleRequired: true } : {}) };
           // 调用方已经记下的窗格 id 不能被后来的 hook 对话 UUID 换掉。
           return launch ? { ...session, id: launchId(row, launch), _launchToken: launch.token } : session;
         }
@@ -1238,13 +1278,15 @@ export function createNativeAdapter({
       return withNativeInput(session, async (live, { directory, key, original }) => {
         const confirm = () => confirmNativeTui(session, action);
         await confirm();
+        // 各后端的 Ctrl+Enter 可能被终端折叠为 Enter，按提交键保留预留和岗位保护。
+        const submits = action.enter || action.mode === 'key' && ['enter', 'ctrl+enter'].includes(action.text.toLowerCase());
+        if ((submits || action.mode === 'text') && live._nativeRoleRequired && (await nativeRoleClaim(directory, live))?.state === 'pending') throw new Error('AGY native role first message requires send.');
         const reservation = await reserveInput(directory, key, original, live);
         try { await sendInput({ pid: live.pid, ...action, confirm, lang, trackDelivery: true }); }
         catch (error) {
           if (error?.deliveryUnknown === false) await clearInputReservation(directory, key, reservation, original);
           throw error;
         }
-        const submits = action.enter || action.mode === 'key' && action.text.toLowerCase() === 'enter';
         if (!submits || await hasInputConfirmation(directory, key, reservation, original)) {
           await clearInputReservation(directory, key, reservation, original);
         }
@@ -1256,16 +1298,33 @@ export function createNativeAdapter({
       if (!nativeControllable(session)) throw new Error(hintOnly);
       return withNativeInput(session, async (live, { directory, key, original }) => {
         if (['running', 'blocked'].includes(live.status)) throw new Error(nativeBusySend);
+        const roleClaim = live._nativeRoleRequired ? await nativeRoleClaim(directory, live) : undefined;
+        if (roleClaim?.state === 'pending') {
+          const config = loadPerchConfig({ cwd: live.cwd });
+          const role = config.roles[roleClaim.role];
+          if (!role || role.provider !== 'agy') throw new Error('AGY native role configuration is unavailable');
+          text = buildWorkerPrompt(text, config, role);
+        }
         const beforeTurnSeq = live._turnSeq ?? 0;
         const inline = Buffer.byteLength(text, 'utf8') <= inlineSendLimit && !/[\x00-\x1f\x7f-\x9f\u2028\u2029]/u.test(text);
         const delivered = inline ? text : `Read and follow the complete instructions in ${await stageNativePrompt(text)}`;
         const reservation = await reserveInput(directory, key, original, live);
+        if (roleClaim?.state === 'pending') {
+          try { await setNativeRoleState(directory, original, roleClaim.token, roleClaim.role, 'consumed'); }
+          catch (error) { await clearInputReservation(directory, key, reservation, original); throw error; }
+        }
         try {
           await sendInput({
             pid: live.pid, mode: 'text', text: delivered, enter: true, trackDelivery: true,
             confirm: async () => {
               const current = await lookupNative(session.id);
               if (!current || !nativeControllable(current)) throw new Error(nativeIdentityUnavailable);
+              // 启动别名可能指向同一进程的新对话；岗位首发每次写入前都必须复核首次握手。
+              if (roleClaim) {
+                if (current._nativeSource !== 'hook' || !sameFile(original, await privateReceiptDirectory(directory))) throw new Error(nativeIdentityUnavailable);
+                const currentRole = await nativeRoleClaim(directory, current);
+                if (currentRole.token !== roleClaim.token || currentRole.role !== roleClaim.role || currentRole.conversation !== roleClaim.conversation) throw new Error(nativeIdentityUnavailable);
+              }
               // 还没有对话回执时只复核这次窗格登记的进程，不把空闲 TUI 当成忙碌。
               if (current._nativeSource === 'launch') {
                 if (current.pid !== live.pid || current.id !== session.id) throw new Error(nativeIdentityUnavailable);
@@ -1277,7 +1336,10 @@ export function createNativeAdapter({
             lang,
           });
         } catch (error) {
-          if (error?.deliveryUnknown === false) await clearInputReservation(directory, key, reservation, original);
+          if (error?.deliveryUnknown === false) {
+            await clearInputReservation(directory, key, reservation, original);
+            if (roleClaim?.state === 'pending') await setNativeRoleState(directory, original, roleClaim.token, roleClaim.role, 'pending');
+          }
           throw error;
         }
         const deadline = performance.now() + confirmTurnMs;
