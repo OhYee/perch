@@ -11,14 +11,18 @@ import { boardPath } from '../board/runtime.ts';
 const id = 'agy:11111111-1111-4111-8111-111111111111';
 const fakeCli = `#!${process.execPath}
 const { appendFileSync, existsSync, readFileSync } = require('node:fs');
-const args = process.argv.slice(2);
+const rawArgs = process.argv.slice(2);
+const args = rawArgs[0] === '--perch-internal-managed' ? rawArgs.slice(2) : rawArgs;
 const log = process.env.BLOCKER_LOG;
 const prior = existsSync(log) ? readFileSync(log, 'utf8').trim().split('\\n').filter(Boolean).map(JSON.parse) : [];
 const chunks = [];
 process.stdin.on('data', chunk => chunks.push(chunk));
 process.stdin.on('end', () => {
   appendFileSync(log, JSON.stringify({ args, text: Buffer.concat(chunks).toString('utf8') }) + '\\n');
-  if (args[0] === 'start' || args[0] === 'resume') return console.log(JSON.stringify({ id: ${JSON.stringify(id)}, provider: 'agy' }));
+  if (args[0] === 'start' || args[0] === 'resume') {
+    const id = ${JSON.stringify(id)};
+    return console.log(JSON.stringify({ id, provider: 'agy', _identity: { id, generation: 'agy-generation' } }));
+  }
   if (args[0] === 'list') return console.log('[]');
   if (args[0] === 'close') return console.log(JSON.stringify({ id: args[1], closed: true }));
   if (args[0] === 'history') return console.log(JSON.stringify([{ role: 'assistant', text: 'PREVIOUS TURN REPLY' }]));

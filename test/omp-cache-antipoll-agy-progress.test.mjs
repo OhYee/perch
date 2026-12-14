@@ -58,7 +58,7 @@ if (cmd === 'start') {
   if (provider === 'omp' && isNative) {
     const id = 'omp:22222222-2222-4222-8222-222222222222';
     state.sessions = state.sessions.filter(s => s.id !== id);
-    state.sessions.push({ id, provider: 'omp', kind: 'session', cwd: ${JSON.stringify(cwd)}, send: true, history: true, wait: true, status: 'running' });
+    state.sessions.push({ id, provider: 'omp', kind: 'session', cwd: ${JSON.stringify(cwd)}, send: true, history: true, wait: true, status: 'running', launchId: process.env.PERCH_LAUNCH_ID });
     writeFileSync(stateFile, JSON.stringify(state));
     console.log(JSON.stringify({ provider: 'omp', mode: 'native', pane: { backend: 'tern', id: 'pane-omp-1' } }));
     process.exit(0);
@@ -68,6 +68,7 @@ if (cmd === 'start') {
     state.sessions = state.sessions.filter(s => s.id !== id);
     state.sessions.push({
       id,
+      pid: 99999,
       provider: 'agy',
       kind: 'session',
       cwd: ${JSON.stringify(cwd)},
@@ -108,6 +109,7 @@ process.exit(1);
   await writeFile(fakeTern, `#!${process.execPath}
 const args = process.argv.slice(2);
 if (args[0] === 'ls') console.log(JSON.stringify({ sessions: [{ tabs: [{ blocks: [] }] }] }));
+if (args[0] === 'process' && args[1] === 'pane-agy-1') console.log(JSON.stringify({ pane: args[1], foreground: { pid: 99999 } }));
 process.exit(0);
 `, { mode: 0o755 });
   await chmod(fakeTern, 0o755);

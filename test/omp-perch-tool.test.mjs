@@ -24,14 +24,16 @@ async function until(check, timeoutMs = 3000) {
 
 const fakePerchScript = `#!${process.execPath}
 const { appendFileSync, existsSync } = require('node:fs');
-const args = process.argv.slice(2);
+const rawArgs = process.argv.slice(2);
+const guard = rawArgs[0] === '--perch-internal-managed' ? JSON.parse(rawArgs[1]) : undefined;
+const args = guard ? rawArgs.slice(2) : rawArgs;
 const log = process.env.PERCH_FIXTURE_LOG;
 const release = process.env.PERCH_FIXTURE_RELEASE;
 const chunks = [];
 process.stdin.on('data', chunk => chunks.push(chunk));
 process.stdin.on('end', () => {
   const stdin = Buffer.concat(chunks).toString('utf8');
-  if (log) appendFileSync(log, JSON.stringify({ args, stdin }) + '\\n');
+  if (log) appendFileSync(log, JSON.stringify({ args, stdin, guard }) + '\\n');
   const cmd = args[0];
   if (cmd === 'list') {
     console.log(JSON.stringify([
@@ -42,7 +44,8 @@ process.stdin.on('end', () => {
   }
   if (cmd === 'start') {
     const provider = args[1];
-    console.log(JSON.stringify({ id: provider + ':11111111-1111-4111-8111-111111111111', provider }));
+    const id = provider + ':11111111-1111-4111-8111-111111111111';
+    console.log(JSON.stringify({ id, provider, _identity: { id, generation: 'start:' + id } }));
     return;
   }
   if (cmd === 'send') {
@@ -81,7 +84,8 @@ process.stdin.on('end', () => {
     return;
   }
   if (cmd === 'resume') {
-    console.log(JSON.stringify({ id: args[1], provider: args[1].split(':')[0] }));
+    const id = args[1];
+    console.log(JSON.stringify({ id, provider: id.split(':')[0], _identity: { id, generation: 'resume:' + id } }));
     return;
   }
   process.stderr.write('unknown cmd\\n');
@@ -90,7 +94,7 @@ process.stdin.on('end', () => {
 `;
 
 // 文件闸门只控制合成 CLI 的回执顺序，不连接提供方或本地会话。
-async function withRaceFixture(run) {
+async function withRaceFixture(run, { config = '', mode = 'rpc' } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'perch-tool-race-'));
   const bin = join(dir, 'fake-perch');
   const previous = {};
@@ -98,7 +102,7 @@ async function withRaceFixture(run) {
     PI_CODING_AGENT_DIR: join(dir, 'agent'), PERCH_CONFIG_DIR: join(dir, 'config') };
   for (const [key, value] of Object.entries(env)) { previous[key] = process.env[key]; process.env[key] = value; }
   await mkdir(join(dir, '.perch'));
-  await writeFile(join(dir, '.perch/config.yml'), 'maxConcurrent: 1\n');
+  await writeFile(join(dir, '.perch/config.yml'), `maxConcurrent: 1\n${config}`);
   await writeFile(join(dir, 'plan.json'), '{}');
   await writeFile(bin, `#!${process.execPath}
 const fs = require('node:fs');
@@ -140,6 +144,7 @@ process.stdin.on('end', () => {
 `);
   await chmod(bin, 0o700);
   const h = createHarness(dir);
+  h.ctx.mode = mode;
   await h.handlers.get('session_start')({}, h.ctx);
   const pending = [];
   const call = params => {
@@ -430,6 +435,74 @@ test('unknown close permits a retry after a newly observed state change', () => 
   assert.deepEqual((await f.calls()).filter(c => c.args[0] === 'close').at(-1).guard, { id, generation: 'generation:' + id });
   assert.equal((await f.calls()).filter(c => c.args[0] === 'close').length, 2);
 }));
+
+const idleReapOptions = { config: 'default: true\nidleCloseSeconds: 1\n', mode: 'tui' };
+
+async function completeRaceWorker(f) {
+  const id = (await f.call({ op: 'start', provider: 'omp', native: false })).details.id;
+  await f.call({ op: 'send', id, text: 'first turn', notify: false });
+  await until(async () => await f.state(id) === 'completed');
+  return id;
+}
+
+test('idle reaper waits for a fresh completion after unknown delivery', t => withRaceFixture(async f => {
+  const id = await completeRaceWorker(f);
+  await f.plan({ 'wait:probe': { gate: 'previous-wait' } });
+  const previousWait = f.call({ op: 'wait', id, timeout: 0 });
+  await f.entered('previous-wait');
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const reap = () => f.h.handlers.get('before_agent_start')({}, f.h.ctx);
+  await f.plan({
+    send: { code: 1, reply: { accepted: null } },
+    'wait:probe': { code: 2, reply: { id, status: 'timeout', reason: 'monitor_not_ready' } },
+  });
+  const unknown = (await f.call({ op: 'send', id, text: 'next turn', notify: false })).details;
+  assert.equal(unknown.accepted, null);
+  assert.equal(unknown.running, undefined);
+  await f.release('previous-wait');
+  await previousWait;
+  t.mock.timers.tick(1000);
+  await reap();
+  const closes = async () => (await f.calls()).filter(c => c.args[0] === 'close');
+  assert.equal((await closes()).length, 0, 'the previous turn cannot authorize close');
+  await f.plan({});
+  await f.call({ op: 'wait', id, timeout: 0 });
+  await reap();
+  assert.equal((await closes()).length, 0, 'the idle threshold restarts at the fresh completion');
+  t.mock.timers.tick(1000);
+  await reap();
+  assert.equal((await closes()).length, 1);
+}, idleReapOptions));
+
+for (const gated of [false, true]) {
+  test(`idle reaper protects a same-ID replacement${gated ? ' while resume is pending' : ''}`, t => withRaceFixture(async f => {
+    const reap = () => f.h.handlers.get('before_agent_start')({}, f.h.ctx);
+    const id = await completeRaceWorker(f);
+    const generation = 'replacement-generation';
+    await f.plan({ resume: { ...(gated ? { gate: 'resume' } : {}), reply: { id, provider: 'omp', _identity: { id, generation } } } });
+    const resumed = f.call({ op: 'resume', id });
+    if (gated) await f.entered('resume');
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    if (gated) {
+      t.mock.timers.tick(1000);
+      const reaping = reap();
+      await f.release('resume');
+      await reaping;
+    }
+    await resumed;
+    assert.equal(await f.state(id), 'idle');
+    t.mock.timers.tick(1000);
+    await reap();
+    assert.equal((await f.calls()).filter(c => c.args[0] === 'close').length, 0);
+    await f.call({ op: 'close', id, force: true });
+    assert.deepEqual((await f.calls()).find(c => c.args[0] === 'close').guard, { id, generation });
+  }, idleReapOptions));
+}
+
+test('native AGY role requires an initial prompt before opening a pane', () => withRaceFixture(async f => {
+  await assert.rejects(f.call({ op: 'start', role: 'scout', native: true }), /initial prompt|managed session/i);
+  assert.equal((await f.calls()).some(c => c.args[0] === 'start'), false);
+}, { config: 'roles:\n  scout:\n    provider: agy\n' }));
 
 test('incomplete worker IDs cannot reach the close command', () => withRaceFixture(async f => {
   await assert.rejects(f.call({ op: 'close', id: 'omp:01a269e?', force: true }), /complete/i);
@@ -1309,7 +1382,8 @@ test('OMP extension registers perch tool, tracks ledger with name/owned, pushes 
     const calls = (await readFile(logPath, 'utf8')).trim().split('\n').map(JSON.parse);
     assert.ok(calls.some(c => c.args[0] === 'start' && c.args.includes('--model') && c.args.includes('gemini-4-neon')));
     assert.ok(calls.some(c => c.args[0] === 'send' && c.args.includes('--stdin') && c.stdin === 'Investigate the root cause\nwith details'));
-    assert.ok(calls.some(c => c.args[0] === 'close' && c.args[1] === started.details.id), 'session_shutdown must close owned managed sessions');
+    const closed = calls.find(c => c.args[0] === 'close' && c.args[1] === started.details.id);
+    assert.deepEqual(closed?.guard, { id: started.details.id, generation: `start:${started.details.id}` });
   } finally {
     for (const [key, value] of Object.entries(previous)) {
       if (value === undefined) delete process.env[key];
@@ -1635,7 +1709,7 @@ test('OMP perch and board treat null optional params as omitted and keep native 
   const logPath = join(dir, 'calls.jsonl');
   const sessionFile = join(dir, 'root-session.jsonl');
   const nativeScript = `#!${process.execPath}
-const { appendFileSync, existsSync, writeFileSync } = require('node:fs');
+const { appendFileSync, existsSync, readFileSync, writeFileSync } = require('node:fs');
 const args = process.argv.slice(2);
 const log = process.env.PERCH_FIXTURE_LOG;
 const marker = process.env.PERCH_NATIVE_MARKER;
@@ -1647,13 +1721,13 @@ process.stdin.on('end', () => {
   const cmd = args[0];
   if (cmd === 'list') {
     const rows = existsSync(marker)
-      ? [{ id: 'omp:33333333-3333-4333-8333-333333333333', provider: 'omp', kind: 'session', status: 'idle', cwd: process.env.PERCH_TEST_CWD, send: true }]
+      ? [{ id: 'omp:33333333-3333-4333-8333-333333333333', provider: 'omp', kind: 'session', status: 'idle', cwd: process.env.PERCH_TEST_CWD, send: true, launchId: readFileSync(marker, 'utf8') }]
       : [];
     console.log(JSON.stringify(rows));
     return;
   }
   if (cmd === 'start') {
-    writeFileSync(marker, 'started');
+    writeFileSync(marker, process.env.PERCH_LAUNCH_ID);
     console.log(JSON.stringify({ provider: args[1], mode: 'native', pane: { backend: 'tern', id: '99999' } }));
     return;
   }
@@ -1823,14 +1897,16 @@ test('OMP watcher suppresses false interrupted while liveStatus is running, clos
   await mkdir(join(home, '.config', 'perch'), { recursive: true });
   const script = `#!${process.execPath}
 const { existsSync, writeFileSync } = require('node:fs');
-const args = process.argv.slice(2);
+const rawArgs = process.argv.slice(2);
+const args = rawArgs[0] === '--perch-internal-managed' ? rawArgs.slice(2) : rawArgs;
 const cmd = args[0];
 const firstMarker = process.env.PERCH_FIRST_WAIT;
 const releaseGate = process.env.PERCH_RELEASE_WAIT;
 const forceRunning = process.env.PERCH_FORCE_RUNNING;
 const liveStatus = () => (existsSync(forceRunning) || !existsSync(releaseGate)) ? 'running' : 'idle';
 if (cmd === 'start') {
-  console.log(JSON.stringify({ id: 'omp:44444444-4444-4444-8444-444444444444', provider: 'omp', thinkingLevel: 'high' }));
+  const id = 'omp:44444444-4444-4444-8444-444444444444';
+  console.log(JSON.stringify({ id, provider: 'omp', thinkingLevel: 'high', _identity: { id, generation: 'start:' + id } }));
 } else if (cmd === 'send') {
   console.log(JSON.stringify({ accepted: true }));
 } else if (cmd === 'list') {
@@ -1841,6 +1917,7 @@ if (cmd === 'start') {
     console.log(JSON.stringify({ id: args[1], status: 'interrupted', error: 'Antigravity CLI stopped unexpectedly' }));
     process.exit(1);
   }
+  writeFileSync(firstMarker, 'retried');
   const deadline = Date.now() + 5000;
   const poll = () => {
     if (existsSync(releaseGate) || Date.now() >= deadline) {
@@ -1895,8 +1972,8 @@ if (cmd === 'start') {
     assert.equal(started.details.model, 'magpie/group/medium:high');
     assert.equal(started.details.requestedModel, 'magpie/group/medium:xhigh');
 
-    // 等待首次假 interrupted 被 watcher 拦截；在释放门闩前 liveStatus 保持 running，op=close 未传 force 必须拒杀。
-    await until(() => readFile(firstWaitMarker, 'utf8').then(() => true, () => false));
+    // 等 watcher 忽略首次中断并重新等待，再验证未释放的运行任务拒绝普通关闭。
+    await until(() => readFile(firstWaitMarker, 'utf8').then(value => value === 'retried', () => false));
     await assert.rejects(
       perch.execute('c-deny', { op: 'close', id: started.details.id }, undefined, undefined, h.ctx),
       /running.*force/i,

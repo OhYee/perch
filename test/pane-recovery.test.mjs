@@ -29,10 +29,17 @@ else if (a[0] === 'start') {
   console.log(JSON.stringify({pane:{backend:'tern',id:'pane-1'}}));
 } else console.log('{}');
 `, { mode: 0o700 });
-  await writeFile(join(dir, 'tern'), `#!${process.execPath}\nrequire('node:fs').appendFileSync(${JSON.stringify(closed)}, 'closed\\n');\n`, { mode: 0o700 });
-  const previous = { ...process.env };
-  Object.assign(process.env, { HOME: dir, PERCH_CONFIG_DIR: join(dir, 'config'), PI_CODING_AGENT_DIR: join(dir, 'agent'),
-    PERCH_BIN: bin, PERCH_NATIVE_DISCOVER_MS: '100', PERCH_HEARTBEAT_MS: '0', PATH: `${dir}:${process.env.PATH}` });
+  await writeFile(join(dir, 'tern'), `#!${process.execPath}
+const [op, pane] = process.argv.slice(2);
+if (pane !== 'pane-1') process.exit(1);
+if (op === 'process') console.log(JSON.stringify({ pane, foreground: null }));
+else if (op === 'close') require('node:fs').appendFileSync(${JSON.stringify(closed)}, 'closed\\n');
+else process.exit(1);
+`, { mode: 0o700 });
+  const env = { HOME: dir, PERCH_CONFIG_DIR: join(dir, 'config'), PI_CODING_AGENT_DIR: join(dir, 'agent'),
+    PERCH_BIN: bin, PERCH_NATIVE_DISCOVER_MS: '100', PERCH_HEARTBEAT_MS: '0', PATH: `${dir}:${process.env.PATH}` };
+  const previous = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
+  Object.assign(process.env, env);
   const handlers = new Map(), tools = new Map();
   const ctx = { mode: 'rpc', cwd: dir, agent: { kind: 'main', id: 'main' }, isIdle: () => true,
     hasPendingMessages: () => false, hasUI: false, ui: {}, sessionManager: {
@@ -42,7 +49,16 @@ else if (a[0] === 'start') {
   await mkdir(dirname(boardPath(root)), { recursive: true });
   const store = new BoardStore(boardPath(root));
   const shutdown = () => handlers.get('session_shutdown')({}, ctx);
-  t.after(async () => { await shutdown(); store.close(); process.env = previous; await rm(dir, { recursive: true, force: true }); });
+  t.after(async () => {
+    try { await shutdown(); }
+    finally {
+      store.close();
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key]; else process.env[key] = value;
+      }
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
   const call = params => tools.get('perch').execute('test', params, undefined, undefined, ctx);
   const item = title => store.apply({ kind: 'main', id: 'main' }, { op: 'create', title, criteria: 'done' }).items.find(i => i.title === title).id;
   const snapshotGrant = async () => {
@@ -112,7 +128,7 @@ test('perch-pending inline worker occupies maxConcurrent until manually closed',
   await assert.rejects(f.call({ op: 'start', provider: 'omp', native: false }), /start failed/);
 });
 
-test('session_shutdown recovers pending binding only for its director', async t => {
+test('session_shutdown preserves its pending binding when the pane is not confirmed closed', async t => {
   const f = await inlineFixture(t);
   const own = f.item('own'), other = f.item('other');
   f.store.beginSpawn('other-token', other, 'execute', 'other-director');
@@ -120,7 +136,10 @@ test('session_shutdown recovers pending binding only for its director', async t 
   await assert.rejects(f.start(own), /pane|session/i);
   assert.equal(f.store.snapshot().items.find(i => i.id === own).state, 'working');
   await f.shutdown();
-  assert.equal(f.store.snapshot().items.find(i => i.id === own).state, 'unassigned');
+  const pending = f.store.snapshot().items.find(i => i.id === own);
+  assert.equal(pending.state, 'working');
+  assert.match(pending.owner, /^perch-pending:/);
+  assert.equal(await f.wasClosed(), false);
   assert.equal(f.store.snapshot().items.find(i => i.id === other).owner, 'perch-pending:other-token');
 });
 
@@ -176,9 +195,9 @@ process.stdin.on('end', () => {
       setTimeout(() => process.exit(1), 15000);
     } else console.log(JSON.stringify(fs.existsSync(process.env.STATE) ? [{
       id: 'omp:' + process.env.WORKER, provider: 'omp', kind: 'session', send: true,
-      status: 'idle', cwd: process.env.HOME }] : []));
+      status: 'idle', cwd: process.env.HOME, launchId: fs.readFileSync(process.env.STATE, 'utf8') }] : []));
   } else if (args[0] === 'start') {
-    fs.writeFileSync(process.env.STATE, 'started');
+    fs.writeFileSync(process.env.STATE, process.env.PERCH_LAUNCH_ID);
     console.log(JSON.stringify({ mode: 'native', pane: { backend: 'tern', id: 801 } }));
   } else if (args[0] === 'send') console.log(JSON.stringify({ accepted: true }));
   else if (args[0] === 'wait') console.log(JSON.stringify({ status: 'timeout' }));

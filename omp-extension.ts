@@ -790,8 +790,10 @@ export default function (pi: ExtensionAPI) {
       const thresholdMs = idleCloseSeconds * 1000;
       const isEligible = (task: TrackedTask | undefined): boolean => {
         if (!task || stopping || !perchModeEnabled) return false;
-        const uncertain = [...uncertainCloses].some(target => workerKey(target) === workerKey(task.id));
-        return canAutoReap(task, uncertain, inFlightSends.has(task.id) || watchers.has(task.id), Date.now(), thresholdMs);
+        const key = workerKey(task.id);
+        const uncertain = [...uncertainCloses, ...uncertainWorkers].some(target => workerKey(target) === key);
+        const operationPending = [...workerOperations].some(op => workerKey(op.id ?? '') === key || workerKey(op.originId ?? '') === key);
+        return canAutoReap(task, uncertain, operationPending || inFlightSends.has(task.id) || watchers.has(task.id), Date.now(), thresholdMs);
       };
       const candidates = [...tasks.values()].filter(isEligible).map(task => task.id);
       for (const id of candidates) {
@@ -923,7 +925,19 @@ export default function (pi: ExtensionAPI) {
       const resumed = parseJson(result.stdout) as { id?: string; provider?: string; _identity?: { id?: string; generation?: string } } | undefined;
       if (!resumed || resumed.id !== id) throw new Error(`Resume outcome for ${id} is unknown; inspect the session before retrying.`);
       const { _identity, ...publicResumed } = resumed;
-      if (_identity?.id === id && typeof _identity.generation === 'string' && _identity.generation) managedIdentities.set(id, { id, generation: _identity.generation });
+      const generation = _identity?.id === id && typeof _identity.generation === 'string' ? _identity.generation : undefined;
+      const task = tasks.get(id);
+      if (task && (!generation || generation !== managedIdentities.get(id)?.generation)) {
+        // 同 ID 换进程时废弃旧轮次的完成凭据和迟到回执。
+        cancelWatcher(id);
+        pendingEvents.delete(id);
+        ensureTask(id, {
+          state: 'idle', unhandled: false, turnSeq: task.turnSeq + 1,
+          sentText: undefined, startedAt: undefined, finishedAt: undefined, acknowledgedAt: undefined,
+          error: undefined, heartbeatCount: 0,
+        });
+      }
+      if (generation) managedIdentities.set(id, { id, generation });
       else managedIdentities.delete(id);
       // 1. 身份确认后先承担归属责任，不能因代际已变而遗失实际恢复的进程。
       confirmed = true;
@@ -944,7 +958,7 @@ export default function (pi: ExtensionAPI) {
             managedIdentities.delete(id);
             closeObservations.delete(workerKey(id));
           }
-        } catch { /* 未确认清理时保留归属与名额，供显式关闭或 shutdown 重试。 */ }
+        } catch { /* 未确认清理时保留归属与名额；shutdown 保留绑定，显式重试需要新证据。 */ }
       }
       checkOperation(operation);
       return publicResumed as { id: string; provider?: string };
@@ -969,6 +983,22 @@ export default function (pi: ExtensionAPI) {
       message = buildWorkerPrompt(message, pendingRole.config, pendingRole.role, pendingRole.boardContext);
     }
     inFlightSends.set(id, (inFlightSends.get(id) ?? 0) + 1);
+    // 无法确认的新投递使旧轮次的完成凭据失效，直到重新观察到终态。
+    const markUncertainDelivery = () => {
+      const current = tasks.get(id);
+      if (options.monitor || current) uncertainWorkers.add(id);
+      if (!current || stopping || (options.operation && options.operation.epoch !== sessionEpoch)) return;
+      cancelWatcher(id);
+      terminalReads.get(id)?.controller.abort();
+      terminalReads.delete(id);
+      const preservePending = pendingEvents.has(id) || current.unhandled;
+      tasks.set(id, {
+        ...current, state: 'idle', turnSeq: current.turnSeq + (preservePending ? 0 : 1),
+        sentText: message, startedAt: undefined, finishedAt: undefined, acknowledgedAt: undefined,
+        error: undefined, heartbeatCount: 0, pendingRoleInFlight: false,
+      });
+      updatePerchUi();
+    };
     try {
       const result = await runPerchCli(['send', id, '--stdin', '--json', ...(options.steer ? ['--steer'] : [])], {
         input: message,
@@ -1018,9 +1048,10 @@ export default function (pi: ExtensionAPI) {
           timeoutMs: 5000,
         }).catch(() => undefined);
         checkOperation(options.operation);
-        let probeJson: { status?: string } | undefined;
-        try { probeJson = probe ? parseJson(probe.stdout) as { status?: string } | undefined : undefined; } catch {}
-        if (probeJson?.status === 'timeout') {
+        let probeJson: { id?: string; status?: string; reason?: string } | undefined;
+        try { probeJson = probe ? parseJson(probe.stdout) as typeof probeJson : undefined; } catch {}
+        if (probe?.code === 2 && probeJson?.status === 'timeout' && probeJson.reason !== 'monitor_not_ready'
+            && (probeJson.id === undefined || probeJson.id === id)) {
           const currentTask = tasks.get(id);
           if (options.steer === true && currentTask?.state === 'running') {
             if (options.name) currentTask.name = options.name;
@@ -1058,7 +1089,7 @@ export default function (pi: ExtensionAPI) {
             warning: 'Delivery confirmation timed out, but the worker is running; async watcher attached. Do not resend.',
           };
         }
-        if (options.monitor) uncertainWorkers.add(id);
+        markUncertainDelivery();
         return {
           accepted: null,
           notify: false,
@@ -1072,7 +1103,7 @@ export default function (pi: ExtensionAPI) {
       throw error;
     } catch (error) {
       if (task && pendingRole && error instanceof Error && 'deliveryRejected' in error && error.deliveryRejected === true) task.pendingRolePrompt = pendingRole;
-      if (options.monitor && !(error instanceof Error && 'deliveryRejected' in error)) uncertainWorkers.add(id);
+      if (!(error instanceof Error && 'deliveryRejected' in error)) markUncertainDelivery();
       throw error;
     } finally {
       if (task && pendingRole) task.pendingRoleInFlight = false;
@@ -2592,6 +2623,9 @@ export default function (pi: ExtensionAPI) {
               : config.native !== undefined
                 ? (ctx.mode === 'tui' ? config.native : false)
                 : defaultNative;
+          if (useNative && provider === 'agy' && roleCfg && params.prompt === undefined) {
+            throw new Error('Native AGY requires an initial prompt when starting with a role. Supply a prompt or use a managed session (native=false).');
+          }
 
           // Optional / automatic session board binding
           const boardRoot = safeSessionFile(ctx);
@@ -2805,7 +2839,6 @@ export default function (pi: ExtensionAPI) {
                     mode: 'native',
                     pane: started.pane,
                     ...(taskName ? { name: taskName } : {}),
-                    ...(roleCfg ? { role: roleCfg.name } : {}),
                   });
                 }
                 if (promptAlreadyDelivered) {
