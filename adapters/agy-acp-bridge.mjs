@@ -12,7 +12,7 @@ import {
   validLimit, validTimeout,
 } from './agy-managed.mjs';
 
-const [operation, id, model] = process.argv.slice(2);
+const [operation, id, model, thoughtLevel] = process.argv.slice(2);
 const loading = operation === 'load';
 const generation = randomUUID();
 const startupDeadline = performance.now() + 23000;
@@ -62,7 +62,7 @@ function writeAcp(message) {
   catch { return false; }
 }
 
-function rpc(method, params, timeoutMs = startupDeadline - performance.now()) {
+function rpc(method, params, timeoutMs = startupDeadline - performance.now(), rejection = 'startup') {
   if (timeoutMs <= 0) return Promise.reject(failure('startupTimeout'));
   return new Promise((resolve, reject) => {
     const id = ++nextId;
@@ -73,7 +73,7 @@ function rpc(method, params, timeoutMs = startupDeadline - performance.now()) {
       error ? reject(error) : resolve(value);
     };
     const timer = setTimeout(() => finish(failure('startupTimeout')), timeoutMs);
-    requests.set(id, { method, finish });
+    requests.set(id, { method, finish, rejection });
     if (!writeAcp({ id, method, params })) finish(failure(fault ?? 'stopped'));
   });
 }
@@ -286,8 +286,7 @@ function nativeFrame(message) {
       providerId = result.sessionId;
       setTitle(result.title);
     }
-    const reason = error?.code === -32000 ? 'auth' : pending.method === 'session/load' ? 'load' :
-      pending.method === 'session/set_config_option' ? 'modelMismatch' : 'startup';
+    const reason = error?.code === -32000 ? 'auth' : pending.rejection;
     pending.finish(hasError ? failure(reason) : null, result);
     return;
   }
@@ -502,9 +501,21 @@ async function takeOwnership() {
   await chmod(socket, 0o600);
 }
 
-function modelOption(configOptions) {
-  const options = Array.isArray(configOptions) ? configOptions.filter(option => option?.category === 'model') : [];
+// 按 ACP 类别查找唯一可选项，并用服务端返回的 ID 发送设置请求。
+function configOption(configOptions, category) {
+  const options = Array.isArray(configOptions) ? configOptions.filter(option => option?.category === category) : [];
   return options.length === 1 && options[0].type === 'select' && opaqueId(options[0].id) ? options[0] : null;
+}
+
+// 检查提供方是否公布并确认所选值，返回更新后的选项供下一次设置使用。
+async function setConfigOption(configOptions, category, value, unavailable, mismatch) {
+  const option = configOption(configOptions, category);
+  const choices = Array.isArray(option?.options) ? option.options.flatMap(choice => Array.isArray(choice?.options) ? choice.options : [choice]) : [];
+  if (choices.filter(choice => choice?.value === value).length !== 1) throw failure(unavailable);
+  const configured = await rpc('session/set_config_option', { sessionId: providerId, configId: option.id, value }, undefined, mismatch);
+  const returned = configOption(configured.configOptions, category);
+  if (returned?.id !== option.id || returned.currentValue !== value) throw failure(mismatch);
+  return configured.configOptions;
 }
 
 for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => {
@@ -529,18 +540,16 @@ try {
     if (caps?.loadSession !== true) throw failure('noLoad');
     providerId = saved.sessionId;
     replay = { open: true, messageIds: new Map() };
-    const result = await rpc('session/load', { sessionId: providerId, cwd, mcpServers: [] });
+    const result = await rpc('session/load', { sessionId: providerId, cwd, mcpServers: [] }, undefined, 'load');
     replay = null;
     if (Object.hasOwn(result, 'sessionId') && result.sessionId !== providerId) throw failure('protocol');
   } else {
     const started = await rpc('session/new', { cwd, mcpServers: [] });
     if (model !== undefined) {
-      const option = modelOption(started.configOptions);
-      const choices = Array.isArray(option?.options) ? option.options.flatMap(choice => Array.isArray(choice?.options) ? choice.options : [choice]) : [];
-      if (choices.filter(choice => choice?.value === model).length !== 1) throw failure('model');
-      const configured = await rpc('session/set_config_option', { sessionId: providerId, configId: option.id, value: model });
-      const returned = modelOption(configured.configOptions);
-      if (returned?.id !== option.id || returned.currentValue !== model) throw failure('modelMismatch');
+      const options = await setConfigOption(started.configOptions, 'model', model, 'model', 'modelMismatch');
+      if (thoughtLevel !== undefined) {
+        await setConfigOption(options, 'thought_level', thoughtLevel, 'thoughtLevel', 'thoughtLevelMismatch');
+      }
     }
     if (!usable()) throw failure(fault ?? 'stopped');
     await publishRecord(join(directory, 'session.json'), { version: 1, handle: id, sessionId: providerId, cwd });

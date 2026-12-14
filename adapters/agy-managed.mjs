@@ -6,6 +6,7 @@ import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { launchBridge } from './launch.mjs';
+import { parseAgyModel } from './agy-model.mjs';
 
 export const MiB = 1024 * 1024;
 export const protocolVersion = 1;
@@ -34,6 +35,8 @@ export const problems = Object.freeze({
   startup: 'Antigravity CLI could not start the managed session',
   model: 'Requested Antigravity CLI model is unavailable',
   modelMismatch: 'Antigravity CLI did not confirm the requested model',
+  thoughtLevel: 'Requested Antigravity CLI thought level is unavailable',
+  thoughtLevelMismatch: 'Antigravity CLI did not confirm the requested thought level',
   busy: 'Antigravity CLI managed session is busy',
   absent: 'Antigravity CLI managed session is no longer running',
   closing: 'Antigravity CLI managed session is closing',
@@ -321,7 +324,13 @@ export async function start({ cwd = process.cwd(), model, providerArgs = [], exe
   if (providerArgs.length) throw Error('Raw arguments are not supported for agy');
   if (executable !== undefined) throw Error('--executable is only for Claude');
   if (model !== undefined && !opaqueId(model)) throw failure('model');
-  return launch(await workingDirectory(cwd), ['new', `agy:${randomUUID()}`, ...(model === undefined ? [] : [model])]);
+  const args = ['new', `agy:${randomUUID()}`];
+  if (model !== undefined) {
+    const { model: baseModel, thoughtLevel } = parseAgyModel(model);
+    args.push(baseModel);
+    if (thoughtLevel !== undefined) args.push(thoughtLevel);
+  }
+  return launch(await workingDirectory(cwd), args);
 }
 
 export async function savedSession(id) {

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { lstat, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -137,6 +137,39 @@ test('AGY native launches an interactive argv with an optional literal prompt an
     assert.ok(argv.every(arg => !/^(?:OMP_PROFILE|CLAUDE_CONFIG_DIR)(?:=|$)/.test(arg)));
   }
   await assert.rejects(readFile(marker), { code: 'ENOENT' });
+});
+
+test('AGY native maps a model suffix to a hyphen and rejects invalid suffixes', async t => {
+  const f = await fixture(t);
+  const run = model => f.run('start', 'agy', '--native', '--pane', 'right', '--model', model);
+  const result = run('gemini-4-hydrogen:medium');
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(await f.providers(), [
+    ['--dangerously-skip-permissions', '--model', 'gemini-4-hydrogen-medium'],
+  ]);
+  for (const [model, error] of [
+    ['gemini-4-hydrogen:max', /Invalid Antigravity CLI thought level/],
+    ['gemini-4-hydrogen:', /Expected an Antigravity CLI model in model:level format/],
+    [':medium', /Expected an Antigravity CLI model in model:level format/],
+    ['gemini-4-hydrogen:medium:high', /Expected an Antigravity CLI model in model:level format/],
+  ]) {
+    const invalid = run(model);
+    assert.equal(invalid.status, 1);
+    assert.match(invalid.stderr, error);
+  }
+  assert.equal((await f.panes()).length, 1);
+});
+
+test('AGY native uses the model suffix from role configuration', async t => {
+  const f = await fixture(t);
+  await mkdir(join(f.dir, '.perch'));
+  await writeFile(join(f.dir, '.perch', 'config.yml'), 'roles:\n  worker:\n    provider: agy\n    model: fixture-model:medium\n');
+  const scope = createHash('sha256').update(resolve(f.dir)).digest('hex').slice(0, 16);
+  const receipts = join(process.platform === 'darwin' ? '/private/tmp' : '/tmp', `agent-session-agy-native-${process.getuid()}-${scope}`);
+  t.after(() => rm(receipts, { recursive: true, force: true }));
+  const result = f.run('start', '--role', 'worker', '--cwd', f.dir, '--native', '--pane', 'right', '--json');
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(await f.providers(), [['--dangerously-skip-permissions', '--model', 'fixture-model-medium']]);
 });
 
 test('AGY native start records the opened pane without adding a prompt', async t => {
