@@ -474,20 +474,22 @@ test('idle reaper waits for a fresh completion after unknown delivery', t => wit
   assert.equal((await closes()).length, 1);
 }, idleReapOptions));
 
-for (const outcome of ['monitor not ready', 'aborted send', 'watcher stops during probe']) {
+for (const outcome of ['monitor not ready', 'aborted send', 'watcher stops during probe', 'watcher stops after probe']) {
   test(`unknown steer preserves completion notification and capacity after ${outcome}`, t => withRaceFixture(async f => {
     const id = await completeRaceWorker(f);
     const history = [{ role: 'user', text: 'active task' }, { role: 'assistant', text: 'active task completed' }];
     const watcherStops = outcome === 'watcher stops during probe';
+    const watcherStopsAfterProbe = outcome === 'watcher stops after probe';
+    const watcherNeedsRecovery = watcherStops || watcherStopsAfterProbe;
     const notReady = { code: 2, reply: { id, status: 'timeout', reason: 'monitor_not_ready', error: 'wait unavailable' } };
-    await f.plan({ wait: { gate: 'active-steer-turn', ...(watcherStops ? notReady : {}) } });
+    await f.plan({ wait: { gate: 'active-steer-turn', ...(watcherNeedsRecovery ? notReady : {}) } });
     await f.call({ op: 'send', id, text: 'active task', notify: true });
     await f.entered('active-steer-turn');
 
     const aborted = outcome === 'aborted send';
     await f.plan({
       send: aborted ? { gate: 'steer-in-flight' } : { code: 1, reply: { accepted: null } },
-      ...(watcherStops ? { wait: { gate: 'restarted-steer-turn' } } : {}),
+      ...(watcherNeedsRecovery ? { wait: { gate: 'restarted-steer-turn' } } : {}),
       'wait:probe': { ...notReady, ...(watcherStops ? { gate: 'steer-probe' } : {}) },
       'history:all': { reply: history },
     });
@@ -506,6 +508,10 @@ for (const outcome of ['monitor not ready', 'aborted send', 'watcher stops durin
     } else {
       assert.equal((await steered).details.accepted, null);
     }
+    if (watcherStopsAfterProbe) {
+      await f.release('active-steer-turn');
+      await f.entered('restarted-steer-turn');
+    }
 
     const later = Date.now() + 1000;
     const clock = t.mock.method(Date, 'now', () => later);
@@ -515,7 +521,7 @@ for (const outcome of ['monitor not ready', 'aborted send', 'watcher stops durin
     const start = () => f.call({ op: 'start', provider: 'omp', native: false });
     await assert.rejects(start(), /maxConcurrent/);
 
-    await f.release(watcherStops ? 'restarted-steer-turn' : 'active-steer-turn');
+    await f.release(watcherNeedsRecovery ? 'restarted-steer-turn' : 'active-steer-turn');
     await until(() => f.h.sentMessages.length === 1);
     const { message } = f.h.sentMessages[0];
     assert.equal(message.details.workers[0].status, 'completed');

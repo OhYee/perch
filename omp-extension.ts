@@ -1387,6 +1387,17 @@ export default function (pi: ExtensionAPI) {
           let waitResult: { status?: string; error?: string; reason?: string } | undefined;
           try { waitResult = parseJson(result.stdout) as typeof waitResult; } catch {}
           if (waitResult?.status === 'timeout' && waitResult.reason === 'monitor_not_ready') {
+            // 未知投递仍占用并发名额。沿用同一轮次和通知设置，等监控恢复后确认终态。
+            const canRetry = () => {
+              const task = tasks.get(id);
+              return watchers.get(id)?.generation === generation && task?.turnSeq === expectedTurnSeq
+                && task.state === 'running' && uncertainWorkers.has(id) && !closingWorkers.has(id);
+            };
+            if (canRetry()) {
+              await delay(300, undefined, { signal: controller.signal }).catch(() => {});
+              if (stopping || controller.signal.aborted || epoch !== sessionEpoch) return;
+              if (canRetry()) continue;
+            }
             if (watchers.get(id)?.generation === generation) watchers.delete(id);
             clearInterval(entry.timer);
             const pending = tasks.get(id);
