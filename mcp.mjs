@@ -401,12 +401,12 @@ export function createMcpRuntime({
   }
 
   // 占用一个查询槽执行已经校验过的 CLI 参数。
-  async function runOwnedQuery(cliArgs, timeoutMs, signal) {
+  async function runOwnedQuery(cliArgs, timeoutMs, signal, queryEnv = env) {
     if (shuttingDown || signal?.aborted) throw Object.assign(new Error('Query cancelled'), { name: 'AbortError' });
     if (queryCount >= MAX_QUERIES) throw new Error('Perch query concurrency limit reached');
     queryCount++;
     try {
-      return await runCli(cliArgs, { timeoutMs, env, signal, cwd: runtimeCwd });
+      return await runCli(cliArgs, { timeoutMs, env: queryEnv, signal, cwd: runtimeCwd });
     } finally { queryCount--; }
   }
 
@@ -534,7 +534,7 @@ export function createMcpRuntime({
     const keepPane = provider === 'agy' && args.prompt !== undefined;
     let started;
     try {
-      started = await runOwnedQuery(cliArgs, 45000, signal);
+      started = await runOwnedQuery(cliArgs, 45000, signal, { ...env, PERCH_PARENT_WRAPPED: '1' });
     } catch (error) {
       const recovered = readStartup(error?.stdout);
       if (recovered.paneRef) await releaseOpenedPane(recovered.paneRef, keepPane, provider, sessionCwd);
@@ -631,7 +631,7 @@ export function createMcpRuntime({
     let promptText;
     if (args.prompt !== undefined) {
       if (typeof args.prompt !== 'string' || !args.prompt.trim() || args.prompt.includes('\0') || Buffer.byteLength(args.prompt) > 65536) throw new Error('prompt must be non-empty and at most 64 KiB without NUL');
-      promptText = buildWorkerPrompt(args.prompt, config, roleCfg, undefined);
+      promptText = roleCfg ? args.prompt : buildWorkerPrompt(args.prompt, config, roleCfg, undefined);
       if (!promptText.trim() || promptText.includes('\0')) throw new Error('prompt must be non-empty and at most 64 KiB without NUL');
     }
     const provider = args.provider ?? roleCfg?.provider;

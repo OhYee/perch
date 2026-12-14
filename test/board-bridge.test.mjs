@@ -31,7 +31,8 @@ test('workers write their own board item through `perch board` over the private 
   const fakePerch = join(bin, 'fake-perch');
   await writeFile(fakePerch, `#!${process.execPath}
 const { appendFileSync, existsSync, readFileSync, writeFileSync } = require('node:fs');
-const args = process.argv.slice(2);
+const rawArgs = process.argv.slice(2);
+const args = rawArgs[0] === '--perch-internal-managed' ? rawArgs.slice(2) : rawArgs;
 const chunks = [];
 process.stdin.on('data', c => chunks.push(c));
 process.stdin.on('end', () => {
@@ -40,7 +41,8 @@ process.stdin.on('end', () => {
   if (args[0] === 'start') {
     st.count += 1;
     writeFileSync(process.env.MOCK_STATE, JSON.stringify(st));
-    console.log(JSON.stringify({ id: 'omp:aaaaaaaa-aaaa-4aaa-8aaa-' + String(st.count).padStart(12, '0'), provider: 'omp' }));
+    const id = 'omp:aaaaaaaa-aaaa-4aaa-8aaa-' + String(st.count).padStart(12, '0');
+    console.log(JSON.stringify({ id, provider: 'omp', _identity: { id, generation: 'start:' + id } }));
   } else if (args[0] === 'send') {
     console.log(JSON.stringify({ accepted: true }));
   } else if (args[0] === 'list') {
@@ -150,7 +152,8 @@ test('hot-reused worker rebinds to a new board item and autoResumed worker recei
   const fakePerch = join(bin, 'fake-perch');
   await writeFile(fakePerch, `#!${process.execPath}
 const { appendFileSync, existsSync, readFileSync, writeFileSync } = require('node:fs');
-const args = process.argv.slice(2);
+const rawArgs = process.argv.slice(2);
+const args = rawArgs[0] === '--perch-internal-managed' ? rawArgs.slice(2) : rawArgs;
 const chunks = [];
 process.stdin.on('data', c => chunks.push(c));
 process.stdin.on('end', () => {
@@ -161,11 +164,12 @@ process.stdin.on('end', () => {
     const id = 'omp:bbbbbbbb-bbbb-4bbb-8bbb-' + String(st.count).padStart(12, '0');
     st.live.push(id);
     writeFileSync(process.env.MOCK_STATE, JSON.stringify(st));
-    console.log(JSON.stringify({ id, provider: 'omp' }));
+    console.log(JSON.stringify({ id, provider: 'omp', _identity: { id, generation: 'start:' + id } }));
   } else if (args[0] === 'resume') {
     if (!st.live.includes(args[1])) st.live.push(args[1]);
     writeFileSync(process.env.MOCK_STATE, JSON.stringify(st));
-    console.log(JSON.stringify({ id: args[1], provider: 'omp' }));
+    const id = args[1];
+    console.log(JSON.stringify({ id, provider: 'omp', _identity: { id, generation: 'resume:' + id } }));
   } else if (args[0] === 'send') {
     if (!st.live.includes(args[1])) {
       console.log(JSON.stringify({ accepted: false }));
@@ -310,12 +314,16 @@ test('perch close drains in-flight board submit so submitted items are not reset
   const fakePerch = join(bin, 'fake-perch');
   await writeFile(fakePerch, `#!${process.execPath}
 const { appendFileSync } = require('node:fs');
-const args = process.argv.slice(2);
+const rawArgs = process.argv.slice(2);
+const args = rawArgs[0] === '--perch-internal-managed' ? rawArgs.slice(2) : rawArgs;
 const chunks = [];
 process.stdin.on('data', c => chunks.push(c));
 process.stdin.on('end', () => {
   appendFileSync(process.env.MOCK_LOG, JSON.stringify({ args, stdin: Buffer.concat(chunks).toString('utf8') }) + '\\n');
-  if (args[0] === 'start') console.log(JSON.stringify({ id: 'omp:cccccccc-cccc-4ccc-8ccc-000000000001', provider: 'omp' }));
+  if (args[0] === 'start') {
+    const id = 'omp:cccccccc-cccc-4ccc-8ccc-000000000001';
+    console.log(JSON.stringify({ id, provider: 'omp', _identity: { id, generation: 'start:' + id } }));
+  }
   else if (args[0] === 'send') console.log(JSON.stringify({ accepted: true }));
   else if (args[0] === 'list') console.log(JSON.stringify([{ id: 'omp:cccccccc-cccc-4ccc-8ccc-000000000001', provider: 'omp', kind: 'session', status: 'idle', send: true, history: true, wait: true, close: true }]));
   else console.log(JSON.stringify({ id: args[1], closed: true }));

@@ -54,7 +54,8 @@ process.stdin.on('end', () => {
     if (isNative) {
       const id = provider + ':native-' + n;
       if (process.env.MOCK_DISCOVER_FAIL !== '1') {
-        state.sessions.push({ id, provider, kind: 'session', status: 'idle', send: true, history: true, wait: true, cwd });
+        const ownership = provider === 'agy' ? { pid: 1000 + n } : { launchId: process.env.PERCH_LAUNCH_ID };
+        state.sessions.push({ id, provider, kind: 'session', status: 'idle', send: true, history: true, wait: true, cwd, ...ownership });
       }
       writeFileSync(stateFile, JSON.stringify(state));
       console.log(JSON.stringify({ provider, mode: 'native', pane: { backend: 'tern', id: 700 + n } }));
@@ -171,6 +172,10 @@ const args = process.argv.slice(2);
 fs.appendFileSync(process.env.MOCK_TERN_LOG, JSON.stringify(args) + '\\n');
 if (args[0] === 'ls') {
   console.log(JSON.stringify({ sessions: [{ tabs: [{ blocks: [{ id: 701, live: true }, { id: 702, live: true }] }] }] }));
+  process.exit(0);
+}
+if (args[0] === 'process') {
+  console.log(JSON.stringify({ pane: args[1], foreground: { pid: Number(args[1]) + 300 } }));
   process.exit(0);
 }
 if (args[0] === 'close') {
@@ -394,7 +399,8 @@ perch:
   const fakePerch = join(bin, 'fake-perch');
   await writeFile(fakePerch, `#!${process.execPath}
 const { appendFileSync, existsSync, readFileSync, writeFileSync } = require('node:fs');
-const args = process.argv.slice(2);
+const rawArgs = process.argv.slice(2);
+const args = rawArgs[0] === '--perch-internal-managed' ? rawArgs.slice(2) : rawArgs;
 const log = process.env.MOCK_PERCH_LOG;
 const stateFile = process.env.MOCK_PERCH_STATE;
 const chunks = [];
@@ -430,7 +436,8 @@ process.stdin.on('end', () => {
         id = 'omp:' + uuid;
       }
       state.sessions = state.sessions.filter(s => s.id !== id);
-      state.sessions.push({ id, provider, kind: 'session', status: 'idle', send: true, history: true, wait: true, cwd });
+      const ownership = provider === 'agy' ? { pid: 1000 + n } : { launchId: process.env.PERCH_LAUNCH_ID };
+      state.sessions.push({ id, provider, kind: 'session', status: 'idle', send: true, history: true, wait: true, cwd, ...ownership });
       writeFileSync(stateFile, JSON.stringify(state));
       console.log(JSON.stringify({ provider, mode: 'native', pane: { backend: 'tern', id: 800 + n } }));
       return;
@@ -438,7 +445,7 @@ process.stdin.on('end', () => {
     const id = provider + ':33333333-3333-4333-8333-33333333333' + n;
     state.sessions.push({ id, provider, kind: 'session', status: 'idle', send: true, history: true, wait: true, close: true, cwd });
     writeFileSync(stateFile, JSON.stringify(state));
-    console.log(JSON.stringify({ id, provider }));
+    console.log(JSON.stringify({ id, provider, _identity: { id, generation: 'start:' + id } }));
     return;
   }
   if (cmd === 'resume') {
@@ -448,7 +455,7 @@ process.stdin.on('end', () => {
       state.sessions.push({ id, provider, kind: 'session', status: 'idle', send: true, history: true, wait: true, close: true, cwd: process.cwd() });
       writeFileSync(stateFile, JSON.stringify(state));
     }
-    console.log(JSON.stringify({ id, provider }));
+    console.log(JSON.stringify({ id, provider, _identity: { id, generation: 'resume:' + id } }));
     return;
   }
   if (cmd === 'send') {
@@ -493,6 +500,7 @@ const args = process.argv.slice(2);
 if (args[0] === 'ls') {
   console.log(JSON.stringify({ sessions: [{ tabs: [{ blocks: [] }] }] }));
 }
+if (args[0] === 'process') console.log(JSON.stringify({ pane: args[1], foreground: { pid: Number(args[1]) + 200 } }));
 process.exit(0);
 `, { mode: 0o755 });
   await chmod(fakeTern, 0o755);

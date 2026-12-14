@@ -34,7 +34,8 @@ process.stdin.on('end', () => {
     const id = provider === 'agy'
       ? 'agy:native-' + (1000 + st.count) + '.0123456789abcdef-11111111-1111-4111-8111-' + pad
       : 'omp:22222222-2222-4222-8222-' + pad;
-    st.sessions.push({ id, provider, kind: 'session', status: 'idle', send: true, history: true, wait: true, cwd: cwdArg });
+    const ownership = provider === 'agy' ? { pid: 1000 + st.count } : { launchId: process.env.PERCH_LAUNCH_ID };
+    st.sessions.push({ id, provider, kind: 'session', status: 'idle', send: true, history: true, wait: true, cwd: cwdArg, ...ownership });
     writeFileSync(process.env.MOCK_STATE, JSON.stringify(st));
     console.log(JSON.stringify({ provider, mode: 'native', pane: { backend: 'tern', id: 800 + st.count } }));
   } else if (args[0] === 'send') {
@@ -52,6 +53,7 @@ process.stdin.on('end', () => {
   await writeFile(join(bin, 'tern'), `#!${process.execPath}
 const args = process.argv.slice(2);
 if (args[0] === 'ls') console.log(JSON.stringify({ sessions: [{ tabs: [{ blocks: ${JSON.stringify(live)} }] }] }));
+if (args[0] === 'process') console.log(JSON.stringify({ pane: args[1], foreground: { pid: Number(args[1]) + 200 } }));
 process.exit(0);
 `, { mode: 0o755 });
   await chmod(join(bin, 'tern'), 0o755);

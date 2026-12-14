@@ -17,6 +17,7 @@
     "view.mjs",
     "update.mjs",
     "version.mjs",
+    "worker-safety.mjs",
     "omp-extension.ts",
     "perch-config.ts",
     "perch-config.mjs",

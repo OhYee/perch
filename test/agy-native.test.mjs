@@ -104,6 +104,225 @@ function assertClue(row, pid, cwd) {
   assert.equal(row.close, false);
 }
 
+test('native AGY role waits for its own SessionStart and wraps one long message', async t => {
+  const f = await fixture(t, { paneForegroundPid: async () => firstPid });
+  const token = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+  const keys = ['PERCH_NATIVE_ROLE_ID', 'PERCH_NATIVE_ROLE_NAME', 'PERCH_CONFIG_DIR', 'PI_CODING_AGENT_DIR'];
+  const previous = Object.fromEntries(keys.map(key => [key, process.env[key]]));
+  t.after(() => { for (const [key, value] of Object.entries(previous)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; } });
+  delete process.env.PERCH_NATIVE_ROLE_ID; delete process.env.PERCH_NATIVE_ROLE_NAME;
+  Object.assign(process.env, { PERCH_CONFIG_DIR: join(f.home, 'no-config'), PI_CODING_AGENT_DIR: join(f.home, 'no-agent') });
+  await mkdir(join(f.cwd, '.perch'));
+  await writeFile(join(f.cwd, '.perch', 'config.yml'), 'roles:\n  coder:\n    provider: agy\n    constraints: role-scope\n');
+  f.rows.set(firstPid, f.proc(firstPid));
+  assert.equal(await recordPaneLaunch({ backend: 'tern', id: 'test-pane' }, { id: token, role: 'coder' }), token);
+  let [row] = await f.api.listNative();
+  await assert.rejects(f.api.sendNative(row, 'must wait for hook'), /role|handshake/i);
+  await assert.rejects(f.api.inputNative(row, { mode: 'key', text: 'enter' }), /role|handshake|input.*unavailable/i);
+  assert.equal(f.sent.length, 0);
+  process.env.PERCH_NATIVE_ROLE_ID = token;
+  process.env.PERCH_NATIVE_ROLE_NAME = 'coder';
+  await f.publishHook(firstPid, hookPayload(f, uuids[0], 'SessionStart'));
+  [row] = await f.api.listNative();
+  await assert.rejects(f.api.inputNative(row, { mode: 'key', text: 'enter' }), /first message requires send/i);
+  await assert.rejects(f.api.inputNative(row, { mode: 'text', text: 'draft', enter: false }), /first message requires send/i);
+  f.onSendInput(async () => f.publishHook(firstPid, hookPayload(f, uuids[0], 'PreInvocation')));
+  const alias = await f.api.lookupNative(row.id.replace(token, uuids[0]));
+  assert.ok(alias);
+  await f.api.sendNative(alias, 'x'.repeat(5000));
+  const staged = /instructions in (.+)$/.exec(f.sent[0].text)?.[1];
+  assert.ok(staged);
+  const text = await readFile(staged, 'utf8');
+  assert.equal(text.split('role-scope').length - 1, 1);
+  assert.ok(text.endsWith('x'.repeat(5000)));
+  await f.publishHook(firstPid, hookPayload(f, uuids[0], 'Stop', { fullyIdle: true }));
+  await f.api.sendNative(row, 'follow-up');
+  assert.equal(f.sent[1].text, 'follow-up');
+});
+
+// 使用临时 HOME、合成进程和假输入，建立一次可验证的原生岗位握手。
+async function roleFixture(t, { hookToken, hookFirst = false, resume = false, sendInput } = {}) {
+  const f = await fixture(t, { paneForegroundPid: async () => firstPid, ...(sendInput ? { sendInput } : {}) });
+  const token = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+  const previous = Object.fromEntries(['PERCH_NATIVE_ROLE_ID', 'PERCH_NATIVE_ROLE_NAME', 'PERCH_CONFIG_DIR', 'PI_CODING_AGENT_DIR'].map(key => [key, process.env[key]]));
+  t.after(() => { for (const [key, value] of Object.entries(previous)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; } });
+  Object.assign(process.env, { PERCH_CONFIG_DIR: join(f.home, 'no-config'), PI_CODING_AGENT_DIR: join(f.home, 'no-agent') });
+  await mkdir(join(f.cwd, '.perch'));
+  await writeFile(join(f.cwd, '.perch', 'config.yml'), 'roles:\n  coder:\n    provider: agy\n    constraints: role-scope\n');
+  f.rows.set(firstPid, f.proc(firstPid));
+  Object.assign(process.env, { PERCH_NATIVE_ROLE_ID: hookToken ?? token, PERCH_NATIVE_ROLE_NAME: 'coder' });
+  if (hookFirst) await f.publishHook(firstPid, hookPayload(f, uuids[0], 'SessionStart'));
+  await recordPaneLaunch({ backend: 'tern', id: 'role-pane' }, { id: token, role: 'coder', resume });
+  if (!hookFirst) await f.publishHook(firstPid, hookPayload(f, uuids[0], 'SessionStart'));
+  const [row] = await f.api.listNative();
+  return { f, row, token };
+}
+
+test('native AGY role protects submit keys while preserving non-submit keys', async t => {
+  await t.test('pending role', async t => {
+    const { f, row } = await roleFixture(t);
+    for (const text of ['enter', 'ctrl+enter', 'Ctrl+Enter']) {
+      await assert.rejects(f.api.inputNative(row, { mode: 'key', text }), /first message requires send/i);
+    }
+    assert.equal(f.sent.length, 0);
+    for (const text of ['escape', 'tab', 'backspace', 'up', 'down', 'left', 'right', 'ctrl+q']) {
+      await f.api.inputNative(row, { mode: 'key', text });
+    }
+    assert.deepEqual(f.sent.map(entry => entry.text), ['escape', 'tab', 'backspace', 'up', 'down', 'left', 'right', 'ctrl+q']);
+  });
+  await t.test('consumed role', async t => {
+    const { f, row } = await roleFixture(t);
+    f.onSendInput(async () => f.publishHook(firstPid, hookPayload(f, uuids[0], 'PreInvocation')));
+    await f.api.sendNative(row, 'first');
+    await f.publishHook(firstPid, hookPayload(f, uuids[0], 'Stop', { fullyIdle: true }));
+    f.onSendInput(undefined);
+    await f.api.inputNative(row, { mode: 'key', text: 'ctrl+enter' });
+    assert.equal(f.sent.at(-1).text, 'ctrl+enter');
+    await assert.rejects(f.api.inputNative(row, { mode: 'key', text: 'escape' }), /unconfirmed/i);
+  });
+  await t.test('no role', async t => {
+    const f = await fixture(t);
+    f.rows.set(firstPid, f.proc(firstPid));
+    await f.publishHook(firstPid, hookPayload(f, uuids[0], 'SessionStart'));
+    const [row] = await f.api.listNative();
+    await f.api.inputNative(row, { mode: 'key', text: 'ctrl+enter' });
+    assert.equal(f.sent.at(-1).text, 'ctrl+enter');
+    await assert.rejects(f.api.inputNative(row, { mode: 'key', text: 'escape' }), /unconfirmed/i);
+  });
+});
+
+test('native AGY requires matching launch token and accepts a hook arriving before the pane receipt', async t => {
+  await t.test('mismatched token', async t => {
+    const { f, row } = await roleFixture(t, { hookToken: 'ffffffff-ffff-4fff-8fff-ffffffffffff' });
+    await assert.rejects(f.api.sendNative(row, 'do not deliver'), /role|handshake/i);
+    assert.equal(f.sent.length, 0);
+  });
+  await t.test('unverified resumed role', async t => {
+    const { f, row } = await roleFixture(t, { resume: true });
+    await assert.rejects(f.api.sendNative(row, 'do not guess'), /role|handshake/i);
+    assert.equal(f.sent.length, 0);
+  });
+  await t.test('early hook', async t => {
+    const { f, row } = await roleFixture(t, { hookFirst: true });
+    f.onSendInput(async () => f.publishHook(firstPid, hookPayload(f, uuids[0], 'PreInvocation')));
+    await f.api.sendNative(row, 'deliver once');
+    assert.equal(f.sent.length, 1);
+  });
+});
+
+test('native AGY role rejects a different conversation or process generation', async t => {
+  await t.test('conversation switch', async t => {
+    const { f, row } = await roleFixture(t);
+    await sleep(5);
+    await f.publishHook(firstPid, hookPayload(f, uuids[1], 'SessionStart'));
+    await assert.rejects(f.api.sendNative(row, 'wrong conversation'), /role|handshake/i);
+    assert.equal(f.sent.length, 0);
+  });
+  await t.test('generation change', async t => {
+    const { f, row } = await roleFixture(t);
+    f.rows.set(firstPid, f.proc(firstPid, { birth: 'replacement-generation' }));
+    await assert.rejects(f.api.sendNative(row, 'wrong process'), /identity/i);
+    assert.equal(f.sent.length, 0);
+  });
+});
+
+test('native AGY role restores only known rejection and blocks unknown replay', async t => {
+  await t.test('known rejection restores the role', async t => {
+    const { f, row } = await roleFixture(t);
+    f.onSendInput(async () => { throw Object.assign(new Error('rejected'), { deliveryUnknown: false }); });
+    await assert.rejects(f.api.sendNative(row, 'first'), /rejected/);
+    f.onSendInput(async () => f.publishHook(firstPid, hookPayload(f, uuids[0], 'PreInvocation')));
+    await f.api.sendNative(row, 'retry');
+    const staged = /instructions in (.+)$/.exec(f.sent[1].text)?.[1];
+    const delivered = staged ? await readFile(staged, 'utf8') : f.sent[1].text;
+    assert.equal(delivered.split('role-scope').length - 1, 1);
+  });
+  await t.test('unknown delivery blocks another send', async t => {
+    const { f, row } = await roleFixture(t);
+    f.onSendInput(async () => { throw Object.assign(new Error('unknown'), { deliveryUnknown: true }); });
+    await assert.rejects(f.api.sendNative(row, 'first'), /unknown/);
+    await assert.rejects(f.api.sendNative(row, 'retry'), /unconfirmed/i);
+    assert.equal(f.sent.length, 1);
+  });
+});
+
+test('native AGY role serializes simultaneous first sends', async t => {
+  const { f, row } = await roleFixture(t);
+  let entered, release;
+  const inside = new Promise(resolve => { entered = resolve; });
+  const gate = new Promise(resolve => { release = resolve; });
+  f.onSendInput(async () => { entered(); await gate; await f.publishHook(firstPid, hookPayload(f, uuids[0], 'PreInvocation')); });
+  const first = f.api.sendNative(row, 'first');
+  await inside;
+  try { await assert.rejects(f.api.sendNative(row, 'second'), /busy/i); }
+  finally { release(); }
+  await first;
+  assert.equal(f.sent.length, 1);
+});
+
+test('native AGY role rejects a conversation switch immediately before terminal write', async t => {
+  let f, originalId;
+  const written = [];
+  const sendInput = async request => {
+    await sleep(5);
+    await f.publishHook(firstPid, hookPayload(f, uuids[1], 'SessionStart'));
+    const replacement = await f.api.lookupNative(originalId);
+    assert.ok(replacement);
+    assert.equal(replacement.id, originalId);
+    assert.equal(replacement._turnSeq, 0);
+    assert.equal(replacement._transcriptPath, transcriptPath(f.home, uuids[1], 'antigravity-cli', 'transcript_full.jsonl'));
+    try { await request.confirm(); }
+    catch (error) { error.deliveryUnknown = false; throw error; }
+    written.push(request.text);
+  };
+  const setup = await roleFixture(t, { sendInput });
+  f = setup.f;
+  originalId = setup.row.id;
+  assert.equal(setup.row._turnSeq ?? 0, 0);
+  await assert.rejects(f.api.sendNative(setup.row, 'do not deliver to replacement'), /identity|role|handshake/i);
+  assert.deepEqual(written, []);
+  const claim = JSON.parse(await readFile(join(f.receipts, `pane-${setup.token}.json`), 'utf8'));
+  assert.equal(claim.roleState, 'pending', 'confirmed pre-write rejection restores pending role');
+});
+
+test('native AGY role refuses launch fallback when hook evidence disappears before write', async t => {
+  let f;
+  const written = [];
+  const sendInput = async request => {
+    await unlink(join(f.receipts, `pid-${firstPid}.json`));
+    try { await request.confirm(); }
+    catch (error) { error.deliveryUnknown = false; throw error; }
+    written.push(request.text);
+  };
+  const setup = await roleFixture(t, { sendInput });
+  f = setup.f;
+  await assert.rejects(f.api.sendNative(setup.row, 'do not deliver without hook'), /identity|role|handshake/i);
+  assert.deepEqual(written, []);
+  const claim = JSON.parse(await readFile(join(f.receipts, `pane-${setup.token}.json`), 'utf8'));
+  assert.equal(claim.roleState, 'pending');
+});
+
+test('native AGY role marks partial delivery unknown when conversation changes before Enter', async t => {
+  let f;
+  const written = [];
+  const sendInput = async request => {
+    await request.confirm();
+    written.push('text');
+    await sleep(5);
+    await f.publishHook(firstPid, hookPayload(f, uuids[1], 'SessionStart'));
+    try { await request.confirm(); }
+    catch (error) { error.deliveryUnknown = true; throw error; }
+    written.push('enter');
+  };
+  const setup = await roleFixture(t, { sendInput });
+  f = setup.f;
+  await assert.rejects(f.api.sendNative(setup.row, 'partially delivered'), error => error.deliveryUnknown === true);
+  assert.deepEqual(written, ['text']);
+  const claim = JSON.parse(await readFile(join(f.receipts, `pane-${setup.token}.json`), 'utf8'));
+  assert.equal(claim.roleState, 'consumed');
+  await assert.rejects(f.api.sendNative(setup.row, 'do not repeat'), /unconfirmed/i);
+});
+
 test('AGY keeps same-directory interactive TUI clues separate and ignores noninteractive or false identities', async t => {
   const f = await fixture(t);
   const initial = 'fixture-initial-prompt-not-a-title';

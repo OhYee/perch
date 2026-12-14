@@ -10,10 +10,13 @@ import { systemLanguage } from '../locale.mjs';
 import { translateDiagnostic } from '../diagnostics.mjs';
 import { bridgeHandoff } from './launch.mjs';
 import { privateStartupGroup, startupChildAvailable } from './processes.mjs';
+import { confirmedChildClose } from '../worker-safety.mjs';
 
 const lang = systemLanguage();
 
 async function main() {
+  let pendingRolePrefix = process.env.PERCH_PENDING_ROLE_PREFIX;
+  delete process.env.PERCH_PENDING_ROLE_PREFIX;
   const [executable, ...options] = process.argv.slice(2);
   const managed = options[0] === '--managed';
   const model = managed && options[1] === '--model' && options.length === 3 ? options[2] : undefined;
@@ -257,8 +260,7 @@ async function main() {
         waiters.add(done);
         socket.once('close', () => { clearTimeout(timer); waiters.delete(done); });
       } else if (managed && req?.op === 'close') {
-        beginClose();
-        reply(socket, { closed: true });
+        void confirmedChildClose(child, beginClose).then(result => reply(socket, result));
       } else if (!running) {
         reply(socket, { error: 'Claude is not running' });
       } else if (req?.op === 'send' && typeof req.text === 'string' && req.text.length > 0 && req.text.length <= 512 * 1024 && pending.size < 100) {
@@ -273,7 +275,9 @@ async function main() {
           }
           return;
         }
-        dispatchSend(req.text, socket);
+        const text = pendingRolePrefix ? `${pendingRolePrefix}\n\n${req.text}` : req.text;
+        pendingRolePrefix = undefined;
+        dispatchSend(text, socket);
       } else {
         reply(socket, { error: 'Invalid request' });
       }

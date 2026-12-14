@@ -33,11 +33,11 @@ process.stdin.on('end', () => {
     console.log(JSON.stringify({ id: args[1], provider: args[1].split(':')[0] }));
   } else if (op === 'start' && args.includes('--native')) {
     writeFileSync(marker, 'started');
-    console.log(JSON.stringify({ provider: args[1], mode: 'native' }));
+    console.log(JSON.stringify({ provider: args[1], mode: 'native', pane: { backend: 'tern', id: '17' } }));
   } else if (op === 'start') {
     console.log(JSON.stringify({ id: ${JSON.stringify(managedId)}, provider: args[1] }));
   } else if (op === 'list') {
-    console.log(JSON.stringify(existsSync(marker) ? [{ id: ${JSON.stringify(nativeAgyId)}, provider: 'agy', kind: 'session', send: true, cwd: process.env.STEER_TEST_CWD }] : []));
+    console.log(JSON.stringify(existsSync(marker) ? [{ id: ${JSON.stringify(nativeAgyId)}, provider: 'agy', kind: 'session', send: true, cwd: process.env.STEER_TEST_CWD, pid: 999 }] : []));
   } else if (op === 'close') {
     console.log(JSON.stringify({ id: args[1], closed: true }));
   } else {
@@ -53,9 +53,16 @@ async function harness(t, config = {}) {
   const callsPath = join(dir, 'calls.jsonl');
   const configPath = join(dir, 'responses.json');
   await writeFile(bin, fakePerch, { mode: 0o700 });
+  await writeFile(join(dir, 'tern'), `#!${process.execPath}
+const [op, pane] = process.argv.slice(2);
+if (pane !== '17') process.exit(1);
+if (op === 'process') console.log(JSON.stringify({ pane, foreground: { pid: 999 } }));
+else if (op !== 'close') process.exit(1);
+`, { mode: 0o700 });
   await writeFile(configPath, JSON.stringify(config));
   const variables = {
     HOME: dir,
+    PATH: `${dir}:${process.env.PATH}`,
     PERCH_BIN: bin,
     PERCH_HEARTBEAT_MS: '0',
     PERCH_NATIVE_DISCOVER_MS: '100',

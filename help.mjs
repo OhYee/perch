@@ -149,14 +149,16 @@ macOS 上，启动参数解析不明确时（例如参数值包含空格），�
       purpose: 'List configured roles for a working directory.',
       details: `--cwd selects the project (default: current directory). --json includes
 configuration sources and roles. WRITE is the configured hint; write: false
-expresses a prompt constraint, not an enforced permission or sandbox. The CLI
-start command does not inject role prompts. MCP perch_start injects the role prompt around the original user text when prompt is set.`,
+expresses a prompt constraint, not an enforced permission or sandbox. CLI native
+start wraps an initial prompt when a role is set; managed starts wrap the first send.
+Native OMP and AGY without an initial prompt require their Perch extension or hook.
+MCP perch_start applies role prompts to its initial or first message.`,
       examples: 'perch roles --cwd "$PWD" --json',
     },
     zh: {
       purpose: '列出工作目录中配置的角色。',
       details: `--cwd 选择项目（默认当前目录）；--json 包含配置来源及角色。
-WRITE 是配置中的提示值；write: false 表示提示词约束，不是强制权限或沙箱。CLI 的 start 不会注入角色提示词。MCP 的 perch_start 在提供 prompt 时，角色提示词会包在用户原文之外。`,
+WRITE 是配置中的提示值；write: false 表示提示词约束，不是强制权限或沙箱。CLI 原生启动指定角色且提供初始提示词时会包装该提示词；托管会话在首次 send 时包装。原生 OMP 和 AGY 不提供初始提示词时分别需要 Perch 扩展和 hook。MCP 的 perch_start 会包装初始或首次发送的消息。`,
       examples: 'perch roles --cwd "$PWD" --json',
     },
   },
@@ -166,8 +168,14 @@ WRITE 是配置中的提示值；write: false 表示提示词约束，不是强�
       details: `--cwd sets the working directory (default: current directory).
 --role selects a configured provider and default model; explicit --model or a
 native provider model option wins. An optional provider must match the role.
-Role prompts are not injected. With --native, --prompt text supplies an initial
-prompt explicitly and cannot be combined with a positional prompt.
+With --native and --role, an initial prompt includes the role instructions.
+Managed sessions apply them on their first send. Native OMP and AGY without an
+initial prompt need the Perch extension or verified hook; without the AGY hook
+handshake, send is refused. Native Codex and Claude cannot bind a later message
+safely; supply an initial prompt or use a managed session.
+Native AGY --resume with --role and no initial prompt opens the pane, but Perch
+send is refused when the prior role state cannot be verified.
+With --native, --prompt text cannot be combined with a positional prompt.
 JSON output includes role when --role was used.
 --model selects a model. --executable is only for Claude and is required for
 Claude: provide the absolute path to a trusted native Claude executable.
@@ -224,8 +232,11 @@ perch start agy 'Hello' --native --pane right`,
       purpose: '新建托管会话，或启动原生 TUI。',
       details: `--cwd 指定工作目录（默认当前目录）。
 --role 选择已配置的提供方和默认模型；显式 --model 或原生提供方模型参数优先。
-如果同时提供提供方，它必须与角色配置一致；角色提示词不会自动注入。
-原生启动时 --prompt text 可显式指定初始提示词，不能与位置提示词同时使用。
+如果同时提供提供方，它必须与角色配置一致。原生启动提供初始提示词时按角色包装；
+托管会话首次 send 会包装角色提示词；无初始提示词的原生 OMP 和 AGY 分别需要
+Perch 扩展和可信 hook，AGY 未完成握手时拒绝发送。原生 Codex 和 Claude 无法安全
+绑定后续消息，请提供初始提示词或使用托管会话。--prompt text 不能与位置提示词同时使用。
+原生 AGY 使用 --resume 和 --role 且无初始提示词时仍打开窗格；岗位状态无法确认时拒绝 Perch 发送。
 使用 --role 时 JSON 输出包含 role 字段。
 --model 指定模型。--executable 仅用于 Claude，启动 Claude 时必填，
 须提供可信的原生 Claude 可执行文件的绝对路径。

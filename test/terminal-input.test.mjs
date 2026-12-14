@@ -66,6 +66,22 @@ catch (e) { console.log(JSON.stringify({ok:false, unknown:e.deliveryUnknown === 
   return { run, commands };
 }
 
+test('Enter and Ctrl+Enter use their documented encodings on all terminal backends', async t => {
+  const csi = '\u001b[13;5u';
+  for (const [name, options, expected] of [
+    ['tern', {}, [['tern', 'send', '10', 'text', csi], ['tern', 'send', '10', 'keys', 'Enter']]],
+    ['tmux', { FAKE_TMUX: '1' }, [['tmux', '-N', 'send-keys', '-t', '%1', '-l', '--', csi], ['tmux', '-N', 'send-keys', '-t', '%1', 'Enter']]],
+    ['herdr', { NO_TERN: '1', FAKE_HERDR: '1' }, [['herdr', 'pane', 'send-text', 'w1:p1', csi], ['herdr', 'pane', 'send-keys', 'w1:p1', 'enter']]],
+  ]) {
+    await t.test(name, async t => {
+      const f = await fixture(t, options);
+      assert.equal((await f.run({ mode: 'key', text: 'ctrl+enter' })).ok, true);
+      assert.equal((await f.run({ mode: 'key', text: 'enter' })).ok, true);
+      assert.deepEqual(await f.commands(), expected);
+    });
+  }
+});
+
 test('refuses changed Tern foreground before writing any input', async t => {
   const f = await fixture(t, { CHANGE_FOREGROUND: '1' });
   const result = await f.run();

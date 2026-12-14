@@ -1,7 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { createServer, type Server } from 'node:net';
-import { existsSync, mkdirSync, lstatSync, chmodSync, openSync, writeFileSync, closeSync, realpathSync, unlinkSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { existsSync, mkdirSync, lstatSync, chmodSync, openSync, writeFileSync, closeSync, unlinkSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { randomBytes, createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -10,6 +10,8 @@ import type { ExtensionAPI, ExtensionContext } from '@oh-my-pi/pi-coding-agent';
 import { systemLanguage } from './locale.mjs';
 import { translateDiagnostic } from './diagnostics.mjs';
 import { resolveNodeExecutable } from './portable-runtime.mjs';
+import { paneForegroundPid } from './terminal-input.mjs';
+import { canAutoReap, managedCloseArgs, matchingNativeSessions, observeCloseState, pendingNativeRole } from './worker-safety.mjs';
 import { loadPerchConfig, renderPerchSystemPromptWithWarnings, renderRolesTable, buildWorkerPrompt, type PerchModeConfig, type PerchRoleConfig } from './perch-config.ts';
 import { BoardStore, sameWorkerIdentity, type Command, type ReceiptNotice } from './board/store.ts';
 import { createBoardBridge } from './board/bridge.ts';
@@ -79,6 +81,8 @@ type TrackedTask = {
   id: string;
   name?: string;
   role?: string;
+  pendingRolePrompt?: { config: PerchModeConfig; role: PerchRoleConfig; boardContext?: string; boardRole?: 'execute' | 'review' };
+  pendingRoleInFlight?: boolean;
   provider?: string;
   mode?: 'managed' | 'native';
   launchTokenOnly?: boolean;
@@ -112,6 +116,7 @@ type RetiredWorker = {
   id: string;
   name?: string;
   role?: string;
+  pendingRolePrompt?: TrackedTask['pendingRolePrompt'];
   provider?: string;
   mode: 'managed' | 'native';
   launchTokenOnly?: boolean;
@@ -324,11 +329,6 @@ function resolveNativeDiscoverMs(config?: PerchModeConfig): number {
     if (Number.isSafeInteger(parsed) && parsed >= 100 && parsed <= 120000) return parsed;
   }
   return config?.discoverTimeoutMs ?? DEFAULT_NATIVE_DISCOVER_MS;
-}
-
-function canonicalDir(value: string | undefined): string | null {
-  if (!value) return null;
-  try { return realpathSync(value); } catch { return resolve(value); }
 }
 
 function normalizePaneRef(raw: unknown): PaneRef | undefined {
@@ -637,12 +637,21 @@ export default function (pi: ExtensionAPI) {
   const closingWorkers = new Set<string>();
   const uncertainWorkers = new Set<string>();
   const uncertainCloses = new Set<string>();
+  const managedIdentities = new Map<string, { id: string; generation: string }>();
+  const closeObservations = new Map<string, { status?: string; pid?: number; generation?: string; retry: boolean }>();
   const nativeLaunchChains = new Map<string, Promise<void>>();
   const rightPaneStack: Array<{ id: string; sessionId: string }> = [];
   let idleReaperTimer: ReturnType<typeof setInterval> | undefined;
   let reapingIdle = false;
 
   const isManagedWorker = process.env.PERCH_MANAGED_WORKER === '1';
+  let nativeRoleBootstrap = process.env.PERCH_NATIVE_ROLE_ID || process.env.PERCH_NATIVE_ROLE_NAME
+    ? { launchId: process.env.PERCH_NATIVE_ROLE_ID, role: process.env.PERCH_NATIVE_ROLE_NAME, resume: process.env.PERCH_NATIVE_ROLE_RESUME === '1' } : undefined;
+  delete process.env.PERCH_NATIVE_ROLE_ID;
+  delete process.env.PERCH_NATIVE_ROLE_NAME;
+  delete process.env.PERCH_NATIVE_ROLE_RESUME;
+  let nativeRole: { sessionId: string; launchId?: string; role?: string; invalid?: boolean; inFlight?: boolean } | undefined;
+  let blockedNativeRoleSession: string | undefined;
 
   const anyPi = pi as unknown as {
     pi?: { AgentRegistry?: { global(): { get(id: string): { session?: unknown } | undefined; onChange(cb: (ev: { type: string; ref: { kind: string; id: string; status: string; sessionFile?: string } }) => void): () => void } } };
@@ -695,11 +704,11 @@ export default function (pi: ExtensionAPI) {
   }
 
   // 退出前的归属已经与预留/绑定一起持久化，数据库暂不可写时无需另写清理日志。
-  function recoverBoard(root: string | undefined, reason: string, own?: 'pending' | 'all', context = current) {
+  function recoverBoard(root: string | undefined, reason: string, own?: 'pending' | 'all', context = current, preserveWorkers: readonly string[] = []) {
     if (root?.endsWith('.jsonl')) {
       try {
         withBoard(root, store => {
-          if (own) store.recoverDirector(name, reason, own === 'all');
+          if (own) store.recoverDirector(name, reason, own === 'all', preserveWorkers);
           for (const director of store.directors()) {
             if (directorHasExited(director)) store.recoverDirector(director, reason);
           }
@@ -781,11 +790,10 @@ export default function (pi: ExtensionAPI) {
       const thresholdMs = idleCloseSeconds * 1000;
       const isEligible = (task: TrackedTask | undefined): boolean => {
         if (!task || stopping || !perchModeEnabled) return false;
-        if (task.state === 'running' || task.unhandled) return false;
-        if (inFlightSends.has(task.id) || watchers.has(task.id)) return false;
-        if (task.finishedAt === undefined) return false;
-        const idleSince = Math.max(task.finishedAt, task.acknowledgedAt ?? 0);
-        return Date.now() - idleSince >= thresholdMs;
+        const key = workerKey(task.id);
+        const uncertain = [...uncertainCloses, ...uncertainWorkers].some(target => workerKey(target) === key);
+        const operationPending = [...workerOperations].some(op => workerKey(op.id ?? '') === key || workerKey(op.originId ?? '') === key);
+        return canAutoReap(task, uncertain, operationPending || inFlightSends.has(task.id) || watchers.has(task.id), Date.now(), thresholdMs);
       };
       const candidates = [...tasks.values()].filter(isEligible).map(task => task.id);
       for (const id of candidates) {
@@ -912,28 +920,48 @@ export default function (pi: ExtensionAPI) {
     checkOperation(operation);
     let confirmed = false;
     try {
-      const result = await runPerchCli(['resume', id, '--json'], { signal, timeoutMs: 45000 });
+      const result = await runPerchCli(['resume', id, '--json'], { signal, timeoutMs: 45000, env: { ...process.env, PERCH_RETURN_IDENTITY: '1' } });
       if (result.code !== 0) throw new Error(cliErrorMessage(result, 'perch resume failed'));
-      const resumed = parseJson(result.stdout) as { id?: string; provider?: string } | undefined;
+      const resumed = parseJson(result.stdout) as { id?: string; provider?: string; _identity?: { id?: string; generation?: string } } | undefined;
       if (!resumed || resumed.id !== id) throw new Error(`Resume outcome for ${id} is unknown; inspect the session before retrying.`);
+      const { _identity, ...publicResumed } = resumed;
+      const generation = _identity?.id === id && typeof _identity.generation === 'string' ? _identity.generation : undefined;
+      const task = tasks.get(id);
+      if (task && (!generation || generation !== managedIdentities.get(id)?.generation)) {
+        // 同 ID 换进程时废弃旧轮次的完成凭据和迟到回执。
+        cancelWatcher(id);
+        pendingEvents.delete(id);
+        ensureTask(id, {
+          state: 'idle', unhandled: false, turnSeq: task.turnSeq + 1,
+          sentText: undefined, startedAt: undefined, finishedAt: undefined, acknowledgedAt: undefined,
+          error: undefined, heartbeatCount: 0,
+        });
+      }
+      if (generation) managedIdentities.set(id, { id, generation });
+      else managedIdentities.delete(id);
       // 1. 身份确认后先承担归属责任，不能因代际已变而遗失实际恢复的进程。
       confirmed = true;
       ownedSessions.add(id);
       if (stopping || (operation && operation.epoch !== sessionEpoch)) {
         // 2. 原操作保留屏障直到清理完成；新代际不能在此期间接管相同 ID。
         uncertainCloses.add(id);
+        closeObservations.set(workerKey(id), { generation: managedIdentities.get(id)?.generation, retry: false });
         try {
-          const cleanup = await runPerchCli(['close', id, '--force', '--json'], { timeoutMs: 3000 });
+          const identity = managedIdentities.get(id);
+          const closeArgs = managedCloseArgs(id, identity, true, true);
+          const cleanup = await runPerchCli(closeArgs, { timeoutMs: 3000 });
           const receipt = parseJson(cleanup.stdout) as { id?: string; closed?: boolean } | undefined;
           if (cleanup.code === 0 && receipt?.id === id && receipt.closed === true) {
             ownedSessions.delete(id);
             uncertainCloses.delete(id);
             uncertainWorkers.delete(id);
+            managedIdentities.delete(id);
+            closeObservations.delete(workerKey(id));
           }
-        } catch { /* 未确认清理时保留归属与名额，供显式关闭或 shutdown 重试。 */ }
+        } catch { /* 未确认清理时保留归属与名额；shutdown 保留绑定，显式重试需要新证据。 */ }
       }
       checkOperation(operation);
-      return resumed as { id: string; provider?: string };
+      return publicResumed as { id: string; provider?: string };
     } catch (error) {
       if (!confirmed) uncertainWorkers.add(id);
       throw error;
@@ -946,7 +974,41 @@ export default function (pi: ExtensionAPI) {
     options: { signal?: AbortSignal; notify: boolean; heartbeatMs: number; name?: string; steer?: boolean; operation?: WorkerOperation; monitor?: boolean },
   ): Promise<{ accepted: boolean | null; running?: boolean; notify: boolean; warning?: string }> {
     checkOperation(options.operation);
+    const task = tasks.get(id);
+    const monitoredSteerTurn = options.steer && task?.state === 'running' && watchers.get(id)?.notify ? task.turnSeq : undefined;
+    if (task?.pendingRoleInFlight) throw new Error('The first role prompt is still being delivered.');
+    const pendingRole = task?.pendingRolePrompt;
+    if (task && pendingRole) {
+      task.pendingRolePrompt = undefined;
+      task.pendingRoleInFlight = true;
+      message = buildWorkerPrompt(message, pendingRole.config, pendingRole.role, pendingRole.boardContext);
+    }
     inFlightSends.set(id, (inFlightSends.get(id) ?? 0) + 1);
+    // 无法确认的新投递使旧轮次的完成凭据失效，直到重新观察到终态。
+    const markUncertainDelivery = () => {
+      const current = tasks.get(id);
+      if (options.monitor || current) uncertainWorkers.add(id);
+      if (!current || stopping || (options.operation && options.operation.epoch !== sessionEpoch)) return;
+      if (options.steer && current.state === 'running') {
+        // 未确认的 steer 不替换正在运行的轮次。保留 watcher，隔离发送前发起的显式 wait。
+        tasks.set(id, { ...current, finishedAt: undefined, acknowledgedAt: undefined, pendingRoleInFlight: false });
+        const notify = options.notify || (current === task && current.turnSeq === monitoredSteerTurn);
+        if (!watchers.has(id) && !options.operation?.closed && (notify || options.monitor)) {
+          startWatcher(id, options.heartbeatMs, notify);
+        }
+        return watchers.get(id);
+      }
+      cancelWatcher(id);
+      terminalReads.get(id)?.controller.abort();
+      terminalReads.delete(id);
+      const preservePending = pendingEvents.has(id) || current.unhandled;
+      tasks.set(id, {
+        ...current, state: 'idle', turnSeq: current.turnSeq + (preservePending ? 0 : 1),
+        sentText: message, startedAt: undefined, finishedAt: undefined, acknowledgedAt: undefined,
+        error: undefined, heartbeatCount: 0, pendingRoleInFlight: false,
+      });
+      updatePerchUi();
+    };
     try {
       const result = await runPerchCli(['send', id, '--stdin', '--json', ...(options.steer ? ['--steer'] : [])], {
         input: message,
@@ -996,9 +1058,10 @@ export default function (pi: ExtensionAPI) {
           timeoutMs: 5000,
         }).catch(() => undefined);
         checkOperation(options.operation);
-        let probeJson: { status?: string } | undefined;
-        try { probeJson = probe ? parseJson(probe.stdout) as { status?: string } | undefined : undefined; } catch {}
-        if (probeJson?.status === 'timeout') {
+        let probeJson: { id?: string; status?: string; reason?: string } | undefined;
+        try { probeJson = probe ? parseJson(probe.stdout) as typeof probeJson : undefined; } catch {}
+        if (probe?.code === 2 && probeJson?.status === 'timeout' && probeJson.reason !== 'monitor_not_ready'
+            && (probeJson.id === undefined || probeJson.id === id)) {
           const currentTask = tasks.get(id);
           if (options.steer === true && currentTask?.state === 'running') {
             if (options.name) currentTask.name = options.name;
@@ -1036,10 +1099,11 @@ export default function (pi: ExtensionAPI) {
             warning: 'Delivery confirmation timed out, but the worker is running; async watcher attached. Do not resend.',
           };
         }
-        if (options.monitor) uncertainWorkers.add(id);
+        const watcher = markUncertainDelivery();
         return {
           accepted: null,
-          notify: false,
+          ...(watcher ? { running: true } : {}),
+          notify: watcher?.notify === true,
           warning: `Delivery outcome is unknown; do not resend. ${cliErrorMessage(result, 'perch send failed')}`,
         };
       }
@@ -1049,9 +1113,11 @@ export default function (pi: ExtensionAPI) {
       }
       throw error;
     } catch (error) {
-      if (options.monitor && !(error instanceof Error && 'deliveryRejected' in error)) uncertainWorkers.add(id);
+      if (task && pendingRole && error instanceof Error && 'deliveryRejected' in error && error.deliveryRejected === true) task.pendingRolePrompt = pendingRole;
+      if (!(error instanceof Error && 'deliveryRejected' in error)) markUncertainDelivery();
       throw error;
     } finally {
+      if (task && pendingRole) task.pendingRoleInFlight = false;
       const remaining = (inFlightSends.get(id) ?? 1) - 1;
       if (remaining) inFlightSends.set(id, remaining);
       else inFlightSends.delete(id);
@@ -1071,13 +1137,11 @@ export default function (pi: ExtensionAPI) {
 
   async function waitForNewNativeSession(
     provider: string,
-    cwd: string,
     beforeIds: Set<string>,
     discoverMs: number,
     signal?: AbortSignal,
-    options?: { expectedResumeId?: string; allowTaskId?: string },
+    options: { pane?: PaneRef; launchId?: string; expectedResumeId?: string; allowTaskId?: string } = {},
   ): Promise<{ id: string; launchTokenOnly: boolean } | undefined> {
-    const targetCwd = canonicalDir(cwd);
     const deadline = Date.now() + discoverMs;
     const toDiscovered = (row: Record<string, unknown>) => ({
       id: row.id as string,
@@ -1086,25 +1150,14 @@ export default function (pi: ExtensionAPI) {
     });
     while (Date.now() < deadline) {
       if (signal?.aborted) throw Object.assign(new Error('Perch command aborted'), { name: 'AbortError' });
+      const pid = options.launchId ? undefined : await paneForegroundPid(options.pane);
       const rows = await listProviderSessions(provider, signal);
-      const candidates = rows.filter(row => {
-        const id = typeof row?.id === 'string' ? row.id : '';
-        return id && !beforeIds.has(id) && (!tasks.has(id) || id === options?.allowTaskId) && row.kind === 'session' && row.send === true;
+      const candidates = matchingNativeSessions(rows, {
+        provider, launchId: options.launchId, pid, expectedResumeId: options.expectedResumeId,
+        beforeIds, hasTask: (id: string) => tasks.has(id), allowTaskId: options.allowTaskId, resumeId: extractNativeResumeId,
       });
-      if (options?.expectedResumeId) {
-        const byResume = candidates.find(row => {
-          const id = typeof row.id === 'string' ? row.id : '';
-          return id === `${provider}:${options.expectedResumeId}` || extractNativeResumeId(provider, id) === options.expectedResumeId;
-        });
-        if (byResume && typeof byResume.id === 'string') return toDiscovered(byResume);
-      } else {
-        const exact = candidates.find(row => {
-          const rowCwd = typeof row.cwd === 'string' ? canonicalDir(row.cwd) : null;
-          return rowCwd && targetCwd && rowCwd === targetCwd;
-        });
-        if (exact && typeof exact.id === 'string') return toDiscovered(exact);
-        if (candidates.length === 1 && typeof candidates[0].id === 'string') return toDiscovered(candidates[0]);
-      }
+      if (candidates.length === 1) return toDiscovered(candidates[0]);
+      if (candidates.length > 1) throw new Error('Native session ownership is ambiguous; inspect the opened pane.');
       const remaining = deadline - Date.now();
       if (remaining <= 0) break;
       await delay(Math.min(250, remaining), undefined, { signal }).catch(() => {});
@@ -1334,6 +1387,17 @@ export default function (pi: ExtensionAPI) {
           let waitResult: { status?: string; error?: string; reason?: string } | undefined;
           try { waitResult = parseJson(result.stdout) as typeof waitResult; } catch {}
           if (waitResult?.status === 'timeout' && waitResult.reason === 'monitor_not_ready') {
+            // 未知投递仍占用并发名额。沿用同一轮次和通知设置，等监控恢复后确认终态。
+            const canRetry = () => {
+              const task = tasks.get(id);
+              return watchers.get(id)?.generation === generation && task?.turnSeq === expectedTurnSeq
+                && task.state === 'running' && uncertainWorkers.has(id) && !closingWorkers.has(id);
+            };
+            if (canRetry()) {
+              await delay(300, undefined, { signal: controller.signal }).catch(() => {});
+              if (stopping || controller.signal.aborted || epoch !== sessionEpoch) return;
+              if (canRetry()) continue;
+            }
             if (watchers.get(id)?.generation === generation) watchers.delete(id);
             clearInterval(entry.timer);
             const pending = tasks.get(id);
@@ -1434,6 +1498,7 @@ export default function (pi: ExtensionAPI) {
       id: task.id,
       name: task.name,
       role: task.role,
+      pendingRolePrompt: task.pendingRolePrompt ? { ...task.pendingRolePrompt, boardContext: undefined } : undefined,
       provider: inferredProvider,
       mode: inferredMode,
       ...(task.launchTokenOnly ? { launchTokenOnly: true } : {}),
@@ -1543,6 +1608,7 @@ export default function (pi: ExtensionAPI) {
       id: string;
       name?: string;
       role?: string;
+      pendingRolePrompt?: TrackedTask['pendingRolePrompt'];
       provider?: string;
       mode?: 'native' | 'managed';
       launchTokenOnly?: boolean;
@@ -1611,6 +1677,9 @@ export default function (pi: ExtensionAPI) {
           preMintedAgyToken = undefined;
         }
       }
+      if (provider === 'agy' && ref.pendingRolePrompt) {
+        agyMessage = buildWorkerPrompt(agyMessage, ref.pendingRolePrompt.config, ref.pendingRolePrompt.role);
+      }
       const agyInlinePrompt = provider === 'agy'
         ? `请阅读并严格执行该文件中的完整指令:${stageAgyNativePrompt(uid, agyMessage)}`
         : undefined;
@@ -1651,8 +1720,9 @@ export default function (pi: ExtensionAPI) {
           }
         }
         if (ref.model) nativeArgs.push('--model', ref.model);
+        const launchId = provider === 'omp' ? randomBytes(16).toString('hex') : undefined;
         const childEnv = provider === 'omp'
-          ? { ...process.env, PERCH_MANAGED_WORKER: '1' }
+          ? { ...process.env, PERCH_MANAGED_WORKER: '1', PERCH_LAUNCH_ID: launchId! }
           : process.env;
         checkOperation(options.operation);
         const startedResult = await runPerchCli(nativeArgs, { signal: options.signal, timeoutMs: 45000, env: childEnv });
@@ -1669,7 +1739,8 @@ export default function (pi: ExtensionAPI) {
 
         let discovered: { id: string; launchTokenOnly: boolean } | undefined;
         try {
-          discovered = await waitForNewNativeSession(provider, cwd, beforeIds, discoverMs, options.signal, {
+          discovered = await waitForNewNativeSession(provider, beforeIds, discoverMs, options.signal, {
+            pane: paneRef, launchId,
             expectedResumeId: resumeId,
             allowTaskId: ref.id,
           });
@@ -1716,6 +1787,7 @@ export default function (pi: ExtensionAPI) {
         ensureTask(discoveredId, {
           ...(effectiveName ? { name: effectiveName } : {}),
           ...(ref.role ? { role: ref.role } : {}),
+          ...(provider !== 'agy' && ref.pendingRolePrompt ? { pendingRolePrompt: ref.pendingRolePrompt } : {}),
           provider,
           mode: 'native',
           ...(discovered.launchTokenOnly ? { launchTokenOnly: true } : {}),
@@ -1802,6 +1874,7 @@ export default function (pi: ExtensionAPI) {
     if (!tasks.has(targetId)) ensureTask(targetId, {
       ...(effectiveName ? { name: effectiveName } : {}),
       ...(ref.role ? { role: ref.role } : {}),
+      ...(ref.pendingRolePrompt ? { pendingRolePrompt: ref.pendingRolePrompt } : {}),
       provider: resumed?.provider ?? provider,
       mode: 'managed',
       ...(ref.model ? { model: ref.model } : {}),
@@ -1858,23 +1931,25 @@ export default function (pi: ExtensionAPI) {
   ): Promise<{ id: string; closed: boolean; paneClosed?: boolean }> {
     const key = workerKey(id);
     if ([...closingWorkers].some(target => workerKey(target) === key)) throw new Error(`Worker ${id} is already closing.`);
+    if ([...uncertainCloses].some(target => workerKey(target) === key) && !closeObservations.get(key)?.retry) {
+      throw new Error(`Close outcome for ${id} is unknown; inspect new worker state before retrying.`);
+    }
     const pending = [...workerOperations].filter(op => workerKey(op.id ?? '') === key || workerKey(op.originId ?? '') === key);
     if (pending.some(op => op.originId && op.originId !== id)) throw new Error('Native worker identity changed; inspect the current handle before closing.');
     if (!tasks.has(id) && retiredWorkers.has(id) && !pending.length && !uncertainWorkers.has(id) && !uncertainCloses.has(id)) {
       return { id, closed: true };
     }
-    // 非强制关闭且无在途启动/恢复栅栏时检查实时运行状态，只要 liveStatus 仍为 running 即拒杀，防止误杀健康 worker。
-    if (!options?.force && !pending.length) {
-      const live = await readLiveWorkerInfo(id, tasks.get(id)?.provider, signal);
-      if (live?.status === 'running') {
-        throw new Error(`Worker ${id} is still running (liveStatus: running); inspect it with op=history or op=wait, or pass force=true to close it.`);
-      }
-    }
     const epoch = sessionEpoch;
     closingWorkers.add(id);
-    for (const operation of pending) operation.closed = true;
-    cancelWatcher(id);
+    let attempted = false;
     try {
+      // 先占位再查询，防止查询期间另一条关闭或发送路径越过屏障。
+      if (!options?.force && !pending.length) {
+        const live = await readLiveWorkerInfo(id, tasks.get(id)?.provider, signal);
+        if (live?.status === 'running') throw new Error(`Worker ${id} is still running (liveStatus: running); inspect it with op=history or op=wait, or pass force=true to close it.`);
+      }
+      for (const operation of pending) operation.closed = true;
+      cancelWatcher(id);
       // 1. 等待启动/恢复回执确定身份，以及已连接的 board 请求（如 submit）落库，禁止其继续发消息。
       await Promise.all(pending.map(operation => operation.done));
       await boardBridge.drain();
@@ -1883,11 +1958,13 @@ export default function (pi: ExtensionAPI) {
       const pane = pending.find(operation => operation.pane)?.pane ?? task?.pane;
       let paneClosed: boolean | undefined;
       if (pane) {
+        attempted = true;
         paneClosed = await closePaneRef(pane);
         if (!paneClosed) throw new Error(`Close outcome for ${id} is unknown; inspect the pane before retrying.`);
       } else {
-        const closeArgs = ['close', id, ...(options?.force ? ['--force'] : []), '--json'];
-        const result = await runPerchCli(closeArgs, { signal, timeoutMs: 15000 });
+        const args = managedCloseArgs(id, managedIdentities.get(id), options?.force === true, ownedSessions.has(id) || task?.mode === 'managed');
+        attempted = true;
+        const result = await runPerchCli(args, { signal, timeoutMs: 15000 });
         let receipt: { id?: string; closed?: boolean } | undefined;
         try { receipt = parseJson(result.stdout) as typeof receipt; } catch {}
         if (result.code !== 0 || receipt?.id !== id || receipt?.closed !== true) {
@@ -1908,6 +1985,8 @@ export default function (pi: ExtensionAPI) {
         tasks.delete(target);
         uncertainWorkers.delete(target);
         uncertainCloses.delete(target);
+        managedIdentities.delete(target);
+        closeObservations.delete(workerKey(target));
         removePaneFromStack(target);
         if (closedTask) retireTask(closedTask);
         if (closedTask?.boardRoot) {
@@ -1925,7 +2004,10 @@ export default function (pi: ExtensionAPI) {
       updatePerchUi();
       return { id, closed: true, ...(paneClosed !== undefined ? { paneClosed } : {}) };
     } catch (error) {
-      uncertainCloses.add(id);
+      if (attempted) {
+        uncertainCloses.add(id);
+        closeObservations.set(key, { generation: managedIdentities.get(id)?.generation, retry: false });
+      }
       throw error;
     } finally {
       closingWorkers.delete(id);
@@ -1944,9 +2026,41 @@ export default function (pi: ExtensionAPI) {
     if (toAdd.length) await anyPi.setActiveTools([...new Set([...active, ...toAdd])]);
   }
 
+  // 将直接启动的岗位绑定到首个顶层 TUI 会话；恢复时只读取该会话自己的最后一条记录。
   function activate(ctx: ExtensionContext) {
     current = ctx;
     identity = randomBytes(16).toString('hex');
+    if (ctx.mode !== 'tui' || isSubAgent(ctx) || isManagedWorker) { nativeRole = undefined; return; }
+    const sessionId = ctx.sessionManager.getSessionId();
+    if (blockedNativeRoleSession !== undefined && blockedNativeRoleSession === sessionId) { nativeRole = { sessionId, invalid: true }; return; }
+    const bootstrap = nativeRoleBootstrap;
+    nativeRoleBootstrap = undefined;
+    const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    if (bootstrap) {
+      const role = bootstrap.role ? loadPerchConfig({ cwd: ctx.cwd }).roles[bootstrap.role] : undefined;
+      if (!uuid.test(sessionId) || !/^[a-f0-9]{32}$/.test(bootstrap.launchId ?? '') || role?.provider !== 'omp' || typeof anyPi.appendEntry !== 'function') {
+        blockedNativeRoleSession = sessionId;
+        nativeRole = { sessionId, invalid: true };
+        return;
+      }
+      if (bootstrap.resume) {
+        try {
+          const branch = ctx.sessionManager.getBranch();
+          const marker = [...branch].reverse().find((entry: { type?: string; customType?: string; data?: { sessionId?: string } }) => entry.type === 'custom' && entry.customType === 'perch-native-role' && entry.data?.sessionId === sessionId) as { data?: { role?: string; state?: string } } | undefined;
+          const restored = pendingNativeRole(branch, sessionId);
+          if (!marker || marker.data?.role !== bootstrap.role || restored?.invalid || (marker.data?.state !== 'consumed' && !restored)) throw new Error('Native role history is unavailable');
+          nativeRole = restored;
+        } catch { blockedNativeRoleSession = sessionId; nativeRole = { sessionId, invalid: true }; }
+        return;
+      }
+      try {
+        anyPi.appendEntry('perch-native-role', { sessionId, launchId: bootstrap.launchId, role: bootstrap.role, state: 'pending' });
+        nativeRole = { sessionId, launchId: bootstrap.launchId, role: bootstrap.role };
+      } catch { blockedNativeRoleSession = sessionId; nativeRole = { sessionId, invalid: true }; }
+      return;
+    }
+    try { nativeRole = pendingNativeRole(ctx.sessionManager.getBranch(), sessionId); }
+    catch { nativeRole = { sessionId, invalid: true }; }
   }
   function pause() { current = undefined; identity = ''; }
   async function pauseAndDrain() {
@@ -2003,11 +2117,13 @@ export default function (pi: ExtensionAPI) {
       if (!id || !sent || sent.code !== 0) {
         const args = ['start', role.provider, '--cwd', ctx.cwd, '--json'];
         if (role.model) args.push('--model', role.model);
-        const started = await runPerchCli(args, { signal: controller.signal, timeoutMs: 45000 });
+        const started = await runPerchCli(args, { signal: controller.signal, timeoutMs: 45000, env: { ...process.env, PERCH_RETURN_IDENTITY: '1' } });
         if (started.code !== 0) throw new Error(cliErrorMessage(started, 'review session start failed'));
-        const parsed = parseJson(started.stdout) as { id?: string } | undefined;
+        const parsed = parseJson(started.stdout) as { id?: string; _identity?: { id?: string; generation?: string } } | undefined;
         if (!parsed?.id) throw new Error('review session start did not return an ID');
         id = parsed.id;
+        if (parsed._identity?.id === id && typeof parsed._identity.generation === 'string' && parsed._identity.generation) managedIdentities.set(id, { id, generation: parsed._identity.generation });
+        else managedIdentities.delete(id);
         roleReviewers.set(role.name, id);
         ownedSessions.add(id);
         sent = await send(id);
@@ -2395,14 +2511,27 @@ export default function (pi: ExtensionAPI) {
           : undefined;
         try {
         if (params.op === 'list') {
+          const observedUncertain = new Map([...uncertainCloses].map(id => [workerKey(id), closeObservations.get(workerKey(id))]));
           const args = ['list', '--json'];
           if (params.provider) {
             if (!PROVIDERS.has(params.provider)) throw new Error(`Unsupported provider: ${params.provider}`);
             args.push('--provider', params.provider);
           }
-          const result = await runPerchCli(args, { signal, timeoutMs: 15000 });
+          const result = await runPerchCli(args, { signal, timeoutMs: 15000, ...(observedUncertain.size ? { env: { ...process.env, PERCH_INCLUDE_IDENTITIES: '1' } } : {}) });
           if (result.code !== 0) throw new Error(cliErrorMessage(result, 'perch list failed'));
           const liveRows = (parseJson(result.stdout) ?? []) as Array<Record<string, unknown>>;
+          // 只消费关闭结果未知之后启动的显式查询，迟到的旧查询不能解锁重试。
+          for (const id of uncertainCloses) {
+            const key = workerKey(id);
+            if (!observedUncertain.has(key) || observedUncertain.get(key) !== closeObservations.get(key)) continue;
+            const row = liveRows.find(row => row?.id === id);
+            const previous = closeObservations.get(key);
+            const identity = row?._identity as { id?: unknown; generation?: unknown } | undefined;
+            const generation = identity?.id === id && typeof identity.generation === 'string' ? identity.generation : undefined;
+            const next = observeCloseState(previous, row?.status, row?.pid, generation);
+            if (next !== previous && next) closeObservations.set(key, next);
+          }
+          for (const row of liveRows) delete row._identity;
           const liveById = new Map(liveRows.filter(r => typeof r?.id === 'string').map(r => [r.id as string, r]));
           const now = Date.now();
           const showOwned = params.owned ?? perchModeEnabled;
@@ -2516,6 +2645,9 @@ export default function (pi: ExtensionAPI) {
               : config.native !== undefined
                 ? (ctx.mode === 'tui' ? config.native : false)
                 : defaultNative;
+          if (useNative && provider === 'agy' && roleCfg && params.prompt === undefined) {
+            throw new Error('Native AGY requires an initial prompt when starting with a role. Supply a prompt or use a managed session (native=false).');
+          }
 
           // Optional / automatic session board binding
           const boardRoot = safeSessionFile(ctx);
@@ -2640,8 +2772,9 @@ export default function (pi: ExtensionAPI) {
                 if (params.executable) nativeArgs.push('--executable', params.executable);
                 if (params.workspace) nativeArgs.push('--workspace', params.workspace);
                 if (params.tab) nativeArgs.push('--tab', params.tab);
+                const launchId = provider === 'omp' ? randomBytes(16).toString('hex') : undefined;
                 const childEnv = provider === 'omp'
-                  ? { ...process.env, PERCH_MANAGED_WORKER: '1' }
+                  ? { ...process.env, PERCH_MANAGED_WORKER: '1', PERCH_LAUNCH_ID: launchId! }
                   : process.env;
                 checkOperation(operation);
                 const startedResult = await runPerchCli(nativeArgs, { signal, timeoutMs: 45000, env: childEnv });
@@ -2660,7 +2793,7 @@ export default function (pi: ExtensionAPI) {
                 }
                 let discovered: { id: string; launchTokenOnly: boolean } | undefined;
                 try {
-                  discovered = await waitForNewNativeSession(provider, cwd, beforeIds, discoverMs, signal);
+                  discovered = await waitForNewNativeSession(provider, beforeIds, discoverMs, signal, { pane: paneRef, launchId });
                 } catch (error) {
                   if (agyInlineLaunchPrompt !== undefined && !stopping && epoch === sessionEpoch) retainUnidentifiedBoard(paneRef);
                   else await closePaneRef(paneRef);
@@ -2688,6 +2821,7 @@ export default function (pi: ExtensionAPI) {
                 ensureTask(discoveredId, {
                   ...(taskName ? { name: taskName } : {}),
                   ...(roleCfg ? { role: roleCfg.name } : {}),
+                  ...(roleCfg && params.prompt === undefined ? { pendingRolePrompt: { config, role: roleCfg, boardContext: boardContextPrompt, boardRole: params.boardRole ?? 'execute' } } : {}),
                   provider,
                   mode: 'native',
                   ...(discovered.launchTokenOnly ? { launchTokenOnly: true } : {}),
@@ -2727,7 +2861,6 @@ export default function (pi: ExtensionAPI) {
                     mode: 'native',
                     pane: started.pane,
                     ...(taskName ? { name: taskName } : {}),
-                    ...(roleCfg ? { role: roleCfg.name } : {}),
                   });
                 }
                 if (promptAlreadyDelivered) {
@@ -2788,18 +2921,28 @@ export default function (pi: ExtensionAPI) {
             }
             if (params.workspace) args.push('--workspace', params.workspace);
             if (params.tab) args.push('--tab', params.tab);
-            const startedResult = await runPerchCli(args, { signal, timeoutMs: 45000 });
+            const startedResult = await runPerchCli(args, { signal, timeoutMs: 45000, env: { ...process.env, PERCH_RETURN_IDENTITY: '1' } });
             if (startedResult.code !== 0) throw new Error(cliErrorMessage(startedResult, 'perch start failed'));
-            const started = parseJson(startedResult.stdout) as { id?: string; provider?: string; pane?: unknown; thinkingLevel?: string };
+            const started = parseJson(startedResult.stdout) as { id?: string; provider?: string; pane?: unknown; thinkingLevel?: string; _identity?: { id?: string; generation?: string } };
             if (!started?.id) throw new Error('perch start did not return a session ID');
+            const { _identity, ...publicStarted } = started;
+            const managedIdentity = _identity?.id === started.id && typeof _identity.generation === 'string' && _identity.generation ? { id: started.id, generation: _identity.generation } : undefined;
+            if (managedIdentity) managedIdentities.set(started.id, managedIdentity);
+            else managedIdentities.delete(started.id);
             if (operation) operation.id = started.id;
             if (stopping || epoch !== sessionEpoch) {
               // 迟到启动也必须保留未确认关闭的名额，避免新主控再次超配。
               uncertainCloses.add(started.id);
+              closeObservations.set(workerKey(started.id), { generation: managedIdentity?.generation, retry: false });
               try {
-                const cleanup = await runPerchCli(['close', started.id, '--force', '--json'], { timeoutMs: 3000 });
+                const closeArgs = managedCloseArgs(started.id, managedIdentity, true, true);
+                const cleanup = await runPerchCli(closeArgs, { timeoutMs: 3000 });
                 const receipt = parseJson(cleanup.stdout) as { id?: string; closed?: boolean } | undefined;
-                if (cleanup.code === 0 && receipt?.id === started.id && receipt.closed === true) uncertainCloses.delete(started.id);
+                if (cleanup.code === 0 && receipt?.id === started.id && receipt.closed === true) {
+                  uncertainCloses.delete(started.id);
+                  managedIdentities.delete(started.id);
+                  closeObservations.delete(workerKey(started.id));
+                }
               } catch {}
               checkOperation(operation);
             }
@@ -2811,6 +2954,7 @@ export default function (pi: ExtensionAPI) {
             ensureTask(started.id, {
               ...(taskName ? { name: taskName } : {}),
               ...(roleCfg ? { role: roleCfg.name } : {}),
+              ...(roleCfg && params.prompt === undefined ? { pendingRolePrompt: { config, role: roleCfg, boardContext: boardContextPrompt, boardRole: params.boardRole ?? 'execute' } } : {}),
               provider,
               mode: 'managed',
               historyStartsEmpty: true,
@@ -2836,7 +2980,7 @@ export default function (pi: ExtensionAPI) {
                 throw new Error(`Session ${started.id} started, but initial send failed: ${error instanceof Error ? error.message : String(error)}`);
               });
               return emit({
-                ...started,
+                ...publicStarted,
                 ...(taskName ? { name: taskName } : {}),
                 ...(roleCfg ? { role: roleCfg.name } : {}),
                 ...managedModelMeta,
@@ -2845,7 +2989,7 @@ export default function (pi: ExtensionAPI) {
               });
             }
             return emit({
-              ...started,
+              ...publicStarted,
               ...(taskName ? { name: taskName } : {}),
               ...(roleCfg ? { role: roleCfg.name } : {}),
               ...managedModelMeta,
@@ -2858,6 +3002,7 @@ export default function (pi: ExtensionAPI) {
         }
         const rawTarget = params.id ?? params.name;
         if (!rawTarget) throw new Error(`perch ${params.op} requires id or name`);
+        if (/[?*]/.test(rawTarget)) throw new Error('Worker ID or name must be complete.');
         const resolved = resolveWorkerTarget(rawTarget);
         const targetId = resolved.id;
 
@@ -2906,18 +3051,30 @@ export default function (pi: ExtensionAPI) {
               store.rebindWorker(targetId, targetId, name);
             });
             boardBridge.rebind(targetId, targetId, rebindRequest.item, rebindRequest.role);
-            ensureTask(targetId, { boardItem: rebindRequest.item, boardRoot: rebindRequest.boardRoot });
+            if (resolved.task?.pendingRolePrompt) resolved.task.pendingRolePrompt.boardContext = undefined;
             reboundBoardItem = rebindRequest.item;
             const refreshed = await refreshBoardAccessForWorker(rebindRequest.boardRoot, targetId, rebindRequest.item, rebindRequest.role, true);
-            if (refreshed) message = `${refreshed}\n\n${rawMessage}`;
+            if (!refreshed && resolved.task?.pendingRolePrompt) throw new Error('Cannot refresh board access for the reassigned worker.');
+            ensureTask(targetId, { boardItem: rebindRequest.item, boardRoot: rebindRequest.boardRoot });
+            if (refreshed && resolved.task?.pendingRolePrompt) {
+              resolved.task.pendingRolePrompt.boardContext = refreshed;
+              resolved.task.pendingRolePrompt.boardRole = rebindRequest.role;
+            } else if (refreshed) message = `${refreshed}\n\n${rawMessage}`;
           } else if (sendBoardRoot && resolved.task) {
             const liveBinding = withBoard(sendBoardRoot, store => store.bindingForWorker(targetId), false);
-            if (liveBinding && liveBinding.item !== resolved.task.boardItem) {
+            if (liveBinding && (liveBinding.item !== resolved.task.boardItem || (resolved.task.pendingRolePrompt?.boardRole && liveBinding.role !== resolved.task.pendingRolePrompt.boardRole))) {
               boardBridge.rebind(targetId, targetId, liveBinding.item, liveBinding.role);
-              ensureTask(targetId, { boardItem: liveBinding.item, boardRoot: sendBoardRoot });
+              if (resolved.task.pendingRolePrompt) resolved.task.pendingRolePrompt.boardContext = undefined;
               reboundBoardItem = liveBinding.item;
               const refreshed = await refreshBoardAccessForWorker(sendBoardRoot, targetId, liveBinding.item, liveBinding.role, true);
-              if (refreshed) message = `${refreshed}\n\n${rawMessage}`;
+              if (!refreshed && resolved.task.pendingRolePrompt) throw new Error('Cannot refresh board access for the reassigned worker.');
+              ensureTask(targetId, { boardItem: liveBinding.item, boardRoot: sendBoardRoot });
+              if (refreshed && resolved.task.pendingRolePrompt) {
+                resolved.task.pendingRolePrompt.boardContext = refreshed;
+                resolved.task.pendingRolePrompt.boardRole = liveBinding.role;
+              } else if (refreshed) message = `${refreshed}\n\n${rawMessage}`;
+            } else if (!liveBinding && resolved.task.pendingRolePrompt) {
+              resolved.task.pendingRolePrompt.boardContext = undefined;
             }
           }
           try {
@@ -3091,6 +3248,7 @@ export default function (pi: ExtensionAPI) {
             if (!tasks.has(resumed.id)) ensureTask(resumed.id, {
               ...(ref?.name ? { name: ref.name } : {}),
               ...(ref?.role ? { role: ref.role } : {}),
+              ...(ref?.pendingRolePrompt ? { pendingRolePrompt: ref.pendingRolePrompt } : {}),
               provider: resumed.provider ?? resumed.id.split(':', 1)[0],
               mode: 'managed',
               ...(ref?.model ? { model: ref.model } : {}),
@@ -3606,6 +3764,7 @@ export default function (pi: ExtensionAPI) {
               const status = sessionStatus(ctx);
               socket.end(JSON.stringify({
                 ok: true, id, pid: process.pid, mode: ctx.mode, cwd: ctx.cwd, sessionId, title, status, waitIdle: true,
+                ...(isManagedWorker && /^[a-f0-9]{32}$/.test(process.env.PERCH_LAUNCH_ID ?? '') ? { launchId: process.env.PERCH_LAUNCH_ID } : {}),
                 ...(thinkingLevel ? { thinkingLevel } : {}),
                 ...(model ? { model } : {}),
               }) + '\n');
@@ -3614,16 +3773,44 @@ export default function (pi: ExtensionAPI) {
             if (!('id' in req) || req.id !== id) throw new Error('Session identity changed');
             if (req.op === 'send') {
               if (!('text' in req) || typeof req.text !== 'string' || !req.text || Buffer.byteLength(req.text) > 512 * 1024) throw new Error('Invalid message');
+              const roleState = nativeRole?.sessionId === sessionId ? nativeRole : undefined;
+              if (roleState?.invalid || roleState?.inFlight) throw new Error('Native role prompt is unavailable or being delivered');
+              let text = req.text;
+              if (roleState) {
+                const config = loadPerchConfig({ cwd: ctx.cwd });
+                const role = roleState.role ? config.roles[roleState.role] : undefined;
+                if (!role || role.provider !== 'omp' || typeof anyPi.appendEntry !== 'function') throw new Error('Native role configuration is unavailable');
+                text = buildWorkerPrompt(text, config, role);
+                if (Buffer.byteLength(text) > 512 * 1024) throw new Error('Message exceeds 512 KiB after role instructions');
+                anyPi.appendEntry('perch-native-role', { sessionId, launchId: roleState.launchId, role: roleState.role, state: 'consumed' });
+                roleState.inFlight = true;
+              }
               sendSeq += 1;
               pendingSendUntil = Date.now() + SEND_BUSY_GRACE_MS;
-              const admission = pi.sendUserMessage(req.text, { deliverAs: 'steer' });
-              admissions.add(admission);
-              try { await admission; }
-              catch (error) {
+              let admission: Promise<void> | undefined;
+              try {
+                admission = pi.sendUserMessage(text, { deliverAs: 'steer' });
+                admissions.add(admission);
+                await admission;
+                if (roleState && nativeRole === roleState) nativeRole = undefined;
+              } catch (error) {
                 agentEndSeq = sendSeq;
                 pendingSendUntil = 0;
+                if (roleState) {
+                  if (error && typeof error === 'object' && 'deliveryUnknown' in error && error.deliveryUnknown === false && current === ctx) {
+                    try { anyPi.appendEntry?.('perch-native-role', { sessionId, launchId: roleState.launchId, role: roleState.role, state: 'pending' }); }
+                    catch { blockedNativeRoleSession = sessionId; roleState.invalid = true; }
+                  } else {
+                    if (nativeRole === roleState) nativeRole = undefined;
+                    socket.end(JSON.stringify({ ok: false, error: 'OMP delivery outcome is unknown', deliveryUnknown: true }) + '\n');
+                    return;
+                  }
+                }
                 throw error;
-              } finally { admissions.delete(admission); }
+              } finally {
+                if (admission) admissions.delete(admission);
+                if (roleState) roleState.inFlight = false;
+              }
               socket.end(JSON.stringify({ ok: true }) + '\n');
               return;
             }
@@ -3720,12 +3907,25 @@ export default function (pi: ExtensionAPI) {
     closeWeb();
     unsubscribeRegistry?.();
     unsubscribeRegistry = undefined;
-    for (const root of ownedBoardRoots) recoverBoard(root, 'Director session shut down.', 'all', ctx);
-    ownedBoardRoots.clear();
 
     // 等待在途启动/恢复处理迟到回执及清理，再关闭仍归属本扩展的资源。
     await Promise.allSettled([...workerOperations].map(operation => operation.done));
-    const toClose = [...ownedSessions];
+    await boardBridge.drain();
+    const toClose = [...ownedSessions].filter(id => ![...uncertainCloses, ...closingWorkers].some(target => workerKey(target) === workerKey(id)));
+    const confirmedClosed = new Set<string>();
+    await Promise.all(toClose.map(async id => {
+      try {
+        const args = managedCloseArgs(id, managedIdentities.get(id), true, true);
+        const result = await runPerchCli(args, { timeoutMs: 3000 });
+        const receipt = parseJson(result.stdout) as { id?: string; closed?: boolean } | undefined;
+        if (result.code === 0 && receipt?.id === id && receipt.closed === true) confirmedClosed.add(workerKey(id));
+      } catch { /* 未确认关闭不能释放看板绑定。 */ }
+    }));
+    await boardBridge.drain();
+    const preserveWorkers = [...new Set([...tasks.keys(), ...ownedSessions, ...uncertainWorkers, ...uncertainCloses, ...closingWorkers])]
+      .filter(id => !confirmedClosed.has(workerKey(id)));
+    for (const root of ownedBoardRoots) recoverBoard(root, 'Director session shut down.', 'all', ctx, preserveWorkers);
+    ownedBoardRoots.clear();
     ownedSessions.clear();
     roleReviewers.clear();
     reviewsInFlight.clear();
@@ -3734,9 +3934,6 @@ export default function (pi: ExtensionAPI) {
     retiredWorkers.clear();
     warnedPromptMessages.clear();
     rightPaneStack.length = 0;
-    if (toClose.length) {
-      await Promise.allSettled(toClose.map(id => runPerchCli(['close', id, '--force', '--json'], { timeoutMs: 3000 }).catch(() => {})));
-    }
     boardBridge.close();
     unidentifiedBoardGrants.clear();
     server?.close();

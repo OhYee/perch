@@ -10,6 +10,8 @@ import { clientVersion } from '../portable-runtime.mjs';
 import { bridgeHandoff } from './launch.mjs';
 import { privateStartupGroup, startupChildAvailable } from './processes.mjs';
 
+let pendingRolePrefix = process.env.PERCH_PENDING_ROLE_PREFIX;
+delete process.env.PERCH_PENDING_ROLE_PREFIX;
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const generation = randomUUID();
 const startupGroupOwned = privateStartupGroup();
@@ -398,10 +400,13 @@ async function handleClient(message) {
   }
   const previousFailure = followUpFailure;
   followUpFailure = null;
+  const rolePrefix = pendingRolePrefix;
+  pendingRolePrefix = undefined;
   try {
-    const turn = await startTurn(text);
+    const turn = await startTurn(rolePrefix ? `${rolePrefix}\n\n${text}` : text);
     return { turnId: turn.id };
   } catch (error) {
+    if (rolePrefix && error.code === 'CODEX_RPC_REJECTED') pendingRolePrefix = rolePrefix;
     if (error.attempt) error.attempt.discarded = followUpQueue.length > 0;
     if (followUpQueue.length > 0) {
       followUpQueue.length = 0;

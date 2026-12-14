@@ -224,6 +224,26 @@ test('archive transitions done and cancelled items to archived without polluting
   assert.throws(() => store.apply(main, { op: 'cancel', item: itemDone.id, text: 'x' }), /already closed/);
 });
 
+test('nine unfinished items cannot be archived and remain available for normal work', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'perch-nine-archive-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new BoardStore(join(dir, 'board.sqlite'));
+  t.after(() => store.close());
+  const main = { kind: 'main', id: 'main' };
+  const ids = [];
+  for (let i = 0; i < 9; i++) {
+    const title = `unfinished-${i}`;
+    const item = store.apply(main, { op: 'create', title, criteria: 'complete' }).items.find(row => row.title === title);
+    ids.push(item.id);
+    assert.throws(() => store.apply(main, { op: 'archive', item: item.id }), /only done or cancelled/);
+  }
+  for (const id of ids) {
+    store.apply(main, { op: 'cancel', item: id, text: 'no longer needed' });
+    store.apply(main, { op: 'archive', item: id });
+  }
+  assert.ok(store.snapshot().items.filter(item => ids.includes(item.id)).every(item => item.state === 'archived'));
+});
+
 test('receipt resolves normalized worker identity aliases without crashing and records non-stale notices', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'perch-board-receipt-alias-'));
   t.after(() => rm(dir, { recursive: true, force: true }));

@@ -41,7 +41,7 @@ export function request(id, payload, timeout = 65000) {
     let data = '';
     let settled = false;
     let sent = false;
-    const failure = (message, unknown = sent && operation === 'send') => {
+    const failure = (message, unknown = sent && (operation === 'send' || operation === 'close')) => {
       const error = new Error(message);
       if (unknown) error.deliveryUnknown = true;
       return error;
@@ -229,7 +229,8 @@ export async function waitIdle(session, timeoutMs) {
 
 export async function close(session) {
   if (!session?._managed || !session.close || !session.id?.startsWith('claude:')) throw new Error('Claude session does not support closing');
-  await sessionRequest(session, { op: 'close' });
+  const result = await sessionRequest(session, { op: 'close' });
+  if (result?.closed !== true) throw Object.assign(new Error('Claude close outcome is unknown'), { deliveryUnknown: true });
 }
 
 export async function history(session, limit) {

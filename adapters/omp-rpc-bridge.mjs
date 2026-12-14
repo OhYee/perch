@@ -19,6 +19,8 @@ const resuming = startupArgs[0] === '--resume';
 const savedPath = resuming ? startupArgs[1] : undefined;
 const savedId = resuming ? startupArgs.pop() : undefined;
 let child, server, socketPath, identity, sessionId, sessionFile;
+let pendingRolePrefix = process.env.PERCH_PENDING_ROLE_PREFIX;
+delete process.env.PERCH_PENDING_ROLE_PREFIX;
 let ready = false, stopped = false, invalid = false, active = null, latest = null;
 let startupGroupOwned = false, startupFailed = false, serverBound = false, serverListening = false, serverClosed = false;
 let chunked = null;
@@ -298,6 +300,7 @@ async function handleRequest(req, socket) {
   if (req.op === 'send') {
     if (typeof req.text !== 'string' || !req.text || Buffer.byteLength(req.text) > 512 * 1024) throw new Error('Invalid message');
     if (req.steer !== undefined && typeof req.steer !== 'boolean') throw new Error('Invalid steer option');
+    if (req.steer === true && pendingRolePrefix) throw new Error('The first role prompt cannot be steered.');
     if (req.steer === true) {
       const state = await checkedState();
       // 首轮尚未获准入回执时不可纠偏，避免消息先于首轮送达或重复投递。
@@ -310,6 +313,8 @@ async function handleRequest(req, socket) {
     if (active) throw new Error('OMP session is busy');
     const turn = { id: randomUUID(), admitted: false, yielded: false, finalizing: false, done: false, result: null };
     active = turn;
+    const rolePrefix = pendingRolePrefix;
+    pendingRolePrefix = undefined;
     try {
       const state = await checkedState();
       if (state.isSettled !== true) {
@@ -320,10 +325,11 @@ async function handleRequest(req, socket) {
         }
         throw new Error('OMP session is busy');
       }
-      await rpc('prompt', { message: req.text }, turn.id);
+      await rpc('prompt', { message: rolePrefix ? `${rolePrefix}\n\n${req.text}` : req.text }, turn.id);
       return { turnId: turn.id };
     } catch (error) {
       if (!turn.admitted && !error.deliveryUnknown) {
+        if (rolePrefix) pendingRolePrefix = rolePrefix;
         if (active === turn) active = null;
       }
       throw error;
