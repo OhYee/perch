@@ -15,7 +15,7 @@ async function until(check, label) {
 }
 async function alive(pid) {
   try { const raw = await readFile(`/proc/${pid}/stat`, 'utf8'); return raw.slice(raw.lastIndexOf(')') + 2, raw.lastIndexOf(')') + 3) !== 'Z'; }
-  catch (error) { if (error.code === 'ENOENT') return false; throw error; }
+  catch (error) { if (error.code === 'ENOENT' || error.code === 'ESRCH') return false; throw error; }
 }
 test('AGY refuses a startup proposal after its provider exits', async () => {
   const home = await mkdtemp(join(tmpdir(), 'perch-agy-handoff-'));
