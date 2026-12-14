@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -763,19 +764,52 @@ test('query guardian survives TERM until an inherited-pipe descendant is killed'
 test('query cancellation preserves the TERM grace period before forced group kill', { timeout: 5000, skip: process.platform !== 'linux' }, async t => {
   const { root, env } = await fixture(t);
   const fake = join(root, 'grace.cjs');
-  await writeFile(fake, `const { spawn }=require('node:child_process'); const fs=require('node:fs'); const c=spawn(process.execPath,['-e',"process.on('SIGTERM',()=>{});setInterval(()=>{},1000)"],{stdio:'ignore'}); fs.writeFileSync(process.env.HOME+'/grace.json',JSON.stringify({child:c.pid})); setInterval(()=>{},1000);`);
+  const descendant = `
+    const { renameSync, writeFileSync } = require('node:fs');
+    const marker = process.env.HOME + '/grace.json';
+    process.on('SIGTERM', () => {});
+    writeFileSync(marker + '.tmp', JSON.stringify(process.pid));
+    renameSync(marker + '.tmp', marker);
+    setInterval(() => {}, 1000);
+  `;
+  await writeFile(fake, `
+    const { spawn } = require('node:child_process');
+    spawn(process.execPath, ['-e', ${JSON.stringify(descendant)}], { stdio: 'ignore' });
+    setInterval(() => {}, 1000);
+  `);
   const { createMcpRuntime, runPerchCli } = await import('../mcp.mjs');
   const rt = createMcpRuntime({ cwd: root, env, runCli: (args, opts) => runPerchCli(args, { ...opts, invocation: [process.execPath, fake] }) });
   let childPid;
   t.after(() => { rt.shutdown(); if (childPid) { try { process.kill(childPid, 'SIGKILL'); } catch {} } });
   const query = rt.handleMessage(call(1, 'perch_history', { id: 'worker' }));
-  childPid = (await waitForPidFile(join(root, 'grace.json'))).child;
-  await new Promise(resolve => setTimeout(resolve, 100));
+  childPid = await waitForPidFile(join(root, 'grace.json'));
+  const groupSignals = [];
+  let aliveDuringGrace = false;
+  const kill = process.kill;
+  t.mock.method(process, 'kill', (pid, signal) => {
+    if (pid < 0) {
+      groupSignals.push({ pid, signal, at: performance.now() });
+      if (signal === 'SIGKILL') {
+        // 在发送强制信号前采样，避免 CI 调度推迟宽限期内的存活检查。
+        try {
+          aliveDuringGrace = !/^\d+\s+\(.*\)\s+Z\s/.test(readFileSync(`/proc/${childPid}/stat`, 'utf8'));
+        } catch (error) { if (error.code !== 'ENOENT') throw error; }
+      }
+    }
+    return kill.call(process, pid, signal);
+  });
   await rt.handleMessage({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 1 } });
-  await new Promise(resolve => setTimeout(resolve, 100));
-  const aliveDuringGrace = await processRunning(childPid);
-  await query;
+  assert.equal(await query, null);
+  assert.deepEqual(groupSignals.map(({ signal }) => signal), ['SIGTERM', 'SIGKILL']);
+  const [term, forced] = groupSignals;
+  assert.equal(forced.pid, term.pid);
+  assert.ok(forced.at - term.at >= 990, 'group SIGKILL must allow the one-second TERM grace period');
   assert.equal(aliveDuringGrace, true);
+  // 查询完成只等组长关闭，后代进程退出由内核独立调度。
+  const deadline = performance.now() + 1000;
+  while (await processRunning(childPid) && performance.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
   assert.equal(await processRunning(childPid), false);
 });
 
