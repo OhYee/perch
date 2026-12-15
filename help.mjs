@@ -177,6 +177,7 @@ Native AGY --resume with --role and no initial prompt opens the pane, but Perch
 send is refused when the prior role state cannot be verified.
 With --native, --prompt text cannot be combined with a positional prompt.
 JSON output includes role when --role was used.
+--skill name (repeatable or comma-separated) inlines each skill's SKILL.md into the first prompt (merged with role defaultSkills) and reports injectedSkills in --json.
 --model selects a model. --executable is only for Claude and is required for
 Claude: provide the absolute path to a trusted native Claude executable.
 OMP (managed and native): --model MODEL[:LEVEL]. Omit :LEVEL to use OMP's default.
@@ -238,6 +239,7 @@ Perch 扩展和可信 hook，AGY 未完成握手时拒绝发送。原生 Codex �
 绑定后续消息，请提供初始提示词或使用托管会话。--prompt text 不能与位置提示词同时使用。
 原生 AGY 使用 --resume 和 --role 且无初始提示词时仍打开窗格；岗位状态无法确认时拒绝 Perch 发送。
 使用 --role 时 JSON 输出包含 role 字段。
+--skill name（可多次传入或逗号分隔）会将对应技能的 SKILL.md 内联注入首轮提示词（与角色 defaultSkills 合并去重），并在 --json 回执中返回 injectedSkills。
 --model 指定模型。--executable 仅用于 Claude，启动 Claude 时必填，
 须提供可信的原生 Claude 可执行文件的绝对路径。
 OMP 托管和原生启动均支持 --model 模型名[:思考等级]。省略后缀时使用 OMP 默认等级。

@@ -14,7 +14,7 @@ import { overview, commandHelp, sessionStatus } from './help.mjs';
 import { followConversation } from './view.mjs';
 import { sendTerminalInput, supportedTerminalKeys } from './terminal-input.mjs';
 import { cliInvocation, embeddedAgySkill, embeddedOmpExtension, getVersion, repository, kind, entry } from './portable-runtime.mjs';
-import { buildWorkerPrompt, loadPerchConfig, renderPerchSystemPromptWithWarnings } from './perch-config.mjs';
+import { buildWorkerPrompt, loadPerchConfig, renderPerchSystemPromptWithWarnings, resolveWorkerSkills, skillReceiptMeta } from './perch-config.mjs';
 import { parseAgyModel } from './adapters/agy-model.mjs';
 
 const providers = ['omp', 'codex', 'claude', 'agy'];
@@ -93,6 +93,19 @@ async function adapter(name) {
   if (name === 'codex') return import('./adapters/codex.mjs');
   if (name === 'agy') return import('./adapters/agy.mjs');
   return import('./adapters/claude.mjs');
+}
+
+function parseSkillFlags(rawValues) {
+  if (!rawValues?.length) return undefined;
+  const skills = [];
+  for (const raw of rawValues) {
+    for (const part of raw.split(',')) {
+      const trimmed = part.trim();
+      if (!trimmed) throw Error(tr(`Invalid --skill value: ${quote(raw)}`, `--skill 参数值无效：${quote(raw)}`));
+      skills.push(trimmed);
+    }
+  }
+  return skills;
 }
 
 function validatePaneOptions(values) {
@@ -507,7 +520,7 @@ async function run([command, ...args]) {
   else if (command === 'history') Object.assign(options, { limit: opt('string'), all: opt() });
   else if (command === 'send') Object.assign(options, { stdin: opt(), steer: opt() });
   else if (command === 'input') Object.assign(options, { key: opt('string'), enter: opt() });
-  else if (command === 'start') Object.assign(options, { role: opt('string'), prompt: opt('string'), cwd: opt('string'), model: opt('string'), resume: opt('string'), executable: opt('string'), native: opt(), pane: opt('string'), split: opt('string'), target: opt('string'), workspace: opt('string'), tab: opt('string') });
+  else if (command === 'start') Object.assign(options, { role: opt('string'), skill: { type: 'string', multiple: true }, prompt: opt('string'), cwd: opt('string'), model: opt('string'), resume: opt('string'), executable: opt('string'), native: opt(), pane: opt('string'), split: opt('string'), target: opt('string'), workspace: opt('string'), tab: opt('string') });
   else if (command === 'wait') options.timeout = opt('string');
   else if (command === 'debate') Object.assign(options, { topic: opt('string'), mode: opt('string'), participants: opt('string'), 'max-rounds': opt('string'), 'no-evidence': opt(), actor: opt('string'), claim: opt('string'), claims: opt('string'), dispute: opt('string'), stance: opt('string'), summary: opt('string'), evidence: opt('string'), viewer: opt('string'), stdin: opt() });
   else if (command === 'board') Object.assign(options, { socket: opt('string'), token: opt('string'), item: opt('string'), text: opt('string'), stdin: opt(), handoff: opt(), title: opt('string'), decision: opt('string'), revision: opt('string'), target: opt('string'), items: opt('string') });
@@ -734,6 +747,7 @@ async function run([command, ...args]) {
   let [id, argument] = positionals;
   if (command === 'start') {
     if (positionals.length > (values.native ? 2 : 1)) throw Error(help);
+    const explicitSkills = parseSkillFlags(values.skill);
     const providerArgs = boundary === -1 ? [] : args.slice(boundary + 1);
     let cwd;
     let roleCfg;
@@ -776,6 +790,18 @@ async function run([command, ...args]) {
       cwd = await realpath(values.cwd ?? process.cwd());
       if (!(await stat(cwd)).isDirectory()) throw Error(tr('--cwd must be a directory', '--cwd 必须是目录'));
     }
+    if (values.native && argument === undefined && process.env.PERCH_PARENT_WRAPPED !== '1' && explicitSkills?.length) {
+      throw Error(tr(
+        '--skill with --native requires an initial prompt; supply a prompt or use a managed session.',
+        '原生模式无初始提示词启动不支持显式 --skill；请提供初始提示词或改用托管模式。',
+      ));
+    }
+    let resolvedSkills;
+    if (heldIdentity === undefined && (roleCfg || explicitSkills?.length)) {
+      roleConfig ??= loadPerchConfig({ cwd });
+      resolvedSkills = resolveWorkerSkills({ config: roleConfig, roleCfg, skills: explicitSkills });
+    }
+    const skillMeta = skillReceiptMeta(resolvedSkills);
     if (values.native) {
       if (values.pane === undefined) throw Error(tr('--native requires --pane right, tern, tmux, or herdr', '--native 需要 --pane right、tern、tmux 或 herdr'));
       if (values.model !== undefined && (!values.model.trim() || values.model.startsWith('-') || /[\x00-\x1f\x7f-\x9f]/u.test(values.model))) {
@@ -795,7 +821,9 @@ async function run([command, ...args]) {
       }
       let executable = await resolveExecutable(values.executable ?? id);
       if (id === 'claude') executable = await api.validateNativeExecutable(executable);
-      const nativePrompt = argument !== undefined && roleCfg ? buildWorkerPrompt(argument, roleConfig, roleCfg) : argument;
+      const nativePrompt = argument !== undefined && (roleCfg || resolvedSkills?.items.length)
+        ? buildWorkerPrompt(argument, roleConfig, roleCfg, undefined, { resolvedSkills })
+        : argument;
       const directRole = roleCfg && argument === undefined && process.env.PERCH_PARENT_WRAPPED !== '1';
       if (directRole && values.resume && id === 'agy') console.error(tr('AGY resumed role state cannot be verified; Perch send requires an initial prompt or a managed session.', '无法确认 AGY 恢复会话的岗位状态；使用 Perch 发送需提供初始提示词或使用托管会话。'));
       const roleBootstrap = directRole && ['omp', 'agy'].includes(id) ? { id: id === 'agy' ? randomUUID() : randomBytes(16).toString('hex'), role: roleCfg.name, resume: Boolean(values.resume) } : undefined;
@@ -808,11 +836,16 @@ async function run([command, ...args]) {
         const token = await recordPaneLaunch(pane, roleBootstrap);
         if (roleBootstrap && !token) throw Error('AGY role launch receipt is unavailable; the opened pane was preserved for inspection.');
       }
-      return values.json ? json({ provider: id, ...(roleCfg ? { role: roleCfg.name } : {}), mode: 'native', pane }) : console.log(`${tr('Native pane created', '已创建原生窗格')}: ${quote(pane.backend)} ${quote(pane.id)}`);
+      // 仅当技能已实际内联到启动提示词，或已可靠绑定到角色原生 bootstrap（非 AGY 无法验证的 resume）时，才报告 injectedSkills。
+      const nativeSkillsApplied = argument !== undefined || (Boolean(roleBootstrap) && !(values.resume && id === 'agy'));
+      const nativeSkillMeta = nativeSkillsApplied ? skillMeta : {};
+      return values.json ? json({ provider: id, ...(roleCfg ? { role: roleCfg.name } : {}), ...nativeSkillMeta, mode: 'native', pane }) : console.log(`${tr('Native pane created', '已创建原生窗格')}: ${quote(pane.backend)} ${quote(pane.id)}`);
     }
     const previousRolePrefix = process.env.PERCH_PENDING_ROLE_PREFIX;
     delete process.env.PERCH_PENDING_ROLE_PREFIX;
-    if (heldIdentity === undefined && roleCfg) process.env.PERCH_PENDING_ROLE_PREFIX = buildWorkerPrompt('', roleConfig, roleCfg).trim();
+    if (heldIdentity === undefined && (roleCfg || resolvedSkills?.items.length)) {
+      process.env.PERCH_PENDING_ROLE_PREFIX = buildWorkerPrompt('', roleConfig, roleCfg, undefined, { resolvedSkills }).trim();
+    }
     let session;
     try { session = await api.start({ cwd, model: values.model, executable: values.executable, providerArgs }); }
     finally {
@@ -822,13 +855,13 @@ async function run([command, ...args]) {
     const thinking = typeof session.thinkingLevel === 'string' && session.thinkingLevel ? { thinkingLevel: session.thinkingLevel } : {};
     if (heldIdentity === null) return json({ id: session.id, provider: id, ...(roleCfg ? { role: roleCfg.name } : {}), ...thinking, _identity: managedIdentity(session) });
     const privateIdentity = process.env.PERCH_RETURN_IDENTITY === '1' && values.json ? optionalManagedIdentity(session) : undefined;
-    if (values.pane === undefined) return values.json ? json({ id: session.id, provider: id, ...(roleCfg ? { role: roleCfg.name } : {}), ...thinking, ...(privateIdentity ? { _identity: privateIdentity } : {}) }) : console.log(`${style(tr('Started', '已启动'), 32)}: ${style(quote(session.id), 36)}`);
+    if (values.pane === undefined) return values.json ? json({ id: session.id, provider: id, ...(roleCfg ? { role: roleCfg.name } : {}), ...skillMeta, ...thinking, ...(privateIdentity ? { _identity: privateIdentity } : {}) }) : console.log(`${style(tr('Started', '已启动'), 32)}: ${style(quote(session.id), 36)}`);
     try {
       const pane = await launchPane(values, session, id, cwd);
-      return values.json ? json({ id: session.id, provider: id, ...(roleCfg ? { role: roleCfg.name } : {}), ...thinking, ...(privateIdentity ? { _identity: privateIdentity } : {}), pane }) : console.log(`${style(tr('Started', '已启动'), 32)}: ${style(quote(session.id), 36)}\n${tr('Pane', '窗格')}: ${quote(pane.backend)} ${quote(pane.id)}`);
+      return values.json ? json({ id: session.id, provider: id, ...(roleCfg ? { role: roleCfg.name } : {}), ...skillMeta, ...thinking, ...(privateIdentity ? { _identity: privateIdentity } : {}), pane }) : console.log(`${style(tr('Started', '已启动'), 32)}: ${style(quote(session.id), 36)}\n${tr('Pane', '窗格')}: ${quote(pane.backend)} ${quote(pane.id)}`);
     } catch (error) {
       const message = diagnostic(error.message);
-      if (values.json) json({ id: session.id, provider: id, ...(roleCfg ? { role: roleCfg.name } : {}), ...thinking, ...(privateIdentity ? { _identity: privateIdentity } : {}), pane: null, error: message });
+      if (values.json) json({ id: session.id, provider: id, ...(roleCfg ? { role: roleCfg.name } : {}), ...skillMeta, ...thinking, ...(privateIdentity ? { _identity: privateIdentity } : {}), pane: null, error: message });
       else console.log(`${style(tr('Started', '已启动'), 32)}: ${style(quote(session.id), 36)}`);
       console.error(style(`${tr('Pane launch failed', '窗格启动失败')}: ${multiline(message)}`, 31, process.stderr));
       process.exitCode = 1;
