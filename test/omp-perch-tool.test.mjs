@@ -2278,3 +2278,87 @@ test('perch start/send item+boardRole validation gives actionable parameter exam
     /Binding a board item requires both item and boardRole \(execute or review\)\..*boardRole="execute".*item="i-456"/i,
   );
 }));
+
+test('OMP perch start injects role defaultSkills + explicit skills, fails fast on missing explicit skills, and consumes pending skills once on first send', () => withRaceFixture(async f => {
+  const skillsDir = join(f.dir, 'skills');
+  await mkdir(join(skillsDir, 'alpha'), { recursive: true });
+  await mkdir(join(skillsDir, 'beta'), { recursive: true });
+  await writeFile(join(skillsDir, 'alpha', 'SKILL.md'), '# Alpha\nUse alpha flow.\n\n---\n\n**team-context metadata**\n- scope: shared\n');
+  await writeFile(join(skillsDir, 'beta', 'SKILL.md'), '# Beta\nUse beta flow.\n');
+
+  const prevSkillsDir = process.env.PERCH_SKILLS_DIR;
+  process.env.PERCH_SKILLS_DIR = skillsDir;
+  try {
+    const perchTool = f.h.tools.get('perch');
+    assert.equal(perchTool.parameters['skills?'], 'string[] | null');
+    assert.match(perchTool.description, /skills.*op=start.*defaultSkills/i);
+
+    // 非 start 操作不允许传 skills
+    await assert.rejects(f.call({ op: 'list', skills: ['alpha'] }), /skills is only supported for perch start/i);
+
+    // 1. 显式 skill 缺失或非法时，先校验再启动（不得留下空进程）
+    const beforeBad = (await f.calls()).length;
+    await assert.rejects(f.call({ op: 'start', role: 'dev', skills: ['missing-explicit'], prompt: 'work' }), /missing-explicit/);
+    await assert.rejects(f.call({ op: 'start', role: 'dev', skills: ['../escape'] }), /Invalid skill name/);
+    assert.equal((await f.calls()).length, beforeBad, 'must not spawn worker when explicit skills fail validation');
+
+    // 2. 带 prompt 启动：合并 defaultSkills + explicit skills（去重），剥离降噪尾注，透出 injectedSkills 与 missingDefaultSkills
+    const withPrompt = (await f.call({
+      op: 'start',
+      role: 'dev',
+      skills: ['beta', 'alpha'],
+      prompt: 'implement feature',
+      notify: false,
+    })).details;
+    assert.deepEqual(withPrompt.injectedSkills, ['alpha', 'beta']);
+    assert.deepEqual(withPrompt.missingDefaultSkills, ['absent-default']);
+    const firstSendCall = (await f.calls()).filter(c => c.args[0] === 'send').at(-1);
+    assert.ok(firstSendCall.text.includes('[Skill: alpha |'));
+    assert.ok(firstSendCall.text.includes('[Skill: beta |'));
+    assert.ok(firstSendCall.text.includes('# Alpha\nUse alpha flow.'));
+    assert.doesNotMatch(firstSendCall.text, /team-context metadata/);
+    assert.ok(firstSendCall.text.endsWith('implement feature'));
+    await f.call({ op: 'close', id: withPrompt.id, force: true });
+
+    // 3. 不带 prompt 启动：存入 pendingRolePrompt，首次 send 注入一次，后续 send 绝不重复注入
+    const withoutPrompt = (await f.call({
+      op: 'start',
+      role: 'dev',
+      skills: ['beta'],
+    })).details;
+    assert.deepEqual(withoutPrompt.injectedSkills, ['alpha', 'beta']);
+    assert.deepEqual(withoutPrompt.missingDefaultSkills, ['absent-default']);
+
+    const turn1 = (await f.call({ op: 'send', id: withoutPrompt.id, text: 'first message', notify: false })).details;
+    assert.deepEqual(turn1.injectedSkills, ['alpha', 'beta']);
+    assert.deepEqual(turn1.missingDefaultSkills, ['absent-default']);
+    const send1 = (await f.calls()).filter(c => c.args[0] === 'send').at(-1);
+    assert.ok(send1.text.includes('[Skill: alpha |'));
+    assert.ok(send1.text.includes('[Skill: beta |'));
+    assert.ok(send1.text.endsWith('first message'));
+
+    const turn2 = (await f.call({ op: 'send', id: withoutPrompt.id, text: 'second message', notify: false })).details;
+    assert.equal(turn2.injectedSkills, undefined);
+    assert.equal(turn2.missingDefaultSkills, undefined);
+    const send2 = (await f.calls()).filter(c => c.args[0] === 'send').at(-1);
+    assert.equal(send2.text, 'second message');
+    await f.call({ op: 'close', id: withoutPrompt.id, force: true });
+
+    // 4. 无 role 仅传 skills 且无 prompt：同样通过 pendingRolePrompt 在首次 send 注入一次
+    const noRole = (await f.call({ op: 'start', provider: 'omp', skills: ['beta'] })).details;
+    assert.deepEqual(noRole.injectedSkills, ['beta']);
+    const noRoleTurn1 = (await f.call({ op: 'send', id: noRole.id, text: 'plain first', notify: false })).details;
+    assert.deepEqual(noRoleTurn1.injectedSkills, ['beta']);
+    const noRoleSend1 = (await f.calls()).filter(c => c.args[0] === 'send').at(-1);
+    assert.ok(noRoleSend1.text.includes('[Skill: beta |'));
+    assert.ok(noRoleSend1.text.endsWith('plain first'));
+    const noRoleTurn2 = (await f.call({ op: 'send', id: noRole.id, text: 'plain second', notify: false })).details;
+    assert.equal(noRoleTurn2.injectedSkills, undefined);
+    assert.equal((await f.calls()).filter(c => c.args[0] === 'send').at(-1).text, 'plain second');
+  } finally {
+    if (prevSkillsDir === undefined) delete process.env.PERCH_SKILLS_DIR;
+    else process.env.PERCH_SKILLS_DIR = prevSkillsDir;
+  }
+}, {
+  config: 'roles:\n  dev:\n    provider: omp\n    defaultSkills:\n      - alpha\n      - absent-default\n',
+}));

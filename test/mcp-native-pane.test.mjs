@@ -454,4 +454,60 @@ test('native perch_start enforces configured role guardrail and injects workerPr
   assert.ok(inlineStart.includes('--prompt=initial task'), 'CLI owns the one-time role wrapping');
 });
 
+test('native perch_start validates skills before pane launch, forwards --skill with inline prompt, and consumes pending skills once on first send', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'mcp-native-skills-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const skillsDir = join(root, 'skills');
+  await Promise.all([
+    mkdir(join(root, '.perch'), { recursive: true }),
+    mkdir(join(skillsDir, 'alpha'), { recursive: true }),
+    mkdir(join(skillsDir, 'beta'), { recursive: true }),
+  ]);
+  await writeFile(join(skillsDir, 'alpha', 'SKILL.md'), '# Alpha\nDo A.\n');
+  await writeFile(join(skillsDir, 'beta', 'SKILL.md'), '# Beta\nDo B.\n');
+  await writeFile(join(root, '.perch', 'config.yml'), [
+    'roles:',
+    '  coder:',
+    '    provider: omp',
+    '    defaultSkills: [alpha, absent-default]',
+    '',
+  ].join('\n'));
+  const env = {
+    HOME: root,
+    PERCH_CONFIG_DIR: join(root, 'no-global'),
+    PI_CODING_AGENT_DIR: join(root, 'no-agent'),
+    PERCH_SKILLS_DIR: skillsDir,
+    OMP_PROFILE: '',
+    PI_PROFILE: '',
+    PATH: process.env.PATH,
+  };
+  const { rt, calls } = paneRuntime({ cwd: root, env });
+
+  await assert.rejects(rt.callTool('perch_start', { role: 'coder', native: true, pane: 'right', skills: ['missing-skill'] }), /missing-skill/);
+  assert.equal(calls.length, 0);
+
+  const startedEmpty = await rt.callTool('perch_start', { role: 'coder', native: true, pane: 'right', skills: ['beta'] });
+  assert.deepEqual(startedEmpty.injectedSkills, ['alpha', 'beta']);
+  assert.deepEqual(startedEmpty.missingDefaultSkills, ['absent-default']);
+  const turn1 = await rt.callTool('perch_send', { id: startedEmpty.id, text: 'native turn 1' });
+  assert.deepEqual(turn1.injectedSkills, ['alpha', 'beta']);
+  assert.deepEqual(turn1.missingDefaultSkills, ['absent-default']);
+  const sent1 = calls.filter(args => args[0] === 'send').at(-1).at(-1);
+  assert.ok(sent1.includes('[Skill: alpha |'));
+  assert.ok(sent1.includes('[Skill: beta |'));
+  assert.ok(sent1.endsWith('native turn 1'));
+
+  const turn2 = await rt.callTool('perch_send', { id: startedEmpty.id, text: 'native turn 2' });
+  assert.deepEqual(turn2, { accepted: true });
+  assert.equal(calls.filter(args => args[0] === 'send').at(-1).at(-1), 'native turn 2');
+
+  const startedInline = await rt.callTool('perch_start', { role: 'coder', native: true, pane: 'right', skills: ['beta'], prompt: 'inline task' });
+  assert.deepEqual(startedInline.injectedSkills, ['alpha', 'beta']);
+  assert.deepEqual(startedInline.missingDefaultSkills, ['absent-default']);
+  const inlineStart = calls.filter(args => args[0] === 'start').at(-1);
+  assert.ok(inlineStart.includes('--skill'));
+  assert.ok(inlineStart.includes('beta'));
+  assert.ok(inlineStart.includes('--prompt=inline task'));
+});
+
 

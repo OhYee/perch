@@ -3,7 +3,7 @@ import { isAbsolute, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { cliInvocation, getVersion } from './portable-runtime.mjs';
-import { buildWorkerPrompt, loadPerchConfig } from './perch-config.mjs';
+import { buildWorkerPrompt, loadPerchConfig, resolveWorkerSkills, skillReceiptMeta } from './perch-config.mjs';
 import { supportedTerminalKeys, tmuxForegroundPid } from './terminal-input.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -22,7 +22,7 @@ const tools = [
   { name: 'perch_roles', description: 'List configured roles. write=false is advisory, not an enforced security boundary.', inputSchema: { type: 'object', additionalProperties: false, properties: { cwd: { type: 'string' } } } },
   { name: 'perch_list', description: 'List active local agent sessions. Partial discovery is reported as an incomplete result.', inputSchema: { type: 'object', additionalProperties: false, properties: { provider: { type: 'string', enum: [...providers] } } } },
   { name: 'perch_history', description: 'Read conversation history from a session.', inputSchema: { type: 'object', additionalProperties: false, properties: { id: { type: 'string' }, limit: { type: 'integer', minimum: 1, maximum: 500 }, all: { type: 'boolean' } }, required: ['id'] } },
-  { name: 'perch_start', description: 'Start a session owned by this MCP connection. When perch roles are configured, pass role (or allowNoRole: true to explicitly start a raw provider). Without native, an optional prompt injects the role prompt around the original user text, plus any configured worker prefix, and sends it after creation; without prompt, the first perch_send automatically injects them once. native:true opens a native pane for omp or agy and wraps the role prompt around the user text inside perch start --prompt. Providers run with full access; use a trusted working directory. Close explicitly when finished.', inputSchema: { type: 'object', additionalProperties: false, properties: { provider: { type: 'string', enum: [...providers] }, role: { type: 'string' }, allowNoRole: { type: 'boolean', description: 'Explicitly allow starting a raw provider without selecting a configured role.' }, cwd: { type: 'string' }, model: { type: 'string' }, executable: { type: 'string' }, prompt: { type: 'string' }, native: { type: 'boolean' }, pane: { type: 'string', enum: ['right', 'tern', 'tmux', 'herdr'] }, split: { type: 'string', enum: ['right', 'down'] }, target: { type: 'string' }, workspace: { type: 'string' }, tab: { type: 'string' } } } },
+  { name: 'perch_start', description: 'Start a session owned by this MCP connection. When perch roles are configured, pass role (or allowNoRole: true to explicitly start a raw provider). Optional skills inline each skill\'s SKILL.md into the worker\'s first turn, merged and deduplicated with role defaultSkills. Without native, an optional prompt injects the role prompt and skills around the original user text, plus any configured worker prefix, and sends it after creation; without prompt, the first perch_send automatically injects them once. native:true opens a native pane for omp or agy and wraps the role prompt and skills around the user text inside perch start --prompt. Providers run with full access; use a trusted working directory. Close explicitly when finished.', inputSchema: { type: 'object', additionalProperties: false, properties: { provider: { type: 'string', enum: [...providers] }, role: { type: 'string' }, allowNoRole: { type: 'boolean', description: 'Explicitly allow starting a raw provider without selecting a configured role.' }, cwd: { type: 'string' }, model: { type: 'string' }, executable: { type: 'string' }, prompt: { type: 'string' }, skills: { type: 'array', items: { type: 'string' }, description: 'Optional skill names to inline from SKILL.md into the worker first turn, merged and deduplicated with role defaultSkills.' }, native: { type: 'boolean' }, pane: { type: 'string', enum: ['right', 'tern', 'tmux', 'herdr'] }, split: { type: 'string', enum: ['right', 'down'] }, target: { type: 'string' }, workspace: { type: 'string' }, tab: { type: 'string' } } } },
   { name: 'perch_send', description: 'Send to an owned session. accepted=null means delivery is unknown: inspect history and never automatically resend. steer is rejected for a native AGY pane.', inputSchema: { type: 'object', additionalProperties: false, properties: { id: idSchema, text: { type: 'string', minLength: 1 }, steer: { type: 'boolean' } }, required: ['id', 'text'] } },
   { name: 'perch_input', description: 'Send terminal text or one key to an owned native pane. key cannot be combined with text or enter. Delivery does not confirm that a command ran.', inputSchema: { type: 'object', additionalProperties: false, properties: { id: idSchema, text: { type: 'string' }, key: { type: 'string' }, enter: { type: 'boolean' } }, required: ['id'] } },
   { name: 'perch_wait', description: 'Wait for an owned session. Timeout does not cancel provider work; needs_input requires human action.', inputSchema: { type: 'object', additionalProperties: false, properties: { id: idSchema, timeout: timeoutSchema }, required: ['id'] } },
@@ -401,13 +401,20 @@ export function createMcpRuntime({
   }
 
   // 占用一个查询槽执行已经校验过的 CLI 参数。
-  async function runOwnedQuery(cliArgs, timeoutMs, signal, queryEnv = env) {
+  async function runOwnedQuery(cliArgs, timeoutMs, signal, queryEnv = env, input = undefined) {
     if (shuttingDown || signal?.aborted) throw Object.assign(new Error('Query cancelled'), { name: 'AbortError' });
     if (queryCount >= MAX_QUERIES) throw new Error('Perch query concurrency limit reached');
     queryCount++;
     try {
-      return await runCli(cliArgs, { timeoutMs, env: queryEnv, signal, cwd: runtimeCwd });
+      return await runCli(cliArgs, { timeoutMs, env: queryEnv, signal, cwd: runtimeCwd, ...(input === undefined ? {} : { input }) });
     } finally { queryCount--; }
+  }
+
+  // 超出 64 KiB 的包装消息自动改走 --stdin，避免在 Linux 上触发 argv MAX_ARG_STRLEN / E2BIG。
+  function sendCliPayload(text) {
+    return Buffer.byteLength(text, 'utf8') > 65536
+      ? { args: ['--stdin'], input: text }
+      : { args: ['--', text], input: undefined };
   }
 
   // 读取提供方会话列表。列表失败时按空结果处理，交给发现超时决定是否关窗。
@@ -516,11 +523,14 @@ export function createMcpRuntime({
 
   // 1. 未指定目标的右侧窗格向下堆叠；2. 提示词只通过 --prompt 传给主线；3. 取消时也回收已经打开的窗格。
   async function launchNativePane(spec) {
-    const { args, provider, roleCfg, sessionCwd, promptText, signal } = spec;
+    const { args, provider, roleCfg, resolvedSkills, sessionCwd, promptText, signal } = spec;
     const stackTarget = args.pane === 'right' && args.target === undefined && args.split === undefined
       ? await findLiveRightStackTarget() : undefined;
     const cliArgs = ['start', provider, '--native', '--pane', args.pane, '--json', '--cwd', sessionCwd];
     if (args.role !== undefined) cliArgs.push('--role', args.role);
+    if (args.role !== undefined && args.prompt !== undefined && Array.isArray(args.skills)) {
+      for (const skill of args.skills) cliArgs.push('--skill', skill.trim());
+    }
     if (args.model !== undefined) cliArgs.push('--model', args.model);
     if (args.executable !== undefined) cliArgs.push('--executable', args.executable);
     if (promptText !== undefined) cliArgs.push(`--prompt=${promptText}`);
@@ -540,42 +550,46 @@ export function createMcpRuntime({
       if (recovered.paneRef) await releaseOpenedPane(recovered.paneRef, keepPane, provider, sessionCwd);
       throw error;
     }
-    return bindStartedPane({ started, provider, roleCfg, sessionCwd, promptText, signal, keepPane });
+    return bindStartedPane({ started, provider, roleCfg, skills: args.skills, resolvedSkills, sessionCwd, promptText, signal, keepPane });
   }
 
-  // 1. 解析角色配置并在项目/用户配置了非空角色表时要求显式传 role（除非 allowNoRole: true）。
+  // 1. 解析角色配置并在项目/用户配置了非空角色表时要求显式传 role（除非 allowNoRole: true）；2. 启动前完成 skills 校验与解析。
   function resolveStartConfig(args, sessionCwd) {
     if (args.allowNoRole !== undefined && typeof args.allowNoRole !== 'boolean') {
       throw new Error('allowNoRole must be a boolean');
     }
     const config = loadPerchConfig({ cwd: sessionCwd, env });
+    let roleCfg;
     if (typeof args.role === 'string') {
       if (!Object.hasOwn(config.roles, args.role)) throw new Error(`Unknown role: ${args.role}`);
-      return { config, roleCfg: config.roles[args.role] };
+      roleCfg = config.roles[args.role];
+    } else {
+      const configuredRoles = Object.keys(config.roles);
+      if (configuredRoles.length > 0 && args.allowNoRole !== true) {
+        throw new Error(`role is required when perch roles are configured (available: ${configuredRoles.join(', ')}); pass role or set allowNoRole: true`);
+      }
     }
-    const configuredRoles = Object.keys(config.roles);
-    if (configuredRoles.length > 0 && args.allowNoRole !== true) {
-      throw new Error(`role is required when perch roles are configured (available: ${configuredRoles.join(', ')}); pass role or set allowNoRole: true`);
-    }
-    return { config, roleCfg: undefined };
+    const resolvedSkills = resolveWorkerSkills({ config, roleCfg, skills: args.skills, env });
+    return { config, roleCfg, resolvedSkills };
   }
 
-  // 空 prompt 启动的 worker 在首次 perch_send 时补注 workerPromptPrefix 和角色提示，且仅注入一次。
+  // 空 prompt 启动的 worker 在首次 perch_send 时补注 workerPromptPrefix、角色提示和技能正文，且仅注入一次。
   function consumePendingPrefix(entry, rawText) {
     const pending = entry?.pendingPrefix;
-    if (!pending) return { text: rawText, consumed: null };
-    entry.pendingPrefix = null;
+    if (!pending) return { text: rawText, consumed: null, resolvedSkills: null };
     const config = loadPerchConfig({ cwd: pending.cwd, env });
     const roleCfg = typeof pending.role === 'string' && Object.hasOwn(config.roles, pending.role)
       ? config.roles[pending.role]
       : undefined;
-    const wrapped = buildWorkerPrompt(rawText, config, roleCfg, undefined);
-    if (!wrapped.trim() || wrapped.includes('\0')) return { text: rawText, consumed: pending };
-    return { text: wrapped, consumed: pending };
+    const resolvedSkills = resolveWorkerSkills({ config, roleCfg, skills: pending.skills, env });
+    entry.pendingPrefix = null;
+    const wrapped = buildWorkerPrompt(rawText, config, roleCfg, undefined, { resolvedSkills });
+    if (!wrapped.trim() || wrapped.includes('\0')) return { text: rawText, consumed: pending, resolvedSkills: null };
+    return { text: wrapped, consumed: pending, resolvedSkills };
   }
 
   // 1. 取消或失败时登记或关闭已打开的窗格；2. 只用回执或该窗格的进程号绑定；3. 多个同号会话不猜测。
-  async function bindStartedPane({ started, provider, roleCfg, sessionCwd, promptText, signal, keepPane }) {
+  async function bindStartedPane({ started, provider, roleCfg, skills, resolvedSkills, sessionCwd, promptText, signal, keepPane }) {
     const startup = readStartup(started.stdout);
     if (started.signal || signal?.aborted) {
       await releaseOpenedPane(startup.paneRef, keepPane, provider, sessionCwd);
@@ -614,9 +628,18 @@ export function createMcpRuntime({
       cwd: sessionCwd,
       closed: false,
       pending: false,
-      pendingPrefix: promptText === undefined ? { cwd: sessionCwd, role: roleCfg?.name } : null,
+      pendingPrefix: promptText === undefined
+        ? { cwd: sessionCwd, role: roleCfg?.name, ...(skills !== undefined ? { skills: [...skills] } : {}) }
+        : null,
     });
-    return { id: discoveredId, provider, mode: 'native', ...(roleCfg ? { role: roleCfg.name } : {}), pane: paneRef };
+    return {
+      id: discoveredId,
+      provider,
+      mode: 'native',
+      ...(roleCfg ? { role: roleCfg.name } : {}),
+      ...skillReceiptMeta(resolvedSkills),
+      pane: paneRef,
+    };
   }
 
 
@@ -627,11 +650,11 @@ export function createMcpRuntime({
       if (args[key] !== undefined && (typeof args[key] !== 'string' || !args[key].trim() || args[key].includes('\0'))) throw new Error(`${key} must be a non-empty string`);
     }
     const sessionCwd = typeof args.cwd !== 'string' ? runtimeCwd : isAbsolute(args.cwd) ? args.cwd : resolve(runtimeCwd, args.cwd);
-    const { config, roleCfg } = resolveStartConfig(args, sessionCwd);
+    const { config, roleCfg, resolvedSkills } = resolveStartConfig(args, sessionCwd);
     let promptText;
     if (args.prompt !== undefined) {
       if (typeof args.prompt !== 'string' || !args.prompt.trim() || args.prompt.includes('\0') || Buffer.byteLength(args.prompt) > 65536) throw new Error('prompt must be non-empty and at most 64 KiB without NUL');
-      promptText = roleCfg ? args.prompt : buildWorkerPrompt(args.prompt, config, roleCfg, undefined);
+      promptText = roleCfg ? args.prompt : buildWorkerPrompt(args.prompt, config, roleCfg, undefined, { resolvedSkills });
       if (!promptText.trim() || promptText.includes('\0')) throw new Error('prompt must be non-empty and at most 64 KiB without NUL');
     }
     const provider = args.provider ?? roleCfg?.provider;
@@ -644,7 +667,7 @@ export function createMcpRuntime({
     try {
       return await withNativeLaunchLock(async () => {
         if (signal?.aborted) throw Object.assign(new Error('Query cancelled'), { name: 'AbortError' });
-        return launchNativePane({ args, provider, roleCfg, sessionCwd, promptText, signal });
+        return launchNativePane({ args, provider, roleCfg, resolvedSkills, sessionCwd, promptText, signal });
       });
     } finally { starting--; }
   }
@@ -657,17 +680,21 @@ export function createMcpRuntime({
     if (args.steer === true && row.provider === 'agy') throw new Error('--steer is supported only for OMP, Codex, Claude and managed AGY');
     if (shuttingDown || signal?.aborted) throw Object.assign(new Error('Query cancelled'), { name: 'AbortError' });
     if (queryCount >= MAX_QUERIES) throw new Error('Perch query concurrency limit reached');
-    const { text: outgoing, consumed } = consumePendingPrefix(row, args.text);
+    const { text: outgoing, consumed, resolvedSkills } = consumePendingPrefix(row, args.text);
+    const payload = sendCliPayload(outgoing);
     let result;
     try {
-      result = await runOwnedQuery(['send', args.id, '--json', ...(args.steer ? ['--steer'] : []), '--', outgoing], 45000, signal);
+      result = await runOwnedQuery(['send', args.id, '--json', ...(args.steer ? ['--steer'] : []), ...payload.args], 45000, signal, env, payload.input);
     } catch (error) {
       if (signal?.aborted) throw error;
-      return { accepted: null };
+      return { accepted: null, ...skillReceiptMeta(resolvedSkills) };
     }
     const receipt = deliveryReceipt(result) ?? { accepted: null };
-    if (receipt.accepted === false && consumed && !row.pendingPrefix) row.pendingPrefix = consumed;
-    return receipt;
+    if (receipt.accepted === false && consumed && !row.pendingPrefix) {
+      row.pendingPrefix = consumed;
+      return receipt;
+    }
+    return { ...receipt, ...skillReceiptMeta(resolvedSkills) };
   }
 
   // 等待本连接的原生会话，不附带托管代际参数。
@@ -737,18 +764,23 @@ export function createMcpRuntime({
   }
 
 
-  // 1. 按启动目录加载角色配置并组装提示词；2. 用既有 send 参数投递；3. 取消、超限或传输不确定时只返回回执，不关闭已启动会话。
-  async function deliverStartPrompt(identity, args, signal) {
+  // 1. 按启动目录加载角色配置并组装提示词与预加载技能；2. 用既有 send 参数投递；3. 取消、超限或传输不确定时只返回回执，不关闭已启动会话。
+  async function deliverStartPrompt(identity, args, signal, resolvedSkills) {
     const cwd = typeof args.cwd !== 'string' ? runtimeCwd : isAbsolute(args.cwd) ? args.cwd : resolve(runtimeCwd, args.cwd);
     const config = loadPerchConfig({ cwd, env });
     if (typeof args.role === 'string' && !Object.hasOwn(config.roles, args.role)) throw new Error(`Unknown role: ${args.role}`);
     const roleCfg = typeof args.role === 'string' ? config.roles[args.role] : undefined;
-    const text = buildWorkerPrompt(args.prompt, config, roleCfg, undefined);
-    if (!text.trim() || text.includes('\0') || Buffer.byteLength(text) > 65536) return false;
+    const skills = resolvedSkills ?? resolveWorkerSkills({ config, roleCfg, skills: args.skills, env });
+    const text = buildWorkerPrompt(args.prompt, config, roleCfg, undefined, { resolvedSkills: skills });
+    if (!text.trim() || text.includes('\0') || Buffer.byteLength(text) > 256 * 1024) return false;
     if (shuttingDown || signal?.aborted) return null;
+    const sendPayload = sendCliPayload(text);
     let result;
     try {
-      result = await runCli(['--perch-internal-managed', JSON.stringify(identity), 'send', identity.id, '--json', '--', text], { timeoutMs: 45000, env, signal, cwd: runtimeCwd });
+      result = await runCli(
+        ['--perch-internal-managed', JSON.stringify(identity), 'send', identity.id, '--json', ...sendPayload.args],
+        { timeoutMs: 45000, env, signal, cwd: runtimeCwd, ...(sendPayload.input === undefined ? {} : { input: sendPayload.input }) },
+      );
     } catch { return null; }
     let payload;
     try { payload = JSON.parse(result.stdout); } catch {}
@@ -758,7 +790,7 @@ export function createMcpRuntime({
 
   // 1. 只用启动回执中的代际；2. 通过 CLI 私有入口传递；3. 保留投递不确定性。
   async function managedTool(name, args, signal) {
-    let cliArgs, identity, timeoutMs = 45000, startSessionCwd, consumedPrefix = null, sendEntry = null;
+    let cliArgs, identity, timeoutMs = 45000, startSessionCwd, startSkills = null, consumedPrefix = null, consumedSkills = null, sendEntry = null, sendInput;
     if (name === 'perch_start') {
       if (args.provider !== undefined && !providers.has(args.provider)) throw new Error('Unsupported provider');
       if (!args.provider && !args.role) throw new Error('provider or role is required');
@@ -768,7 +800,7 @@ export function createMcpRuntime({
       if (args.prompt !== undefined && (typeof args.prompt !== 'string' || !args.prompt.trim() || args.prompt.includes('\0') || Buffer.byteLength(args.prompt) > 65536)) throw new Error('prompt must be non-empty and at most 64 KiB without NUL');
       if (validateNativePaneOptions(args)) throw new Error('pane options require native: true');
       startSessionCwd = typeof args.cwd !== 'string' ? runtimeCwd : isAbsolute(args.cwd) ? args.cwd : resolve(runtimeCwd, args.cwd);
-      resolveStartConfig(args, startSessionCwd);
+      startSkills = resolveStartConfig(args, startSessionCwd).resolvedSkills;
       if (owned.size + ownedNative.size + starting >= 128) throw new Error('Managed session ownership limit reached');
       identity = null;
       cliArgs = ['start', ...(args.provider ? [args.provider] : []), '--json'];
@@ -797,22 +829,26 @@ export function createMcpRuntime({
       sendEntry = owned.get(args.id);
       const prepared = consumePendingPrefix(sendEntry, args.text);
       consumedPrefix = prepared.consumed;
-      cliArgs.push(...(args.steer ? ['--steer'] : []), '--', prepared.text);
+      consumedSkills = prepared.resolvedSkills;
+      const sendPayload = sendCliPayload(prepared.text);
+      sendInput = sendPayload.input;
+      cliArgs.push(...(args.steer ? ['--steer'] : []), ...sendPayload.args);
     }
     queryCount++;
     if (name === 'perch_start') starting++;
     try {
       let result;
-      try { result = await runCli(['--perch-internal-managed', JSON.stringify(identity), ...cliArgs], { timeoutMs, env, signal, cwd: runtimeCwd }); }
-      catch (error) { if (name === 'perch_send' && !signal?.aborted) return { accepted: null }; throw error; }
+      try { result = await runCli(['--perch-internal-managed', JSON.stringify(identity), ...cliArgs], { timeoutMs, env, signal, cwd: runtimeCwd, ...(sendInput === undefined ? {} : { input: sendInput }) }); }
+      catch (error) { if (name === 'perch_send' && !signal?.aborted) return { accepted: null, ...skillReceiptMeta(consumedSkills) }; throw error; }
       let data;
       try { data = JSON.parse(result.stdout); } catch {}
       if (name === 'perch_send') {
         const receipt = deliveryReceipt(result) ?? { accepted: null };
         if (receipt.accepted === false && consumedPrefix && sendEntry && !sendEntry.pendingPrefix) {
           sendEntry.pendingPrefix = consumedPrefix;
+          return receipt;
         }
-        return receipt;
+        return { ...receipt, ...skillReceiptMeta(consumedSkills) };
       }
       if (name === 'perch_wait' && !result.signal && isObject(data) && data.id === args.id && Object.hasOwn(waitCodes, data.status) && waitCodes[data.status] === result.code) return data;
       if (result.code !== 0 || result.signal) throw new Error(result.stderr.trim() || `perch ${cliArgs[0]} failed`);
@@ -828,11 +864,14 @@ export function createMcpRuntime({
         owned.set(data.id, {
           identity: data._identity,
           closed: false,
-          pendingPrefix: args.prompt === undefined ? { cwd: startSessionCwd, role: args.role } : null,
+          pendingPrefix: args.prompt === undefined
+            ? { cwd: startSessionCwd, role: args.role, ...(args.skills !== undefined ? { skills: [...args.skills] } : {}) }
+            : null,
         });
         const { _identity, ...publicResult } = data;
-        if (args.prompt === undefined) return publicResult;
-        return { ...publicResult, accepted: await deliverStartPrompt(_identity, args, signal) };
+        if (args.prompt === undefined) return { ...publicResult, ...skillReceiptMeta(startSkills) };
+        const accepted = await deliverStartPrompt(_identity, args, signal, startSkills);
+        return { ...publicResult, ...(accepted === false ? {} : skillReceiptMeta(startSkills)), accepted };
       }
       if (name === 'perch_close') {
         if (data?.id !== args.id || data.closed !== true) throw new Error('Invalid managed close response');

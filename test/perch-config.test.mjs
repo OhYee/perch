@@ -7,11 +7,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   DEFAULT_ALLOW_TOOLS,
+  buildWorkerPrompt,
   loadPerchConfig,
   parseYaml,
   renderPerchSystemPrompt,
   renderPerchSystemPromptWithWarnings,
+  renderRolesTable,
   resolveModelAlias,
+  resolveSkillsDir,
+  resolveWorkerSkills,
 } from '../perch-config.ts';
 
 test('parseYaml handles real OMP config.yml structures including modelRoles, arrays, and folded block scalars', () => {
@@ -491,4 +495,218 @@ test('shared global config appends once and keeps both automatic prompt fallback
   prompt = renderPerchSystemPromptWithWarnings(loadPerchConfig({ cwd, env }), { cwd, env }).prompt;
   assert.match(prompt, /^Legacy system/);
   assert.equal(prompt.match(/Nested rule\./g)?.length, 1);
+});
+
+test('skillsDir precedence, defaultSkills parsing, and renderRolesTable annotation', async t => {
+  const { home, cwd, env } = await fixture(t);
+  await writeFile(join(home, '.config', 'perch', 'config.yml'), [
+    'skillsDir: ~/custom-skills',
+    'roles:',
+    '  dev:',
+    '    provider: omp',
+    '    capabilities: 常规开发',
+    '    defaultSkills:',
+    '      - alpha',
+    '      - beta',
+    '      - alpha',
+    '      - ""',
+    '  plain:',
+    '    provider: codex',
+    '    capabilities: 通用',
+    '',
+  ].join('\n'));
+  const cfg = loadPerchConfig({ cwd, env });
+  assert.equal(cfg.skillsDir, '~/custom-skills');
+  assert.deepEqual(cfg.roles.dev.defaultSkills, ['alpha', 'beta']);
+  assert.equal(cfg.roles.plain.defaultSkills, undefined);
+
+  assert.equal(resolveSkillsDir(cfg, env), join(home, 'custom-skills'));
+  assert.equal(resolveSkillsDir(cfg, { ...env, PERCH_SKILLS_DIR: '~/override-skills' }), join(home, 'override-skills'));
+  assert.equal(resolveSkillsDir({ ...cfg, skillsDir: undefined }, env), join(home, '.agents', 'skills'));
+
+  const table = renderRolesTable(cfg.roles);
+  assert.match(table, /`dev`.*默认技能：alpha, beta/);
+  assert.doesNotMatch(table, /`plain`.*默认技能/);
+});
+
+test('resolveWorkerSkills validates names, merges order, handles missing defaults vs explicit fail-fast, strips noise, and truncates safely', async t => {
+  const { home, cwd, env } = await fixture(t);
+  const skillsRoot = join(home, 'skills-store');
+  await mkdir(join(skillsRoot, 'alpha'), { recursive: true });
+  await mkdir(join(skillsRoot, 'beta'), { recursive: true });
+  await mkdir(join(skillsRoot, 'dir-only', 'SKILL.md'), { recursive: true });
+  await mkdir(join(skillsRoot, 'huge-1'), { recursive: true });
+  await mkdir(join(skillsRoot, 'huge-2'), { recursive: true });
+  await mkdir(join(skillsRoot, 'huge-3'), { recursive: true });
+
+  await writeFile(join(skillsRoot, 'alpha', 'SKILL.md'), [
+    '---',
+    'name: alpha',
+    'description: demo',
+    '---',
+    '# Alpha Rules',
+    'Follow step A.',
+    '',
+    '---',
+    '',
+    '**team-context metadata**',
+    '',
+    '- source type: `skill`',
+    '- scope: `shared`',
+    '',
+  ].join('\n'));
+  await writeFile(join(skillsRoot, 'beta', 'SKILL.md'), '# Beta Rules\nUse references/guide.md.\n');
+
+  // 含中文与 4 字节 emoji，验证按 Unicode 码点安全截断不撕裂字符。
+  const bigUnit = '中文规则🚀1234567890\n';
+  const bigBody = bigUnit.repeat(1200);
+  await writeFile(join(skillsRoot, 'huge-1', 'SKILL.md'), `# Huge 1\n${bigBody}`);
+  await writeFile(join(skillsRoot, 'huge-2', 'SKILL.md'), `# Huge 2\n${bigBody}`);
+  await writeFile(join(skillsRoot, 'huge-3', 'SKILL.md'), `# Huge 3\n${bigBody}`);
+
+  const cfg = loadPerchConfig({ cwd, env });
+  const skillEnv = { ...env, PERCH_SKILLS_DIR: skillsRoot };
+  const roleCfg = { name: 'dev', provider: 'omp', defaultSkills: ['alpha', 'missing-default', 'dir-only', 'alpha'] };
+
+  // 显式非法名称/非字符串立即抛错
+  for (const bad of ['not-array', [''], ['..'], ['../alpha'], ['a/b'], ['a\\b'], ['.hidden'], ['a..b'], ['a'.repeat(65)], [123]]) {
+    assert.throws(() => resolveWorkerSkills({ config: cfg, roleCfg, skills: bad, env: skillEnv }), /Invalid skill name|skills must be an array/);
+  }
+  // 显式缺失或非普通文件（目录）立即抛错，包含 skill 名与查找路径
+  assert.throws(
+    () => resolveWorkerSkills({ config: cfg, roleCfg, skills: ['no-such-skill'], env: skillEnv }),
+    new RegExp(`no-such-skill.*${join(skillsRoot, 'no-such-skill', 'SKILL.md').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`),
+  );
+  assert.throws(
+    () => resolveWorkerSkills({ config: cfg, roleCfg, skills: ['dir-only'], env: skillEnv }),
+    /dir-only.*SKILL\.md/,
+  );
+
+  // 合并去重 + 剥离 frontmatter 与 team-context metadata + 容忍缺失 defaultSkills
+  const resolved = resolveWorkerSkills({ config: cfg, roleCfg, skills: ['beta', 'alpha'], env: skillEnv });
+  assert.deepEqual(resolved.injectedSkills, ['alpha', 'beta']);
+  assert.deepEqual(resolved.missingDefaultSkills, ['missing-default', 'dir-only']);
+  assert.match(resolved.prompt, /\[Skill: alpha \| /);
+  assert.match(resolved.prompt, /# Alpha Rules\nFollow step A\./);
+  assert.doesNotMatch(resolved.prompt, /team-context metadata/);
+  assert.doesNotMatch(resolved.prompt, /description: demo/);
+  assert.ok(resolved.prompt.includes(join(skillsRoot, 'beta', 'SKILL.md')));
+  assert.ok(resolved.prompt.includes('references/'));
+
+  // 单文件 16384B 与总上限 32768B 截断护栏
+  const huge = resolveWorkerSkills({ config: cfg, skills: ['huge-1', 'huge-2', 'huge-3'], env: skillEnv });
+  assert.deepEqual(huge.injectedSkills, ['huge-1', 'huge-2', 'huge-3']);
+  for (const item of huge.items) {
+    assert.equal(item.truncated, true);
+    assert.match(item.content, /已截断，完整内容请直接读取/);
+    assert.ok(item.content.includes(item.path));
+    assert.equal(item.content.includes('\uFFFD'), false, 'truncation must not break UTF-8 sequences');
+    assert.equal(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(item.content), false, 'truncation must not leave lone surrogates');
+  }
+  assert.ok(Buffer.byteLength(huge.items[0].content, 'utf8') <= 16384);
+  assert.ok(Buffer.byteLength(huge.items[1].content, 'utf8') <= 16384);
+  assert.ok(Buffer.byteLength(huge.prompt, 'utf8') <= 32768, 'total assembled prompt (including headers & notices) must stay within 32 KiB');
+
+  // 单次最多注入 8 个 skill 护栏
+  assert.throws(
+    () => resolveWorkerSkills({ config: cfg, skills: ['s1', 's2', 's3', 's4', 's5', 's6', 's7', 's8', 's9'], env: skillEnv }),
+    /Too many skills requested/,
+  );
+
+  // buildWorkerPrompt 兼容 4 参调用、支持 5 参选项，且具备幂等防重
+  const firstPrompt = buildWorkerPrompt('执行任务', cfg, roleCfg, '[Board] item-1', { skills: ['beta'], env: skillEnv });
+  assert.ok(firstPrompt.includes('[Skill: alpha |'));
+  assert.ok(firstPrompt.includes('[Skill: beta |'));
+  assert.ok(firstPrompt.includes('[Board] item-1'));
+  assert.ok(firstPrompt.endsWith('执行任务'));
+
+  const secondPrompt = buildWorkerPrompt(firstPrompt, cfg, roleCfg, undefined, { skills: ['beta'], env: skillEnv });
+  assert.equal((secondPrompt.match(/\[Skill: alpha \|/g) ?? []).length, 1);
+  assert.equal((secondPrompt.match(/\[Skill: beta \|/g) ?? []).length, 1);
+});
+
+test('project skillsDir resolves relative to project root, confines escapes and symlinks, while global/env symlinks remain allowed', async t => {
+  const { root, home, cwd, env } = await fixture(t);
+  const outside = join(root, 'outside-skills');
+  await mkdir(join(outside, 'secret'), { recursive: true });
+  await writeFile(join(outside, 'secret', 'SKILL.md'), '# Secret\nTOP_SECRET_SKILL\n');
+
+  // 1. 跨 process.cwd()：项目相对路径 ./local-skills 必须相对项目根目录解析
+  const localSkills = join(cwd, 'local-skills');
+  await mkdir(join(localSkills, 'local-ok'), { recursive: true });
+  await writeFile(join(localSkills, 'local-ok', 'SKILL.md'), '# Local OK\nInside project.\n');
+  await writeFile(join(cwd, '.perch', 'config.yml'), 'skillsDir: ./local-skills\n');
+  const localCfg = loadPerchConfig({ cwd, env });
+  assert.equal(resolveSkillsDir(localCfg, env), localSkills);
+  const localResolved = resolveWorkerSkills({ config: localCfg, skills: ['local-ok'], env });
+  assert.deepEqual(localResolved.injectedSkills, ['local-ok']);
+  assert.match(localResolved.prompt, /Inside project\./);
+
+  // 2. 项目内技能软链逃逸拦截（显式抛错、默认记入 missingDefaultSkills，绝不泄露内容）
+  await symlink(join(outside, 'secret'), join(localSkills, 'linked-escape'));
+  assert.throws(
+    () => resolveWorkerSkills({ config: localCfg, skills: ['linked-escape'], env }),
+    /escape project root/,
+  );
+  const defaultEscape = resolveWorkerSkills({
+    config: localCfg,
+    roleCfg: { name: 'dev', provider: 'omp', defaultSkills: ['linked-escape', 'local-ok'] },
+    env,
+  });
+  assert.deepEqual(defaultEscape.injectedSkills, ['local-ok']);
+  assert.deepEqual(defaultEscape.missingDefaultSkills, ['linked-escape']);
+  assert.doesNotMatch(defaultEscape.prompt, /TOP_SECRET_SKILL/);
+
+  // 3. 项目 skillsDir 绝对路径逃逸、相对逃逸与目录软链逃逸一律拦截
+  await symlink(outside, join(cwd, 'escaped-dir-link'));
+  for (const badDir of [outside, '../outside-skills', '~/outside', './escaped-dir-link']) {
+    await writeFile(join(cwd, '.perch', 'config.yml'), `skillsDir: ${badDir}\n`);
+    const badCfg = loadPerchConfig({ cwd, env });
+    assert.throws(() => resolveSkillsDir(badCfg, env), /escape project root/, badDir);
+    assert.throws(() => resolveWorkerSkills({ config: badCfg, skills: ['secret'], env }), /escape project root/, badDir);
+  }
+
+  // 4. 全局配置与 PERCH_SKILLS_DIR 下合法软链技能不受项目边界阻断
+  const globalSkills = join(home, 'global-skills');
+  await mkdir(globalSkills, { recursive: true });
+  await symlink(join(outside, 'secret'), join(globalSkills, 'linked-ok'));
+  await rm(join(cwd, '.perch', 'config.yml'));
+  await writeFile(join(home, '.config', 'perch', 'config.yml'), 'skillsDir: ~/global-skills\n');
+  const globalCfg = loadPerchConfig({ cwd, env });
+  const globalResolved = resolveWorkerSkills({ config: globalCfg, skills: ['linked-ok'], env });
+  assert.deepEqual(globalResolved.injectedSkills, ['linked-ok']);
+  assert.match(globalResolved.prompt, /TOP_SECRET_SKILL/);
+
+  const envResolved = resolveWorkerSkills({ config: localCfg, skills: ['linked-ok'], env: { ...env, PERCH_SKILLS_DIR: globalSkills } });
+  assert.deepEqual(envResolved.injectedSkills, ['linked-ok']);
+});
+
+test('resolveWorkerSkills rejects NUL bytes and safely bounds-reads oversized SKILL.md files', async t => {
+  const { home, cwd, env } = await fixture(t);
+  const skillsRoot = join(home, 'skills-guards');
+  await mkdir(join(skillsRoot, 'nul-skill'), { recursive: true });
+  await mkdir(join(skillsRoot, 'giant-skill'), { recursive: true });
+  await writeFile(join(skillsRoot, 'nul-skill', 'SKILL.md'), '# Bad\nhello\0world\n');
+  // 超过 256 KiB 且包含多字节中文字符，验证有界读取与安全截断
+  await writeFile(join(skillsRoot, 'giant-skill', 'SKILL.md'), `# Giant\n${'中文长内容🚀'.repeat(25000)}`);
+
+  const cfg = loadPerchConfig({ cwd, env });
+  const skillEnv = { ...env, PERCH_SKILLS_DIR: skillsRoot };
+
+  assert.throws(() => resolveWorkerSkills({ config: cfg, skills: ['nul-skill'], env: skillEnv }), /nul-skill/);
+  const defaultNul = resolveWorkerSkills({
+    config: cfg,
+    roleCfg: { name: 'dev', provider: 'omp', defaultSkills: ['nul-skill'] },
+    env: skillEnv,
+  });
+  assert.deepEqual(defaultNul.injectedSkills, []);
+  assert.deepEqual(defaultNul.missingDefaultSkills, ['nul-skill']);
+
+  const giant = resolveWorkerSkills({ config: cfg, skills: ['giant-skill'], env: skillEnv });
+  assert.deepEqual(giant.injectedSkills, ['giant-skill']);
+  assert.equal(giant.items[0].truncated, true);
+  assert.ok(Buffer.byteLength(giant.items[0].content, 'utf8') <= 16384);
+  assert.ok(Buffer.byteLength(giant.prompt, 'utf8') <= 32768);
+  assert.match(giant.items[0].content, /已截断，完整内容请直接读取/);
+  assert.equal(giant.items[0].content.includes('\uFFFD'), false);
 });

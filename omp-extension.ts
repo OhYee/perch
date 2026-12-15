@@ -12,7 +12,7 @@ import { translateDiagnostic } from './diagnostics.mjs';
 import { resolveNodeExecutable } from './portable-runtime.mjs';
 import { paneForegroundPid } from './terminal-input.mjs';
 import { canAutoReap, managedCloseArgs, matchingNativeSessions, observeCloseState, pendingNativeRole } from './worker-safety.mjs';
-import { loadPerchConfig, renderPerchSystemPromptWithWarnings, renderRolesTable, buildWorkerPrompt, type PerchModeConfig, type PerchRoleConfig } from './perch-config.ts';
+import { loadPerchConfig, renderPerchSystemPromptWithWarnings, renderRolesTable, buildWorkerPrompt, resolveWorkerSkills, skillReceiptMeta, type PerchModeConfig, type PerchRoleConfig, type ResolvedWorkerSkills } from './perch-config.ts';
 import { BoardStore, sameWorkerIdentity, type Command, type ReceiptNotice } from './board/store.ts';
 import { createBoardBridge } from './board/bridge.ts';
 import { DiscussionFailure, summarizeDiscussion, type DiscussionModelContext } from './board/discussion.ts';
@@ -54,6 +54,7 @@ type PerchToolParams = {
   workspace?: string;
   tab?: string;
   prompt?: string;
+  skills?: string[];
   text?: string;
   steer?: boolean;
   item?: string;
@@ -81,7 +82,7 @@ type TrackedTask = {
   id: string;
   name?: string;
   role?: string;
-  pendingRolePrompt?: { config: PerchModeConfig; role: PerchRoleConfig; boardContext?: string; boardRole?: 'execute' | 'review' };
+  pendingRolePrompt?: { config: PerchModeConfig; role?: PerchRoleConfig; skills?: string[]; boardContext?: string; boardRole?: 'execute' | 'review' };
   pendingRoleInFlight?: boolean;
   provider?: string;
   mode?: 'managed' | 'native';
@@ -975,16 +976,23 @@ export default function (pi: ExtensionAPI) {
     id: string,
     message: string,
     options: { signal?: AbortSignal; notify: boolean; heartbeatMs: number; name?: string; steer?: boolean; operation?: WorkerOperation; monitor?: boolean },
-  ): Promise<{ accepted: boolean | null; running?: boolean; notify: boolean; warning?: string }> {
+  ): Promise<{ accepted: boolean | null; running?: boolean; notify: boolean; warning?: string; injectedSkills?: string[]; missingDefaultSkills?: string[] }> {
     checkOperation(options.operation);
     const task = tasks.get(id);
     const monitoredSteerTurn = options.steer && task?.state === 'running' && watchers.get(id)?.notify ? task.turnSeq : undefined;
     if (task?.pendingRoleInFlight) throw new Error('The first role prompt is still being delivered.');
     const pendingRole = task?.pendingRolePrompt;
+    let pendingSkills: ResolvedWorkerSkills | undefined;
     if (task && pendingRole) {
+      pendingSkills = resolveWorkerSkills({
+        config: pendingRole.config,
+        roleCfg: pendingRole.role,
+        skills: pendingRole.skills,
+        env: process.env,
+      });
       task.pendingRolePrompt = undefined;
       task.pendingRoleInFlight = true;
-      message = buildWorkerPrompt(message, pendingRole.config, pendingRole.role, pendingRole.boardContext);
+      message = buildWorkerPrompt(message, pendingRole.config, pendingRole.role, pendingRole.boardContext, { resolvedSkills: pendingSkills });
     }
     inFlightSends.set(id, (inFlightSends.get(id) ?? 0) + 1);
     // 无法确认的新投递使旧轮次的完成凭据失效，直到重新观察到终态。
@@ -1034,7 +1042,7 @@ export default function (pi: ExtensionAPI) {
           if (options.name) currentTask.name = options.name;
           if (options.notify && !watchers.get(id)?.notify) startWatcher(id, options.heartbeatMs);
           updatePerchUi();
-          return { ...receipt, accepted: true, notify: watchers.get(id)?.notify === true };
+          return { ...receipt, accepted: true, notify: watchers.get(id)?.notify === true, ...skillReceiptMeta(pendingSkills) };
         }
         const prevTurn = tasks.get(id)?.turnSeq ?? 0;
         pendingEvents.delete(id);
@@ -1053,7 +1061,7 @@ export default function (pi: ExtensionAPI) {
         if (options.notify || options.monitor) startWatcher(id, options.heartbeatMs, options.notify);
         else cancelWatcher(id);
         updatePerchUi();
-        return { ...receipt, accepted: true, notify: options.notify };
+        return { ...receipt, accepted: true, notify: options.notify, ...skillReceiptMeta(pendingSkills) };
       }
       if (result.code !== 0 && validReceipt && receipt?.accepted === null) {
         const probe = await runPerchCli(['wait', id, '--timeout', '0', '--json'], {
@@ -1075,6 +1083,7 @@ export default function (pi: ExtensionAPI) {
               running: true,
               notify: watchers.get(id)?.notify === true,
               warning: 'Steer delivery is unknown; the worker is running. Do not resend.',
+              ...skillReceiptMeta(pendingSkills),
             };
           }
           const prevTurn = currentTask?.turnSeq ?? 0;
@@ -1100,6 +1109,7 @@ export default function (pi: ExtensionAPI) {
             running: true,
             notify: options.notify,
             warning: 'Delivery confirmation timed out, but the worker is running; async watcher attached. Do not resend.',
+            ...skillReceiptMeta(pendingSkills),
           };
         }
         const watcher = markUncertainDelivery();
@@ -1108,6 +1118,7 @@ export default function (pi: ExtensionAPI) {
           ...(watcher ? { running: true } : {}),
           notify: watcher?.notify === true,
           warning: `Delivery outcome is unknown; do not resend. ${cliErrorMessage(result, 'perch send failed')}`,
+          ...skillReceiptMeta(pendingSkills),
         };
       }
       const error = new Error(cliErrorMessage(result, 'perch send failed'));
@@ -1728,8 +1739,15 @@ export default function (pi: ExtensionAPI) {
           preMintedAgyToken = undefined;
         }
       }
+      let agyPendingSkills: ResolvedWorkerSkills | undefined;
       if (provider === 'agy' && ref.pendingRolePrompt) {
-        agyMessage = buildWorkerPrompt(agyMessage, ref.pendingRolePrompt.config, ref.pendingRolePrompt.role);
+        agyPendingSkills = resolveWorkerSkills({
+          config: ref.pendingRolePrompt.config,
+          roleCfg: ref.pendingRolePrompt.role,
+          skills: ref.pendingRolePrompt.skills,
+          env: process.env,
+        });
+        agyMessage = buildWorkerPrompt(agyMessage, ref.pendingRolePrompt.config, ref.pendingRolePrompt.role, undefined, { resolvedSkills: agyPendingSkills });
       }
       const agyInlinePrompt = provider === 'agy'
         ? `请阅读并严格执行该文件中的完整指令:${stageAgyNativePrompt(uid, agyMessage)}`
@@ -1870,6 +1888,7 @@ export default function (pi: ExtensionAPI) {
           ...(effectiveName ? { name: effectiveName } : {}),
           ...(ref.role ? { role: ref.role } : {}),
           ...(revived.reboundItem ? { boardItem: revived.reboundItem } : {}),
+          ...skillReceiptMeta(agyPendingSkills),
           provider,
           mode: 'native',
           pane: revived.started.pane,
@@ -2539,7 +2558,7 @@ export default function (pi: ExtensionAPI) {
       approval: 'exec',
       loadMode: 'essential',
       strict: false,
-      description: 'Delegate work to Perch worker agents (agy, omp, codex, claude). Use start to dispatch, send to reuse a worker, list to inspect workers, history to read a finished reply, and close when done. When binding a board item on start or send, ALWAYS pass BOTH item and boardRole ("execute" | "review") together, and do NOT pre-call board op=assign before perch op=start (perch start reserves and assigns the item atomically). By default, active workers notify the director automatically when they finish; do not repeatedly poll history, wait, list, or board snapshot for progress. Read a completed reply or board item once when needed for a decision. Unchanged reads are summarized; use full=true to read the full result again.',
+      description: 'Delegate work to Perch worker agents (agy, omp, codex, claude). Use start to dispatch, send to reuse a worker, list to inspect workers, history to read a finished reply, and close when done. Pass skills (only effective for op=start) to automatically inline each skill\'s SKILL.md entry into the worker\'s first-turn context, merged and deduplicated with the role\'s defaultSkills. When binding a board item on start or send, ALWAYS pass BOTH item and boardRole ("execute" | "review") together, and do NOT pre-call board op=assign before perch op=start (perch start reserves and assigns the item atomically). By default, active workers notify the director automatically when they finish; do not repeatedly poll history, wait, list, or board snapshot for progress. Read a completed reply or board item once when needed for a decision. Unchanged reads are summarized; use full=true to read the full result again.',
       parameters: type({
         op: "'list' | 'start' | 'send' | 'wait' | 'history' | 'resume' | 'close'",
         'role?': 'string | null',
@@ -2555,6 +2574,7 @@ export default function (pi: ExtensionAPI) {
         'workspace?': 'string | null',
         'tab?': 'string | null',
         'prompt?': 'string | null',
+        'skills?': 'string[] | null',
         'text?': 'string | null',
         'steer?': 'boolean | null',
         'item?': 'string | null',
@@ -2577,6 +2597,9 @@ export default function (pi: ExtensionAPI) {
           throw new Error('force is only supported for perch close');
         }
         if (params.force !== undefined && typeof params.force !== 'boolean') throw new Error('force must be a boolean');
+        if (params.op !== 'start' && params.skills !== undefined) {
+          throw new Error('skills is only supported for perch start');
+        }
         if (isSubAgent(ctx)) {
           throw new Error('perch tool is only available in the main orchestrator session, not inside subagents.');
         }
@@ -2729,8 +2752,20 @@ export default function (pi: ExtensionAPI) {
               : config.native !== undefined
                 ? (ctx.mode === 'tui' ? config.native : false)
                 : defaultNative;
-          if (useNative && provider === 'agy' && roleCfg && params.prompt === undefined) {
-            throw new Error('Native AGY requires an initial prompt when starting with a role. Supply a prompt or use a managed session (native=false).');
+          // 启动任何 worker 或预留看板之前先校验显式 skills，失败时不留空进程。
+          const resolvedSkills = resolveWorkerSkills({
+            config,
+            roleCfg,
+            skills: params.skills,
+            env: process.env,
+          });
+          if (useNative && provider === 'agy' && params.prompt === undefined) {
+            if (roleCfg) {
+              throw new Error('Native AGY requires an initial prompt when starting with a role. Supply a prompt or use a managed session (native=false).');
+            }
+            if (resolvedSkills.items.length > 0) {
+              throw new Error('Native AGY requires an initial prompt when starting with skills. Supply a prompt or use a managed session (native=false).');
+            }
           }
 
           // Optional / automatic session board binding
@@ -2823,8 +2858,18 @@ export default function (pi: ExtensionAPI) {
           };
 
           const effectivePrompt = params.prompt !== undefined
-            ? buildWorkerPrompt(params.prompt, config, roleCfg, boardContextPrompt)
+            ? buildWorkerPrompt(params.prompt, config, roleCfg, boardContextPrompt, { resolvedSkills })
             : undefined;
+          const pendingRolePrompt = params.prompt === undefined && (roleCfg || resolvedSkills.items.length > 0)
+            ? {
+                config,
+                ...(roleCfg ? { role: roleCfg } : {}),
+                ...(params.skills !== undefined ? { skills: [...params.skills] } : {}),
+                boardContext: boardContextPrompt,
+                boardRole: params.boardRole ?? 'execute',
+              }
+            : undefined;
+          const startSkillMeta = skillReceiptMeta(resolvedSkills);
 
           try {
             checkOperation(operation);
@@ -2905,7 +2950,7 @@ export default function (pi: ExtensionAPI) {
                 ensureTask(discoveredId, {
                   ...(taskName ? { name: taskName } : {}),
                   ...(roleCfg ? { role: roleCfg.name } : {}),
-                  ...(roleCfg && params.prompt === undefined ? { pendingRolePrompt: { config, role: roleCfg, boardContext: boardContextPrompt, boardRole: params.boardRole ?? 'execute' } } : {}),
+                  ...(pendingRolePrompt ? { pendingRolePrompt } : {}),
                   provider,
                   mode: 'native',
                   ...(discovered.launchTokenOnly ? { launchTokenOnly: true } : {}),
@@ -2957,6 +3002,7 @@ export default function (pi: ExtensionAPI) {
                     pane: started.pane,
                     ...(taskName ? { name: taskName } : {}),
                     ...(roleCfg ? { role: roleCfg.name } : {}),
+                    ...startSkillMeta,
                     ...nativeModelMeta,
                     ...(boardItem ? { boardItem } : {}),
                     accepted: true,
@@ -2978,6 +3024,7 @@ export default function (pi: ExtensionAPI) {
                     pane: started.pane,
                     ...(taskName ? { name: taskName } : {}),
                     ...(roleCfg ? { role: roleCfg.name } : {}),
+                    ...startSkillMeta,
                     ...nativeModelMeta,
                     ...(boardItem ? { boardItem } : {}),
                     ...delivered,
@@ -2990,6 +3037,7 @@ export default function (pi: ExtensionAPI) {
                   pane: started.pane,
                   ...(taskName ? { name: taskName } : {}),
                   ...(roleCfg ? { role: roleCfg.name } : {}),
+                  ...startSkillMeta,
                   ...nativeModelMeta,
                   ...(boardItem ? { boardItem } : {}),
                 });
@@ -3040,7 +3088,7 @@ export default function (pi: ExtensionAPI) {
             ensureTask(started.id, {
               ...(taskName ? { name: taskName } : {}),
               ...(roleCfg ? { role: roleCfg.name } : {}),
-              ...(roleCfg && params.prompt === undefined ? { pendingRolePrompt: { config, role: roleCfg, boardContext: boardContextPrompt, boardRole: params.boardRole ?? 'execute' } } : {}),
+              ...(pendingRolePrompt ? { pendingRolePrompt } : {}),
               provider,
               mode: 'managed',
               historyStartsEmpty: true,
@@ -3069,6 +3117,7 @@ export default function (pi: ExtensionAPI) {
                 ...publicStarted,
                 ...(taskName ? { name: taskName } : {}),
                 ...(roleCfg ? { role: roleCfg.name } : {}),
+                ...startSkillMeta,
                 ...managedModelMeta,
                 ...(boundItem ? { boardItem: boundItem } : {}),
                 ...delivered,
@@ -3078,6 +3127,7 @@ export default function (pi: ExtensionAPI) {
               ...publicStarted,
               ...(taskName ? { name: taskName } : {}),
               ...(roleCfg ? { role: roleCfg.name } : {}),
+              ...startSkillMeta,
               ...managedModelMeta,
               ...(boundItem ? { boardItem: boundItem } : {}),
             });

@@ -322,3 +322,135 @@ test('legacy FIFO config does not block roles and regular legacy links remain re
   assert.equal(linked.status, 0, linked.stderr);
   assert.ok(JSON.parse(linked.stdout).roles.some(role => role.name === 'legacy'));
 });
+
+test('start --skill validates before launch, supports repeated and comma-separated skills, injects into native and managed starts, and reports injectedSkills in --json', async t => {
+  const f = await fixture(t);
+  const skillsDir = join(f.root, 'skills');
+  await Promise.all([
+    mkdir(join(skillsDir, 'alpha'), { recursive: true }),
+    mkdir(join(skillsDir, 'beta'), { recursive: true }),
+    mkdir(join(skillsDir, 'gamma'), { recursive: true }),
+  ]);
+  await writeFile(join(skillsDir, 'alpha', 'SKILL.md'), '# Alpha\nAlpha rule.\n');
+  await writeFile(join(skillsDir, 'beta', 'SKILL.md'), '# Beta\nBeta rule.\n');
+  await writeFile(join(skillsDir, 'gamma', 'SKILL.md'), '# Gamma\nGamma rule.\n');
+  await writeFile(join(f.project, '.perch', 'config.yml'), [
+    'roles:',
+    '  scout:',
+    '    provider: omp',
+    '    model: project-model:high',
+    '    write: false',
+    '    defaultSkills: [alpha, missing-default]',
+    '',
+  ].join('\n'));
+  f.env.PERCH_SKILLS_DIR = skillsDir;
+
+  // 1. 非法/缺失 --skill 启动前失败，不打开任何窗格
+  for (const args of [
+    ['start', '--role', 'scout', '--skill', '../escape', '--cwd', f.project, '--native', '--pane', 'right', '--json'],
+    ['start', '--role', 'scout', '--skill', 'absent-skill', '--cwd', f.project, '--native', '--pane', 'right', '--json'],
+    ['start', '--role', 'scout', '--skill', '', '--cwd', f.project, '--native', '--pane', 'right', '--json'],
+    ['start', '--role', 'scout', '--skill', 'beta,', '--cwd', f.project, '--native', '--pane', 'right', '--json'],
+  ]) {
+    const failed = f.run(...args);
+    assert.notEqual(failed.status, 0, JSON.stringify(args));
+  }
+  assert.deepEqual(await f.panes(), []);
+
+  // 2. 原生启动：支持多次 --skill 与逗号分隔，合并 defaultSkills 去重，并在 --json 中透出 injectedSkills / missingDefaultSkills
+  const nativeRes = f.run(
+    'start', '--role', 'scout', '--skill', 'beta,gamma', '--skill', 'alpha',
+    'inspect repo', '--cwd', f.project, '--native', '--pane', 'right', '--json',
+  );
+  assert.equal(nativeRes.status, 0, nativeRes.stderr);
+  const nativeJson = JSON.parse(nativeRes.stdout);
+  assert.deepEqual(nativeJson.injectedSkills, ['alpha', 'beta', 'gamma']);
+  assert.deepEqual(nativeJson.missingDefaultSkills, ['missing-default']);
+  const [nativePane] = await f.panes();
+  const wrappedPrompt = nativePane.at(-1);
+  assert.ok(wrappedPrompt.includes('[Skill: alpha |'));
+  assert.ok(wrappedPrompt.includes('[Skill: beta |'));
+  assert.ok(wrappedPrompt.includes('[Skill: gamma |'));
+  assert.ok(wrappedPrompt.endsWith('inspect repo'));
+
+  // 3. 无 --role 原生启动也可通过 --skill 注入
+  const plainNative = f.run('start', 'omp', '--skill', 'beta', 'plain task', '--cwd', f.project, '--native', '--pane', 'right', '--json');
+  assert.equal(plainNative.status, 0, plainNative.stderr);
+  assert.deepEqual(JSON.parse(plainNative.stdout).injectedSkills, ['beta']);
+  const plainPrompt = (await f.panes()).at(-1).at(-1);
+  assert.ok(plainPrompt.includes('[Skill: beta |'));
+  assert.ok(plainPrompt.endsWith('plain task'));
+
+  // 4. 托管启动：注入 PERCH_PENDING_ROLE_PREFIX 并在 --json 中透出 injectedSkills
+  const prefixDump = join(f.root, 'pending-prefix.txt');
+  const preload = join(f.root, 'capture-prefix.mjs');
+  const id = 'omp:22222222-2222-4222-8222-222222222222';
+  await writeFile(preload, `
+    import cp from 'node:child_process';
+    import fs from 'node:fs';
+    import { EventEmitter } from 'node:events';
+    import { syncBuiltinESMExports } from 'node:module';
+    const original = cp.spawn;
+    cp.spawn = (cmd, args, opts) => {
+      if (!args.some(arg => String(arg).endsWith('omp-rpc-bridge.mjs'))) return original(cmd, args, opts);
+      fs.writeFileSync(${JSON.stringify(prefixDump)}, process.env.PERCH_PENDING_ROLE_PREFIX ?? '');
+      const child = Object.assign(new EventEmitter(), { pid: 456, exitCode: null, signalCode: null, connected: true,
+        send(value, callback) { queueMicrotask(() => { callback?.(); child.emit('message', { accepted: value.accept }); }); },
+        disconnect() { this.connected = false; this.emit('disconnect'); }, unref() {} });
+      queueMicrotask(() => child.emit('message', { ready: true, startupToken: 'tok', session: { id: ${JSON.stringify(id)}, provider: 'omp', send: true, wait: true, close: true, _runtimeId: 'omp:456:bbbb' } }));
+      return child;
+    };
+    syncBuiltinESMExports();
+  `);
+  const managedRes = spawnSync(
+    process.execPath,
+    [cli, 'start', '--role', 'scout', '--skill', 'beta', '--cwd', f.project, '--json'],
+    { env: { ...f.env, NODE_OPTIONS: `--import=${preload}` }, encoding: 'utf8', timeout: 5000 },
+  );
+  assert.equal(managedRes.status, 0, managedRes.stderr);
+  const managedJson = JSON.parse(managedRes.stdout);
+  assert.equal(managedJson.id, id);
+  assert.deepEqual(managedJson.injectedSkills, ['alpha', 'beta']);
+  assert.deepEqual(managedJson.missingDefaultSkills, ['missing-default']);
+  const capturedPrefix = await readFile(prefixDump, 'utf8');
+  assert.ok(capturedPrefix.includes('[Role: scout'));
+  assert.ok(capturedPrefix.includes('[Skill: alpha |'));
+  assert.ok(capturedPrefix.includes('[Skill: beta |'));
+});
+
+test('CLI native start without initial prompt rejects explicit --skill and only reports injectedSkills when role bootstrap binds reliably', async t => {
+  const f = await fixture(t);
+  const skillsDir = join(f.root, 'skills');
+  await mkdir(join(skillsDir, 'alpha'), { recursive: true });
+  await mkdir(join(skillsDir, 'beta'), { recursive: true });
+  await writeFile(join(skillsDir, 'alpha', 'SKILL.md'), '# Alpha\nAlpha rule.\n');
+  await writeFile(join(skillsDir, 'beta', 'SKILL.md'), '# Beta\nBeta rule.\n');
+  await writeFile(join(f.bin, 'codex'), '#!/bin/sh\nexit 90\n', { mode: 0o755 });
+  await writeFile(join(f.project, '.perch', 'config.yml'), [
+    'roles:',
+    '  scout:',
+    '    provider: omp',
+    '    defaultSkills: [alpha]',
+    '  codex-scout:',
+    '    provider: codex',
+    '    defaultSkills: [alpha]',
+    '',
+  ].join('\n'));
+  f.env.PERCH_SKILLS_DIR = skillsDir;
+
+  // 1. native 无初始 prompt + 显式 --skill 必须启动前 fail-fast，不打开任何窗格
+  const rejected = f.run('start', '--role', 'scout', '--skill', 'beta', '--cwd', f.project, '--native', '--pane', 'right', '--json');
+  assert.notEqual(rejected.status, 0);
+  assert.match(rejected.stderr, /--skill with --native requires an initial prompt/i);
+  assert.deepEqual(await f.panes(), []);
+
+  // 2. native OMP 带 --role 无 prompt：有可靠 roleBootstrap，报告 defaultSkills
+  const ompDirect = f.run('start', '--role', 'scout', '--cwd', f.project, '--native', '--pane', 'right', '--json');
+  assert.equal(ompDirect.status, 0, ompDirect.stderr);
+  assert.deepEqual(JSON.parse(ompDirect.stdout).injectedSkills, ['alpha']);
+
+  // 3. native Codex 带 --role 无 prompt：无法安全绑定后续首条消息，绝不虚报 injectedSkills
+  const codexDirect = f.run('start', '--role', 'codex-scout', '--cwd', f.project, '--native', '--pane', 'right', '--json');
+  assert.equal(codexDirect.status, 0, codexDirect.stderr);
+  assert.equal(JSON.parse(codexDirect.stdout).injectedSkills, undefined);
+});

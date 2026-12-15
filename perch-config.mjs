@@ -1,9 +1,14 @@
-import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const MAX_PROMPT_FILE_BYTES = 256 * 1024;
+const VALID_SKILL_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const MAX_SKILL_READ_BYTES = 64 * 1024;
+const MAX_SKILL_FILE_BYTES = 16 * 1024;
+const MAX_SKILLS_TOTAL_BYTES = 32 * 1024;
+const MAX_INJECTED_SKILLS = 8;
 
 /** @param {string} raw @returns {string} */
 function stripInlineComment(raw) {
@@ -427,7 +432,12 @@ export function renderRolesTable(roles) {
   for (const role of entries) {
     const label = role.label ?? role.name;
     const write = role.write === false ? '只读' : role.write === true ? '可写' : '默认';
-    const desc = [role.capabilities, role.constraints, role.reviewMode ? `自动评审（${role.reviewMode}）：其建议会以 [Perch review: ${role.name}] 到达` : undefined].filter(Boolean).join('；') || '—';
+    const desc = [
+      role.capabilities,
+      role.constraints,
+      role.defaultSkills?.length ? `默认技能：${role.defaultSkills.join(', ')}` : undefined,
+      role.reviewMode ? `自动评审（${role.reviewMode}）：其建议会以 [Perch review: ${role.name}] 到达` : undefined,
+    ].filter(Boolean).join('；') || '—';
     rows.push(`| \`${role.name}\` | ${label} | \`${role.provider}\` | \`${role.model ?? 'default'}\` | ${write} | ${desc.replaceAll('|', '\\|')} |`);
   }
   return rows.join('\n');
@@ -572,6 +582,9 @@ function parseRoleEntry(name, raw, modelRoles) {
   const provider = typeof obj.provider === 'string' ? obj.provider.trim() : undefined;
   if (!provider || !PROVIDERS.has(provider)) return undefined;
   const model = typeof obj.model === 'string' ? resolveModelAlias(obj.model, modelRoles) : undefined;
+  const defaultSkills = Array.isArray(obj.defaultSkills)
+    ? [...new Set(obj.defaultSkills.filter(item => typeof item === 'string' && item.trim().length > 0).map(item => item.trim()))]
+    : [];
   return {
     name,
     provider,
@@ -582,6 +595,7 @@ function parseRoleEntry(name, raw, modelRoles) {
     ...(typeof obj.capabilities === 'string' && obj.capabilities.trim() ? { capabilities: obj.capabilities.trim() } : {}),
     ...(typeof obj.constraints === 'string' && obj.constraints.trim() ? { constraints: obj.constraints.trim() } : {}),
     ...(typeof obj.promptPrefix === 'string' && obj.promptPrefix.trim() ? { promptPrefix: obj.promptPrefix.trim() } : {}),
+    ...(defaultSkills.length ? { defaultSkills } : {}),
     ...(obj.reviewMode === 'turn' || obj.reviewMode === 'agent-end' ? { reviewMode: obj.reviewMode } : {}),
     ...(typeof obj.reviewPrompt === 'string' && obj.reviewPrompt.trim() ? { reviewPrompt: obj.reviewPrompt.trim().slice(0, 4000) } : {}),
     ...(typeof obj.reviewMinChars === 'number' && Number.isSafeInteger(obj.reviewMinChars) && obj.reviewMinChars >= 0 && obj.reviewMinChars <= 100000
@@ -654,13 +668,23 @@ export function loadPerchConfig(options = {}) {
   const projectPerch = asRecord(projectDoc?.perch);
   const standaloneProjectPerch = normalizeStandaloneSection(standaloneProjectDoc);
   const layers = [
-    { section: globalPerch, path: globalPath },
-    { section: standaloneGlobalPerch, path: standaloneGlobalPath },
-    { section: projectPerch, path: projectPath },
-    { section: standaloneProjectPerch, path: standaloneProjectPath },
+    { section: globalPerch, path: globalPath, scope: 'global', baseDir: agentDir },
+    { section: standaloneGlobalPerch, path: standaloneGlobalPath, scope: 'global', baseDir: perchDir },
+    { section: projectPerch, path: projectPath, scope: 'project', baseDir: projectBase },
+    { section: standaloneProjectPerch, path: standaloneProjectPath, scope: 'project', baseDir: projectBase },
   ];
   const sources = layers.filter(layer => layer.section && layer.path).map(layer => layer.path);
   const merged = Object.assign({}, ...layers.map(layer => layer.section));
+  let skillsDir;
+  let skillsDirScope;
+  let skillsDirBaseDir;
+  for (const layer of layers) {
+    if (typeof layer.section?.skillsDir === 'string' && layer.section.skillsDir.trim()) {
+      skillsDir = layer.section.skillsDir.trim();
+      skillsDirScope = layer.scope;
+      skillsDirBaseDir = layer.baseDir;
+    }
+  }
 
   const rawLayout = typeof merged.layout === 'string' ? merged.layout.trim() : 'stack';
   const layout = LAYOUTS.has(rawLayout) ? rawLayout : 'stack';
@@ -747,22 +771,328 @@ export function loadPerchConfig(options = {}) {
     systemPromptCandidates,
     appendPromptLayers,
     ...(typeof merged.workerPromptPrefix === 'string' && merged.workerPromptPrefix.trim() ? { workerPromptPrefix: merged.workerPromptPrefix.trim() } : {}),
+    ...(skillsDir ? { skillsDir, skillsDirScope, skillsDirBaseDir } : {}),
     board,
     roles,
     sources,
   };
 }
 
-// 1. 避免重复前置 worker 提示词；2. 追加角色提示与只读约束；3. 保留看板上下文和用户原文。
-export function buildWorkerPrompt(rawPrompt, config, roleCfg, boardContext) {
+/** @param {string} name @returns {boolean} */
+function isValidSkillName(name) {
+  return typeof name === 'string' && VALID_SKILL_NAME.test(name) && !name.includes('..');
+}
+
+/** @param {string} targetPath @param {string} baseDir @returns {boolean} */
+function isLexicallyWithinDir(targetPath, baseDir) {
+  const absBase = resolve(baseDir);
+  const absTarget = resolve(targetPath);
+  return absTarget === absBase || absTarget.startsWith(absBase.endsWith(sep) ? absBase : `${absBase}${sep}`);
+}
+
+/** @param {string} targetPath @param {string} projectBase @returns {boolean} */
+function isProjectPathAllowed(targetPath, projectBase) {
+  if (existsSync(targetPath)) return isWithinDir(targetPath, projectBase);
+  try {
+    // 悬空符号链接一律拒绝，避免绕过目录边界。
+    if (lstatSync(targetPath).isSymbolicLink()) return false;
+  } catch { /* 路径尚不存在，继续按词法边界校验 */ }
+  if (isLexicallyWithinDir(targetPath, projectBase)) return true;
+  try {
+    return isLexicallyWithinDir(targetPath, realpathSync(projectBase));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 解析技能根目录，优先级：env.PERCH_SKILLS_DIR > config.skillsDir > ~/.agents/skills。
+ * 项目层配置的 skillsDir 相对路径按所属项目根目录解析，且禁止逃逸项目目录。
+ * @param {import('./perch-config.ts').PerchModeConfig | undefined} config
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {string}
+ */
+export function resolveSkillsDir(config, env = process.env) {
+  const envDir = env?.PERCH_SKILLS_DIR?.trim();
+  const home = env?.HOME ? resolve(env.HOME) : resolve(homedir());
+  if (envDir) {
+    if (envDir === '~') return home;
+    if (envDir.startsWith('~/')) return join(home, envDir.slice(2));
+    return resolve(envDir);
+  }
+  const configDir = config?.skillsDir?.trim();
+  if (configDir) {
+    const baseDir = config?.skillsDirBaseDir ?? process.cwd();
+    const resolved = configDir === '~'
+      ? home
+      : configDir.startsWith('~/')
+        ? join(home, configDir.slice(2))
+        : isAbsolute(configDir)
+          ? resolve(configDir)
+          : resolve(baseDir, configDir);
+    if (config?.skillsDirScope === 'project' && config?.skillsDirBaseDir && !isProjectPathAllowed(resolved, config.skillsDirBaseDir)) {
+      throw new Error(`Project skillsDir cannot escape project root: ${configDir}`);
+    }
+    return resolved;
+  }
+  return join(home, '.agents', 'skills');
+}
+
+/** @param {Buffer} buf @returns {Buffer} */
+function trimIncompleteUtf8Tail(buf) {
+  if (!buf.length) return buf;
+  let i = buf.length - 1;
+  while (i >= 0 && i >= buf.length - 4 && (buf[i] & 0xc0) === 0x80) i--;
+  if (i < 0) return buf;
+  const lead = buf[i];
+  const expected = lead < 0x80 ? 1 : (lead & 0xe0) === 0xc0 ? 2 : (lead & 0xf0) === 0xe0 ? 3 : (lead & 0xf8) === 0xf0 ? 4 : 1;
+  return buf.length - i < expected ? buf.subarray(0, i) : buf;
+}
+
+/**
+ * 有界读取常规 SKILL.md 文件：拒绝非普通文件、项目越界软链以及含 NUL 字节的内容。
+ * @param {string} filePath
+ * @param {string | undefined} projectConfineRoot
+ * @returns {{ text: string; fileTruncated: boolean } | { escaped: true } | undefined}
+ */
+function readRegularSkillFile(filePath, projectConfineRoot) {
+  try {
+    const info = statSync(filePath);
+    if (!info.isFile()) return undefined;
+    if (projectConfineRoot && !isWithinDir(filePath, projectConfineRoot)) return { escaped: true };
+    const fd = openSync(filePath, constants.O_RDONLY | constants.O_NONBLOCK);
+    try {
+      const opened = fstatSync(fd);
+      if (!opened.isFile()) return undefined;
+      // 最多读取 MAX_SKILL_READ_BYTES + 1 字节，既避免大文件内存放大又能判定是否超长截断。
+      const buf = Buffer.allocUnsafe(MAX_SKILL_READ_BYTES + 1);
+      let total = 0;
+      while (total < buf.length) {
+        const bytesRead = readSync(fd, buf, total, buf.length - total, null);
+        if (bytesRead <= 0) break;
+        total += bytesRead;
+      }
+      const fileTruncated = total > MAX_SKILL_READ_BYTES;
+      const slice = buf.subarray(0, fileTruncated ? MAX_SKILL_READ_BYTES : total);
+      if (slice.includes(0)) return undefined;
+      const safeSlice = fileTruncated ? trimIncompleteUtf8Tail(slice) : slice;
+      return { text: safeSlice.toString('utf8'), fileTruncated };
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return undefined;
+  }
+}
+
+/** @param {string} raw @returns {string} */
+function cleanSkillMarkdown(raw) {
+  const normalized = raw.replace(/\r\n/g, '\n');
+  const withoutFrontmatter = stripMarkdownFrontmatter(normalized);
+  return withoutFrontmatter.replace(/\n---[ \t]*\n+\*\*team-context metadata\*\*[\s\S]*$/, '').trim();
+}
+
+/**
+ * 按 Unicode 码点边界安全截断字符串，确保 UTF-8 字节数不超过 maxBytes。
+ * @param {string} text
+ * @param {number} maxBytes
+ * @returns {{ text: string; truncated: boolean }}
+ */
+function truncateUtf8Safe(text, maxBytes) {
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return { text, truncated: false };
+  if (maxBytes <= 0) return { text: '', truncated: true };
+  let bytes = 0;
+  let end = 0;
+  for (const ch of text) {
+    const chBytes = Buffer.byteLength(ch, 'utf8');
+    if (bytes + chBytes > maxBytes) break;
+    bytes += chBytes;
+    end += ch.length;
+  }
+  return { text: text.slice(0, end), truncated: true };
+}
+
+/** @param {string} name @param {string} filePath @returns {string} */
+function formatSkillHeader(name, filePath) {
+  return `[Skill: ${name} | ${filePath}]\n以下为预加载的 \`${name}\` 技能主入口（路径：\`${filePath}\`），请严格遵循其中规则；如需查阅同目录 \`references/\` 或 \`scripts/\`，请直接基于该路径所在目录按需读取。`;
+}
+
+/** @param {string} name @param {string} filePath @param {string} notice @returns {string} */
+function formatCompactSkillNotice(name, filePath, notice) {
+  return `[Skill: ${name} | ${filePath}]\n${notice}`;
+}
+
+/**
+ * 统一构造三端回执的技能元数据字段，无内容时返回空对象。
+ * @param {import('./perch-config.ts').ResolvedWorkerSkills | undefined | null} resolved
+ * @returns {{ injectedSkills?: string[]; missingDefaultSkills?: string[] }}
+ */
+export function skillReceiptMeta(resolved) {
+  return {
+    ...(resolved?.injectedSkills?.length ? { injectedSkills: resolved.injectedSkills } : {}),
+    ...(resolved?.missingDefaultSkills?.length ? { missingDefaultSkills: resolved.missingDefaultSkills } : {}),
+  };
+}
+
+/**
+ * 合并角色 defaultSkills 与显式 skills，校验名称并读取轻量主 SKILL.md。
+ * 显式 skills 非法、超限或缺失时立即抛错；角色 defaultSkills 缺失时记录到 missingDefaultSkills 不崩溃。
+ * @param {{ config?: import('./perch-config.ts').PerchModeConfig; roleCfg?: import('./perch-config.ts').PerchRoleConfig; skills?: unknown; env?: NodeJS.ProcessEnv }} [params]
+ * @returns {import('./perch-config.ts').ResolvedWorkerSkills}
+ */
+export function resolveWorkerSkills(params = {}) {
+  const { config, roleCfg, skills, env = process.env } = params;
+  const explicitSkills = [];
+  if (skills !== undefined) {
+    if (!Array.isArray(skills)) throw new Error('skills must be an array of skill names');
+    for (const item of skills) {
+      if (typeof item !== 'string') throw new Error(`Invalid skill name: ${JSON.stringify(item)}`);
+      const name = item.trim();
+      if (!isValidSkillName(name)) throw new Error(`Invalid skill name: ${JSON.stringify(item)}`);
+      explicitSkills.push(name);
+    }
+  }
+  const explicitSet = new Set(explicitSkills);
+  const defaultRaw = Array.isArray(roleCfg?.defaultSkills) ? roleCfg.defaultSkills : [];
+  let ordered = [];
+  const seen = new Set();
+  const missingDefaultSkills = [];
+  for (const raw of defaultRaw) {
+    if (typeof raw !== 'string') continue;
+    const name = raw.trim();
+    if (!name || seen.has(name)) continue;
+    if (!isValidSkillName(name)) {
+      if (!explicitSet.has(name)) missingDefaultSkills.push(name);
+      seen.add(name);
+      continue;
+    }
+    seen.add(name);
+    ordered.push({ name, explicit: explicitSet.has(name) });
+  }
+  for (const name of explicitSkills) {
+    if (seen.has(name)) continue;
+    seen.add(name);
+    ordered.push({ name, explicit: true });
+  }
+  if (ordered.length > MAX_INJECTED_SKILLS) {
+    if (explicitSkills.length > 0) {
+      throw new Error(`Too many skills requested: ${ordered.length} exceeds limit of ${MAX_INJECTED_SKILLS}`);
+    }
+    ordered = ordered.slice(0, MAX_INJECTED_SKILLS);
+  }
+
+  const skillsRoot = resolveSkillsDir(config, env);
+  const projectConfineRoot = !env?.PERCH_SKILLS_DIR?.trim() && config?.skillsDirScope === 'project'
+    ? config.skillsDirBaseDir
+    : undefined;
+
+  // 先预读并过滤，准确知道有效技能列表后再按总字节上限（含 header/notice/分隔符）严格分配预算。
+  const loaded = [];
+  for (const entry of ordered) {
+    const filePath = join(skillsRoot, entry.name, 'SKILL.md');
+    const readResult = readRegularSkillFile(filePath, projectConfineRoot);
+    if (!readResult || 'escaped' in readResult) {
+      if (entry.explicit) {
+        if (readResult && 'escaped' in readResult) {
+          throw new Error(`Skill "${entry.name}" cannot escape project root: ${filePath}`);
+        }
+        throw new Error(`Skill "${entry.name}" not found or unreadable at ${filePath}`);
+      }
+      missingDefaultSkills.push(entry.name);
+      continue;
+    }
+    loaded.push({
+      ...entry,
+      filePath,
+      cleaned: cleanSkillMarkdown(readResult.text),
+      fileTruncated: readResult.fileTruncated,
+      notice: `（已截断，完整内容请直接读取 \`${filePath}\`）`,
+    });
+  }
+
+  const compactSizes = loaded.map(entry => Buffer.byteLength(formatCompactSkillNotice(entry.name, entry.filePath, entry.notice), 'utf8'));
+  const items = [];
+  const injectedSkills = [];
+  let usedBytes = 0;
+  for (let i = 0; i < loaded.length; i++) {
+    const entry = loaded[i];
+    const sepBytes = items.length > 0 ? 2 : 0;
+    let reservedForRest = 0;
+    for (let j = i + 1; j < loaded.length; j++) reservedForRest += 2 + compactSizes[j];
+
+    const header = formatSkillHeader(entry.name, entry.filePath);
+    const headerBytes = Buffer.byteLength(header, 'utf8');
+    const noticeBytes = Buffer.byteLength(entry.notice, 'utf8');
+    const noticeInline = `\n\n${entry.notice}`;
+    const noticeInlineBytes = Buffer.byteLength(noticeInline, 'utf8');
+    const availBlockBytes = MAX_SKILLS_TOTAL_BYTES - usedBytes - sepBytes - reservedForRest;
+    const contentBudget = Math.min(MAX_SKILL_FILE_BYTES, availBlockBytes - headerBytes - 2);
+
+    let content;
+    let truncated = entry.fileTruncated;
+    let block;
+    if (!entry.fileTruncated && Buffer.byteLength(entry.cleaned, 'utf8') <= contentBudget) {
+      content = entry.cleaned;
+      block = content ? `${header}\n\n${content}` : header;
+    } else if (contentBudget >= noticeBytes) {
+      truncated = true;
+      if (contentBudget > noticeInlineBytes) {
+        const sliced = truncateUtf8Safe(entry.cleaned, contentBudget - noticeInlineBytes).text.trimEnd();
+        content = sliced ? `${sliced}${noticeInline}` : entry.notice;
+      } else {
+        content = entry.notice;
+      }
+      block = `${header}\n\n${content}`;
+    } else {
+      truncated = true;
+      content = entry.notice;
+      block = formatCompactSkillNotice(entry.name, entry.filePath, entry.notice);
+    }
+
+    usedBytes += sepBytes + Buffer.byteLength(block, 'utf8');
+    items.push({
+      name: entry.name,
+      path: entry.filePath,
+      content,
+      truncated,
+      source: entry.explicit ? 'explicit' : 'default',
+      block,
+    });
+    injectedSkills.push(entry.name);
+  }
+
+  return {
+    skillsRoot,
+    items,
+    injectedSkills,
+    missingDefaultSkills,
+    prompt: items.map(item => item.block).join('\n\n'),
+  };
+}
+
+// 1. 避免重复前置 worker 提示词；2. 追加角色提示、只读约束与预加载技能（幂等去重）；3. 保留看板上下文和用户原文。
+export function buildWorkerPrompt(rawPrompt, config, roleCfg, boardContext, options) {
   const parts = [];
-  if (config.workerPromptPrefix && !rawPrompt.includes(config.workerPromptPrefix.slice(0, 24))) parts.push(config.workerPromptPrefix);
+  if (config?.workerPromptPrefix && !rawPrompt.includes(config.workerPromptPrefix.slice(0, 24))) parts.push(config.workerPromptPrefix);
   if (roleCfg) {
     const roleHints = [];
     if (roleCfg.promptPrefix) roleHints.push(roleCfg.promptPrefix);
     if (roleCfg.write === false) roleHints.push('只读边界：本轮禁止修改源码、配置文件或执行提交/推送。');
     if (roleCfg.constraints) roleHints.push(`角色约束：${roleCfg.constraints}`);
     if (roleHints.length) parts.push(`[Role: ${roleCfg.name}${roleCfg.label ? ` / ${roleCfg.label}` : ''}]\n${roleHints.join('\n')}`);
+  }
+  const hasSkillsInput = options?.resolvedSkills !== undefined || options?.skills !== undefined || Boolean(roleCfg?.defaultSkills?.length);
+  if (hasSkillsInput) {
+    const resolved = options?.resolvedSkills ?? resolveWorkerSkills({
+      config,
+      roleCfg,
+      skills: options?.skills,
+      env: options?.env,
+    });
+    const skillBlocks = resolved.items
+      .filter(item => !rawPrompt.includes(`[Skill: ${item.name} |`))
+      .map(item => item.block);
+    if (skillBlocks.length) parts.push(skillBlocks.join('\n\n'));
   }
   if (boardContext) parts.push(boardContext);
   parts.push(rawPrompt);
