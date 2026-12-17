@@ -120,9 +120,9 @@ function assignStateError(item: Pick<ItemRow, 'state' | 'owner' | 'reviewer'>, r
     const next = item.state === 'working'
       ? `already assigned to ${item.owner ?? 'a worker'} — use perch op=send instead of re-assigning, or board op=release first`
       : item.state === 'awaiting_review'
-        ? 'assign role="review", approve/accept, or cancel instead'
+        ? 'assign role="review", approve/accept, reopen, complete, or cancel instead'
         : item.state === 'reviewing'
-          ? 'approve, reject, or release first'
+          ? 'approve, reject, reopen, or release first'
           : 'item is closed — create a new item instead';
     return stateError('item is not unassigned', item, next);
   }
@@ -156,6 +156,18 @@ function reviewNextHint(state: ItemState): string {
   if (state === 'unassigned') return 'assign role="execute" and submit first';
   if (state === 'working') return 'submit first before reviewing/approving';
   if (state === 'awaiting_review') return 'assign role="review" first to reject, or manager can approve/accept directly';
+  return 'item is already closed';
+}
+
+function reopenNextHint(state: ItemState): string {
+  if (state === 'unassigned') return 'already unassigned; assign role="execute" instead';
+  if (state === 'working') return 'already working; use perch op=send to follow up or op=release first';
+  return 'item is closed — create a new item instead';
+}
+
+function completeNextHint(state: ItemState): string {
+  if (state === 'unassigned') return 'assign an executor first or cancel it';
+  if (state === 'reviewing') return 'approve, reject, reopen, or release the active review first';
   return 'item is already closed';
 }
 
@@ -496,7 +508,7 @@ export class BoardStore {
         SELECT target, target_id, actor, text, at, kind, attempt, stale FROM history
         WHERE target = 'item' AND target_id = ? AND (
           kind = 'progress_handoff' OR
-          id IN (SELECT id FROM history WHERE target = 'item' AND target_id = ? AND kind IN ('submit', 'reject') ORDER BY id DESC LIMIT 2) OR
+          id IN (SELECT id FROM history WHERE target = 'item' AND target_id = ? AND kind IN ('submit', 'reject', 'reopen') ORDER BY id DESC LIMIT 2) OR
           id IN (SELECT MAX(id) FROM history WHERE target = 'item' AND target_id = ? AND kind = 'progress' GROUP BY attempt, actor)
         )
         ORDER BY id DESC
@@ -928,6 +940,55 @@ export class BoardStore {
           this.db.query("UPDATE items SET state = 'unassigned', owner = NULL, reviewer = NULL WHERE id = ?").run(item.id);
         }
         this.record('item', item.id, actor.id, `Rejected to ${cmd.target}: ${text}`, 'reject', item.attempt);
+        return;
+      }
+      case 'reopen': {
+        this.requireManager(actor);
+        const item = this.item(cmd.item);
+        this.requireNoPendingSpawn(item.id);
+        if (item.state !== 'awaiting_review' && item.state !== 'reviewing') {
+          throw stateError('item cannot be reopened', item, reopenNextHint(item.state));
+        }
+        const target = cmd.target ?? 'same';
+        if (target !== 'same' && target !== 'pool') throw new Error('reopen target must be same or pool');
+        const text = required(cmd.text, 'reason');
+        if (target === 'same') {
+          if (!item.owner) throw new Error('there is no executor to reopen');
+          const nextAttempt = item.attempt + 1;
+          if (item.owner !== 'main' && item.owner !== 'user') {
+            const existing = this.bindingRowForWorker(item.owner);
+            if (existing && existing.item !== item.id && this.isActiveBinding(existing, existing.worker)) {
+              throw new Error('executor is currently assigned to another active item; use target="pool" instead');
+            }
+            if (existing && existing.item === item.id && existing.role === 'execute') {
+              this.db.query('UPDATE bindings SET attempt = ? WHERE worker = ?').run(nextAttempt, existing.worker);
+            } else {
+              if (existing && existing.worker !== item.owner) {
+                this.db.query('DELETE FROM bindings WHERE worker = ?').run(existing.worker);
+              }
+              this.db.query(
+                "INSERT INTO bindings(worker,item,role,attempt,initial_attempt) VALUES(?,?,'execute',?,?) ON CONFLICT(worker) WHERE worker NOT IN ('main', 'user') DO UPDATE SET item=excluded.item, role='execute', attempt=excluded.attempt, initial_attempt=CASE WHEN bindings.item = excluded.item THEN MIN(bindings.initial_attempt, excluded.initial_attempt) ELSE excluded.initial_attempt END, director=CASE WHEN bindings.item = excluded.item THEN bindings.director ELSE NULL END",
+              ).run(item.owner, item.id, nextAttempt, nextAttempt);
+            }
+          }
+          this.db.query("UPDATE items SET state = 'working', reviewer = NULL, attempt = ? WHERE id = ?")
+            .run(nextAttempt, item.id);
+        } else {
+          this.db.query("UPDATE items SET state = 'unassigned', owner = NULL, reviewer = NULL WHERE id = ?").run(item.id);
+        }
+        this.record('item', item.id, actor.id, `Reopened to ${target}: ${text}`, 'reopen', item.attempt);
+        return;
+      }
+      case 'complete': {
+        this.requireManager(actor);
+        const item = this.item(cmd.item);
+        this.requireNoPendingSpawn(item.id);
+        if (item.state !== 'working' && item.state !== 'awaiting_review') {
+          throw stateError('item cannot be completed directly', item, completeNextHint(item.state));
+        }
+        const text = required(cmd.text, 'evidence');
+        this.db.query("UPDATE items SET state = 'done', reviewer = NULL WHERE id = ?").run(item.id);
+        this.record('item', item.id, actor.id, `Completed: ${text}`, 'complete', item.attempt);
         return;
       }
       case 'release': {

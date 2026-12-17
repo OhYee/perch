@@ -592,6 +592,7 @@ function parseRoleEntry(name, raw, modelRoles) {
     ...(model ? { model } : {}),
     ...(typeof obj.native === 'boolean' ? { native: obj.native } : {}),
     ...(typeof obj.write === 'boolean' ? { write: obj.write } : {}),
+    ...(typeof obj.boardAutoCreate === 'boolean' ? { boardAutoCreate: obj.boardAutoCreate } : {}),
     ...(typeof obj.capabilities === 'string' && obj.capabilities.trim() ? { capabilities: obj.capabilities.trim() } : {}),
     ...(typeof obj.constraints === 'string' && obj.constraints.trim() ? { constraints: obj.constraints.trim() } : {}),
     ...(typeof obj.promptPrefix === 'string' && obj.promptPrefix.trim() ? { promptPrefix: obj.promptPrefix.trim() } : {}),
@@ -941,7 +942,7 @@ export function skillReceiptMeta(resolved) {
  * @returns {import('./perch-config.ts').ResolvedWorkerSkills}
  */
 export function resolveWorkerSkills(params = {}) {
-  const { config, roleCfg, skills, env = process.env } = params;
+  const { config, roleCfg, skills, cwd, env = process.env } = params;
   const explicitSkills = [];
   if (skills !== undefined) {
     if (!Array.isArray(skills)) throw new Error('skills must be an array of skill names');
@@ -985,28 +986,53 @@ export function resolveWorkerSkills(params = {}) {
   const projectConfineRoot = !env?.PERCH_SKILLS_DIR?.trim() && config?.skillsDirScope === 'project'
     ? config.skillsDirBaseDir
     : undefined;
+  const searchRoots = [];
+  const resolvedCwd = typeof cwd === 'string' && cwd.trim() ? resolve(cwd.trim()) : undefined;
+  if (resolvedCwd) {
+    const repoSkillsDir = join(resolvedCwd, '.agents', 'skills');
+    if (repoSkillsDir !== skillsRoot) {
+      searchRoots.push({ dir: repoSkillsDir, confineRoot: resolvedCwd });
+    }
+  }
+  searchRoots.push({ dir: skillsRoot, confineRoot: projectConfineRoot });
 
-  // 先预读并过滤，准确知道有效技能列表后再按总字节上限（含 header/notice/分隔符）严格分配预算。
+  // 先查 <cwd>/.agents/skills/<name>/SKILL.md（若传了 cwd），再回退到 skillsRoot（默认 ~/.agents/skills）。
   const loaded = [];
   for (const entry of ordered) {
-    const filePath = join(skillsRoot, entry.name, 'SKILL.md');
-    const readResult = readRegularSkillFile(filePath, projectConfineRoot);
-    if (!readResult || 'escaped' in readResult) {
+    let foundPath;
+    let readResult;
+    let escapedPath;
+    const searchedPaths = [];
+    for (const candidate of searchRoots) {
+      const candidatePath = join(candidate.dir, entry.name, 'SKILL.md');
+      searchedPaths.push(candidatePath);
+      const result = readRegularSkillFile(candidatePath, candidate.confineRoot);
+      if (result && 'escaped' in result) {
+        escapedPath = candidatePath;
+        break;
+      }
+      if (result) {
+        foundPath = candidatePath;
+        readResult = result;
+        break;
+      }
+    }
+    if (!readResult || escapedPath) {
       if (entry.explicit) {
-        if (readResult && 'escaped' in readResult) {
-          throw new Error(`Skill "${entry.name}" cannot escape project root: ${filePath}`);
+        if (escapedPath) {
+          throw new Error(`Skill "${entry.name}" cannot escape project root: ${escapedPath}`);
         }
-        throw new Error(`Skill "${entry.name}" not found or unreadable at ${filePath}`);
+        throw new Error(`Skill "${entry.name}" not found or unreadable at ${searchedPaths.join(' or ')}`);
       }
       missingDefaultSkills.push(entry.name);
       continue;
     }
     loaded.push({
       ...entry,
-      filePath,
+      filePath: foundPath,
       cleaned: cleanSkillMarkdown(readResult.text),
       fileTruncated: readResult.fileTruncated,
-      notice: `（已截断，完整内容请直接读取 \`${filePath}\`）`,
+      notice: `（已截断，完整内容请直接读取 \`${foundPath}\`）`,
     });
   }
 
@@ -1087,6 +1113,7 @@ export function buildWorkerPrompt(rawPrompt, config, roleCfg, boardContext, opti
       config,
       roleCfg,
       skills: options?.skills,
+      cwd: options?.cwd,
       env: options?.env,
     });
     const skillBlocks = resolved.items

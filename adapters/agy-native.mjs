@@ -34,6 +34,7 @@ const receiptMtimeToleranceMs = 20;
 const inlineSendLimit = 4096;
 const transcriptLimit = 32 * 1024 * 1024;
 const metadataLimit = 8 * 1024 * 1024;
+const exitedNativeTtlMs = 24 * 60 * 60 * 1000;
 const observeMs = 850;
 const statuses = new Set(['unknown', 'idle', 'running', 'blocked', 'failed']);
 const hookEvents = new Set(['SessionStart', 'PreInvocation', 'Stop']);
@@ -917,6 +918,7 @@ function sessionRow(row, report) {
       kind: 'session',
       _agy: 'native',
       _nativeSource: 'hook',
+      conversationId: report.conversation,
       _transcriptPath: report.transcriptPath,
       _turnSeq: report.turnSeq ?? 0,
       title: safeTitle(report.title),
@@ -931,6 +933,31 @@ function sessionRow(row, report) {
   }
   return { ...processRow(row), id: `agy:native-${row.pid}.${report.generation}-${report.conversation}`, kind: 'session', _agy: 'native',
     _nativeSource: 'statusline', title: safeTitle(report.title), status: report.status, sendReason: hintOnly };
+}
+
+function exitedSessionRow(id, pid, report) {
+  return {
+    id,
+    _agy: 'native',
+    _nativeSource: 'hook',
+    _exited: true,
+    conversationId: report.conversation,
+    _transcriptPath: report.transcriptPath,
+    _turnSeq: report.turnSeq ?? 0,
+    kind: 'session',
+    provider: 'agy',
+    pid,
+    cwd: report.cwd ?? null,
+    title: safeTitle(report.title),
+    status: 'stopped',
+    send: false,
+    history: true,
+    historyMode: 'persisted',
+    wait: false,
+    close: false,
+    sendReason: 'Antigravity CLI session has exited',
+    historyReason: undefined,
+  };
 }
 
 export function createNativeAdapter({
@@ -1107,6 +1134,32 @@ export function createNativeAdapter({
     return launch && id === launchId(row, launch) ? launchedSessionRow(row, launch) : undefined;
   }
 
+  // 近期已退出的原生 hook 会话仍保留受信任收据与持久化 transcript，只读回放历史而非直接报错丢失结果。
+  async function lookupExitedNative(id) {
+    const native = nativeId.exec(id);
+    const pid = pidFrom(native);
+    if (!native || pid === undefined) return undefined;
+    // 同代际活进程必须走完整 lookupNative 冲突校验，不能借已退出兜底绕过。
+    const liveRow = (await currentRows(pid)).get(pid);
+    if (liveRow && generation(liveRow) === native[2]) return undefined;
+    const directory = nativeReceiptDirectory();
+    try {
+      await privateReceiptDirectory(directory);
+      const report = await readReceipt(directory, pid);
+      if (!report || report.source !== 'hook' || report.generation !== native[2] || !report.conversation) return undefined;
+      if (Date.now() - report.observedAt > exitedNativeTtlMs) return undefined;
+      const transcriptPath = validTranscriptPath(report.conversation, report.transcriptPath);
+      if (!transcriptPath) return undefined;
+      if (report.conversation !== native[3]) {
+        const ids = await acceptedReservationIds(directory, report);
+        if (!ids.has(id)) return undefined;
+      }
+      return exitedSessionRow(id, pid, { ...report, transcriptPath });
+    } catch {
+      return undefined;
+    }
+  }
+
   // 在锁内重新核实身份并检查上次投递；竞争者直接拒绝，避免编辑器拼接。
   async function withNativeInput(session, operation) {
     const row = (await currentRows(session.pid)).get(session.pid);
@@ -1175,6 +1228,7 @@ export function createNativeAdapter({
       return [...tui, ...acpSessions.map(({ owner, report }) => sessionRow(owner, { ...report, title: safeTitle(report.title) ?? titles.get(report.conversation) ?? null }))];
     },
     lookupNative,
+    lookupExitedNative,
     async recordNativeStatus(input) {
       const observedAt = Date.now();
       const source = await verifySource().catch(() => undefined);
@@ -1205,10 +1259,11 @@ export function createNativeAdapter({
       if (limit !== Infinity && (!Number.isSafeInteger(limit) || limit < 1)) throw new Error('Invalid history limit');
       if (session?._agy !== 'native' || session._nativeSource !== 'hook') throw new Error(nativeHistoryUnavailable);
       const live = await lookupNative(session.id);
-      if (!live || live._nativeSource !== 'hook' || !live._transcriptPath) throw new Error(nativeHistoryUnavailable);
+      const target = live ?? await lookupExitedNative(session.id);
+      if (!target || target._nativeSource !== 'hook' || !target._transcriptPath) throw new Error(nativeHistoryUnavailable);
       let file;
       try {
-        file = await open(live._transcriptPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+        file = await open(target._transcriptPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       } catch (error) {
         if (error.code === 'ENOENT') return [];
         throw new Error(nativeHistoryUnavailable);
@@ -1217,7 +1272,7 @@ export function createNativeAdapter({
         const info = await file.stat();
         if (!info.isFile() || info.uid !== uid || info.size > transcriptLimit) throw new Error(nativeHistoryUnavailable);
         const text = await file.readFile('utf8');
-        return parseAgyTranscript(text, limit, { includeRunningProgress: live.status === 'running' });
+        return parseAgyTranscript(text, limit, { includeRunningProgress: !!live && live.status === 'running' });
       } finally { await file.close(); }
     },
     // 1. 优先用完整稳定校验的 lookupNative 判定终态；
@@ -1231,10 +1286,12 @@ export function createNativeAdapter({
       const expectedConv = parsed?.[3];
       let deadline = performance.now() + (timeoutMs ?? (session._nativeSource === 'launch' ? 40000 : Infinity));
       let awaitingHook = session._nativeSource === 'launch';
+      let observedAlive = false;
       let missingReceiptPolls = 0;
       for (;;) {
         const current = await lookupNative(session.id);
         if (current) {
+          observedAlive = true;
           missingReceiptPolls = 0;
           if (awaitingHook && current._nativeSource === 'hook') {
             awaitingHook = false;
@@ -1244,9 +1301,19 @@ export function createNativeAdapter({
           if (current.status === 'blocked') return { status: 'needs_input' };
           if (current.status === 'failed') return { status: 'failed' };
         } else {
-          // 仅当底层进程确实退出或代际变化时立刻判定 interrupted。
+          // 仅当底层进程确实退出或代际变化时核对最终 hook 收据：已收到 Stop(idle) 则判 completed，否则判 interrupted。
           const row = pid === undefined ? undefined : (await currentRows(pid)).get(pid);
           if (!row || generation(row) !== expectedGen) {
+            if (observedAlive && pid !== undefined) {
+              const directory = nativeReceiptDirectory();
+              const finalReport = await readReceipt(directory, pid).catch(() => null);
+              if (finalReport && finalReport.source === 'hook' && finalReport.generation === expectedGen
+                && finalReport.conversation && finalReport.status === 'idle') {
+                const matching = finalReport.conversation === expectedConv
+                  || (await acceptedReservationIds(directory, finalReport)).has(session.id);
+                if (matching) return { status: 'completed' };
+              }
+            }
             return { status: 'interrupted', error: 'Antigravity CLI stopped unexpectedly' };
           }
           // 进程存活时直接核对本 PID 收据（含 launchToken 映射）：仍绑定同一会话则属于并发写入抖动，绝不误报中断。
@@ -1357,4 +1424,4 @@ export function createNativeAdapter({
   };
 }
 
-export const { listNative, lookupNative, recordNativeStatus, recordNativeHook, historyNative, waitNative, confirmNativeTui, inputNative, sendNative } = createNativeAdapter();
+export const { listNative, lookupNative, lookupExitedNative, recordNativeStatus, recordNativeHook, historyNative, waitNative, confirmNativeTui, inputNative, sendNative } = createNativeAdapter();

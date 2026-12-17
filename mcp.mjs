@@ -569,7 +569,7 @@ export function createMcpRuntime({
         throw new Error(`role is required when perch roles are configured (available: ${configuredRoles.join(', ')}); pass role or set allowNoRole: true`);
       }
     }
-    const resolvedSkills = resolveWorkerSkills({ config, roleCfg, skills: args.skills, env });
+    const resolvedSkills = resolveWorkerSkills({ config, roleCfg, skills: args.skills, cwd: sessionCwd, env });
     return { config, roleCfg, resolvedSkills };
   }
 
@@ -581,7 +581,7 @@ export function createMcpRuntime({
     const roleCfg = typeof pending.role === 'string' && Object.hasOwn(config.roles, pending.role)
       ? config.roles[pending.role]
       : undefined;
-    const resolvedSkills = resolveWorkerSkills({ config, roleCfg, skills: pending.skills, env });
+    const resolvedSkills = resolveWorkerSkills({ config, roleCfg, skills: pending.skills, cwd: pending.cwd, env });
     entry.pendingPrefix = null;
     const wrapped = buildWorkerPrompt(rawText, config, roleCfg, undefined, { resolvedSkills });
     if (!wrapped.trim() || wrapped.includes('\0')) return { text: rawText, consumed: pending, resolvedSkills: null };
@@ -770,7 +770,7 @@ export function createMcpRuntime({
     const config = loadPerchConfig({ cwd, env });
     if (typeof args.role === 'string' && !Object.hasOwn(config.roles, args.role)) throw new Error(`Unknown role: ${args.role}`);
     const roleCfg = typeof args.role === 'string' ? config.roles[args.role] : undefined;
-    const skills = resolvedSkills ?? resolveWorkerSkills({ config, roleCfg, skills: args.skills, env });
+    const skills = resolvedSkills ?? resolveWorkerSkills({ config, roleCfg, skills: args.skills, cwd, env });
     const text = buildWorkerPrompt(args.prompt, config, roleCfg, undefined, { resolvedSkills: skills });
     if (!text.trim() || text.includes('\0') || Buffer.byteLength(text) > 256 * 1024) return false;
     if (shuttingDown || signal?.aborted) return null;

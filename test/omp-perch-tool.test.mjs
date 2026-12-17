@@ -1440,7 +1440,9 @@ test('OMP extension registers perch tool, tracks ledger with name/owned, pushes 
     await h.handlers.get('session_shutdown')({}, h.ctx);
     const calls = (await readFile(logPath, 'utf8')).trim().split('\n').map(JSON.parse);
     assert.ok(calls.some(c => c.args[0] === 'start' && c.args.includes('--model') && c.args.includes('gemini-4-neon')));
-    assert.ok(calls.some(c => c.args[0] === 'send' && c.args.includes('--stdin') && c.stdin === 'Investigate the root cause\nwith details'));
+    assert.ok(calls.some(c => c.args[0] === 'send' && c.args.includes('--stdin')
+      && c.stdin.startsWith('Investigate the root cause\nwith details')
+      && c.stdin.includes('AGY read_file 必须传绝对路径（含工作目录前缀）')));
     const closed = calls.find(c => c.args[0] === 'close' && c.args[1] === started.details.id);
     assert.deepEqual(closed?.guard, { id: started.details.id, generation: `start:${started.details.id}` });
   } finally {
@@ -1656,7 +1658,9 @@ process.stdin.on('end', () => {
     assert.ok(!startCall.args[2].includes(' '), 'staged AGY launch prompt must have no spaces for macOS argv discovery');
     const stagedMatch = /:(\S+\.md)$/.exec(startCall.args[2]);
     assert.ok(stagedMatch, `expected staged prompt path in ${startCall.args[2]}`);
-    assert.equal(await readFile(stagedMatch[1], 'utf8'), 'Analyze repo');
+    const stagedContent = await readFile(stagedMatch[1], 'utf8');
+    assert.ok(stagedContent.startsWith('Analyze repo'));
+    assert.ok(stagedContent.includes('AGY read_file 必须传绝对路径（含工作目录前缀）'));
     assert.ok(!calls.some(c => c.args[0] === 'send'), 'AGY native launch must not send duplicate prompt');
     assert.ok(!calls.some(c => c.args[0] === 'close'), 'native sessions must not be closed via perch close on shutdown');
   } finally {
