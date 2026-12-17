@@ -22,6 +22,8 @@ export type PerchRoleConfig = {
   model?: string;
   native?: boolean;
   write?: boolean;
+  /** Whether perch op=start without an explicit board item should auto-create a board item for this role. */
+  boardAutoCreate?: boolean;
   capabilities?: string;
   constraints?: string;
   promptPrefix?: string;
@@ -95,6 +97,7 @@ export type ResolvedWorkerSkills = {
 
 export type BuildWorkerPromptOptions = {
   skills?: string[];
+  cwd?: string;
   env?: NodeJS.ProcessEnv;
   resolvedSkills?: ResolvedWorkerSkills;
 };
@@ -107,6 +110,7 @@ export const resolveWorkerSkills: (params?: {
   config?: PerchModeConfig;
   roleCfg?: PerchRoleConfig;
   skills?: unknown;
+  cwd?: string;
   env?: NodeJS.ProcessEnv;
 }) => ResolvedWorkerSkills = resolveWorkerSkillsImpl;
 export const skillReceiptMeta: (

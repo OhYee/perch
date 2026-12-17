@@ -208,7 +208,7 @@ test('E2E managed AGY flow: omp-extension -> real cli -> real agy-acp-bridge -> 
 
   const history = await perch.execute('e2e-3', { op: 'history', id: started.details.id, limit: 10 }, undefined, undefined, ctx);
   assert.deepEqual(history.details.map(m => m.text), [
-    'First turn prompt\nwith second line',
+    'First turn prompt\nwith second line\n\nAGY read_file 必须传绝对路径（含工作目录前缀）',
     'MOCK_MODEL_ACP_TURN_1:First turn prompt',
     'SLOW_ACK follow-up',
     'MOCK_MODEL_ACP_TURN_2:SLOW_ACK follow-up',

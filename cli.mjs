@@ -329,9 +329,21 @@ async function launchPane(values, session, provider, cwd, nativeExecutable, init
   return { backend: result.backend, id: result.pane };
 }
 function publicSession(session) {
-  const { id, provider, kind = 'session', pid, cwd, title, status, thinkingLevel, send, history, wait = false, close = false, sendReason, historyReason, historyMode, _launchToken, launchId } = session;
+  const { id, provider, kind = 'session', pid, cwd, title, status, thinkingLevel, send, history, wait = false, close = false, sendReason, historyReason, historyMode, _launchToken, conversationId, launchId } = session;
   const identity = process.env.PERCH_INCLUDE_IDENTITIES === '1' ? optionalManagedIdentity(session) : undefined;
-  return { id, provider, kind, pid, cwd, title: typeof title === 'string' && title.trim() ? title : null, status: typeof status === 'string' && Object.hasOwn(sessionStatus, status) ? status : 'unknown', ...(typeof thinkingLevel === 'string' && thinkingLevel ? { thinkingLevel } : {}), ...(_launchToken ? { launchTokenOnly: true } : {}), ...(typeof launchId === 'string' ? { launchId } : {}), ...(identity ? { _identity: identity } : {}), send, history, wait, close, sendReason, historyReason, historyMode };
+  const resolvedConversationId = typeof conversationId === 'string' && conversationId ? conversationId : undefined;
+  const launchOnly = Boolean(_launchToken) && !resolvedConversationId;
+  return {
+    id, provider, kind, pid, cwd,
+    title: typeof title === 'string' && title.trim() ? title : null,
+    status: typeof status === 'string' && Object.hasOwn(sessionStatus, status) ? status : 'unknown',
+    ...(typeof thinkingLevel === 'string' && thinkingLevel ? { thinkingLevel } : {}),
+    ...(resolvedConversationId ? { conversationId: resolvedConversationId } : {}),
+    ...(launchOnly ? { launchTokenOnly: true, resumable: false } : {}),
+    ...(typeof launchId === 'string' ? { launchId } : {}),
+    ...(identity ? { _identity: identity } : {}),
+    send, history, wait, close, sendReason, historyReason, historyMode,
+  };
 }
 
 async function readStdin(limit, tooLarge) {
@@ -799,7 +811,7 @@ async function run([command, ...args]) {
     let resolvedSkills;
     if (heldIdentity === undefined && (roleCfg || explicitSkills?.length)) {
       roleConfig ??= loadPerchConfig({ cwd });
-      resolvedSkills = resolveWorkerSkills({ config: roleConfig, roleCfg, skills: explicitSkills });
+      resolvedSkills = resolveWorkerSkills({ config: roleConfig, roleCfg, skills: explicitSkills, cwd });
     }
     const skillMeta = skillReceiptMeta(resolvedSkills);
     if (values.native) {
@@ -919,6 +931,10 @@ async function run([command, ...args]) {
   // agy 的已知句柄只查对应桥接或原生进程；旧句柄失效时不扫描其他对话。
   const matches = direct ? [direct] : provider === 'agy' ? [] : (await api.list()).filter(s => s.id === id);
   const savedLookup = command === 'history' || command === 'send' || (provider === 'agy' && command === 'view');
+  if (!matches.length && nativeAgy && command === 'history') {
+    const exited = await api.lookupExitedNative?.(id);
+    if (exited) matches.push(exited);
+  }
   if (!matches.length && !nativeAgy && savedLookup) {
     const saved = await api.savedSession?.(id);
     if (saved && (command === 'send' || provider === 'agy')) throw Error(tr(`Session is closed; run perch resume ${quote(id)} first`, `会话已关闭，请先执行 perch resume ${quote(id)}`));

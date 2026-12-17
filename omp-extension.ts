@@ -33,6 +33,12 @@ const MAX_NOTIFICATION_CHARS = 4000;
 const DEFAULT_HEARTBEAT_SECONDS = 180;
 const DEFAULT_NATIVE_DISCOVER_MS = 40000;
 const SEND_BUSY_GRACE_MS = 3000;
+const AGY_READ_FILE_HINT = 'AGY read_file 必须传绝对路径（含工作目录前缀）';
+
+function withAgyFirstTurnHint(provider: string | undefined, text: string): string {
+  if (provider !== 'agy' || text.includes(AGY_READ_FILE_HINT)) return text;
+  return `${text}\n\n${AGY_READ_FILE_HINT}`;
+}
 
 type PaneRef = {
   backend: string;
@@ -59,6 +65,7 @@ type PerchToolParams = {
   steer?: boolean;
   item?: string;
   boardRole?: 'execute' | 'review';
+  boardAutoCreate?: boolean;
   notify?: boolean;
   heartbeatSeconds?: number;
   timeout?: number;
@@ -84,9 +91,11 @@ type TrackedTask = {
   role?: string;
   pendingRolePrompt?: { config: PerchModeConfig; role?: PerchRoleConfig; skills?: string[]; boardContext?: string; boardRole?: 'execute' | 'review' };
   pendingRoleInFlight?: boolean;
+  pendingAgyHint?: boolean;
   provider?: string;
   mode?: 'managed' | 'native';
   launchTokenOnly?: boolean;
+  resumeId?: string;
   model?: string;
   requestedModel?: string;
   thinkingLevel?: string;
@@ -104,6 +113,8 @@ type TrackedTask = {
   replyText?: string;
   replyHistory?: Array<{ role: string; text: string }>;
   replyHistoryValid?: boolean;
+  lastReplyText?: string;
+  lastHistory?: Array<{ role: string; text: string }>;
   historyStartsEmpty?: boolean;
   sentText?: string;
   startedAt?: number;
@@ -118,15 +129,19 @@ type RetiredWorker = {
   name?: string;
   role?: string;
   pendingRolePrompt?: TrackedTask['pendingRolePrompt'];
+  pendingAgyHint?: boolean;
   provider?: string;
   mode: 'managed' | 'native';
   launchTokenOnly?: boolean;
+  resumeId?: string;
   model?: string;
   requestedModel?: string;
   thinkingLevel?: string;
   cwd?: string;
   boardItem?: string;
   boardRoot?: string;
+  lastReplyText?: string;
+  lastHistory?: Array<{ role: string; text: string }>;
   retiredAt: number;
 };
 
@@ -311,10 +326,11 @@ function extractNativeResumeId(provider: string | undefined, id: string): string
   return undefined;
 }
 
-function isResumableWorker(info: { id: string; provider?: string; mode?: 'native' | 'managed'; launchTokenOnly?: boolean }): boolean {
-  if (info.launchTokenOnly === true) return false;
+function isResumableWorker(info: { id: string; provider?: string; mode?: 'native' | 'managed'; launchTokenOnly?: boolean; resumeId?: string }): boolean {
   const provider = info.provider ?? (info.id.includes(':') ? info.id.split(':', 1)[0] : undefined);
   if (!provider || !NATIVE_DEFAULT_PROVIDERS.has(provider)) return false;
+  if (typeof info.resumeId === 'string' && info.resumeId.trim()) return true;
+  if (info.launchTokenOnly === true) return false;
   if (info.mode === 'native') {
     return !!extractNativeResumeId(provider, info.id);
   }
@@ -982,17 +998,23 @@ export default function (pi: ExtensionAPI) {
     const monitoredSteerTurn = options.steer && task?.state === 'running' && watchers.get(id)?.notify ? task.turnSeq : undefined;
     if (task?.pendingRoleInFlight) throw new Error('The first role prompt is still being delivered.');
     const pendingRole = task?.pendingRolePrompt;
+    const pendingAgyHint = task?.pendingAgyHint === true;
     let pendingSkills: ResolvedWorkerSkills | undefined;
     if (task && pendingRole) {
       pendingSkills = resolveWorkerSkills({
         config: pendingRole.config,
         roleCfg: pendingRole.role,
         skills: pendingRole.skills,
+        cwd: task.cwd,
         env: process.env,
       });
       task.pendingRolePrompt = undefined;
       task.pendingRoleInFlight = true;
-      message = buildWorkerPrompt(message, pendingRole.config, pendingRole.role, pendingRole.boardContext, { resolvedSkills: pendingSkills });
+      message = buildWorkerPrompt(message, pendingRole.config, pendingRole.role, pendingRole.boardContext, { resolvedSkills: pendingSkills, cwd: task.cwd });
+    }
+    if (task && pendingAgyHint) {
+      task.pendingAgyHint = false;
+      message = withAgyFirstTurnHint(task.provider, message);
     }
     inFlightSends.set(id, (inFlightSends.get(id) ?? 0) + 1);
     // 无法确认的新投递使旧轮次的完成凭据失效，直到重新观察到终态。
@@ -1128,6 +1150,7 @@ export default function (pi: ExtensionAPI) {
       throw error;
     } catch (error) {
       if (task && pendingRole && error instanceof Error && 'deliveryRejected' in error && error.deliveryRejected === true) task.pendingRolePrompt = pendingRole;
+      if (task && pendingAgyHint && error instanceof Error && 'deliveryRejected' in error && error.deliveryRejected === true) task.pendingAgyHint = true;
       if (!(error instanceof Error && 'deliveryRejected' in error)) markUncertainDelivery();
       throw error;
     } finally {
@@ -1155,13 +1178,17 @@ export default function (pi: ExtensionAPI) {
     discoverMs: number,
     signal?: AbortSignal,
     options: { pane?: PaneRef; launchId?: string; expectedResumeId?: string; allowTaskId?: string } = {},
-  ): Promise<{ id: string; launchTokenOnly: boolean } | undefined> {
+  ): Promise<{ id: string; launchTokenOnly: boolean; resumeId?: string } | undefined> {
     const deadline = Date.now() + discoverMs;
-    const toDiscovered = (row: Record<string, unknown>) => ({
-      id: row.id as string,
-      // CLI 显式标记 launchTokenOnly（覆盖 launch 态与 hook 后仍保留 launchId 别名的情况），兜底检查 agy history===false。
-      launchTokenOnly: row.launchTokenOnly === true || (provider === 'agy' && row.history === false),
-    });
+    const toDiscovered = (row: Record<string, unknown>) => {
+      const resumeId = typeof row.conversationId === 'string' && row.conversationId.trim() ? row.conversationId.trim() : undefined;
+      return {
+        id: row.id as string,
+        ...(resumeId ? { resumeId } : {}),
+        // 仅在尚无真实 conversationId 时才标记 launchTokenOnly；一旦 hook 回填真实 UUID 即可恢复。
+        launchTokenOnly: !resumeId && (row.launchTokenOnly === true || (provider === 'agy' && row.history === false)),
+      };
+    };
     while (Date.now() < deadline) {
       if (signal?.aborted) throw Object.assign(new Error('Perch command aborted'), { name: 'AbortError' });
       const pid = options.launchId ? undefined : await paneForegroundPid(options.pane);
@@ -1224,20 +1251,30 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
-  function pushAgentEvent(customType: string, content: string, details: Record<string, unknown>) {
+  function pushAgentEvent(customType: string, content: string, details: Record<string, unknown>): boolean {
     if (typeof anyPi.sendMessage === 'function') {
-      anyPi.sendMessage(
-        { customType, content, display: true, attribution: 'agent', details },
-        { triggerTurn: true, deliverAs: 'followUp' },
-      );
-      return;
+      try {
+        anyPi.sendMessage(
+          { customType, content, display: true, attribution: 'agent', details },
+          { triggerTurn: true, deliverAs: 'followUp' },
+        );
+        return true;
+      } catch {
+        return false;
+      }
     }
     if (typeof anyPi.sendUserMessage === 'function') {
-      void anyPi.sendUserMessage(content, { deliverAs: 'followUp' }).catch(() => {});
+      try {
+        void anyPi.sendUserMessage(content, { deliverAs: 'followUp' }).catch(() => {});
+        return true;
+      } catch {
+        return false;
+      }
     }
+    return false;
   }
 
-  // 主会话空闲后一次投递当前代际仍未消费的完成提醒。
+  // 主会话空闲后一次投递当前代际仍未消费的完成提醒；仅在投递成功后才移除队列，避免并发打断丢事件。
   function scheduleWorkerNotifications(ctx: ExtensionContext | undefined) {
     if (!ctx || mainAborted || mainContinuing) return;
     clearTimeout(notificationTimer);
@@ -1250,10 +1287,12 @@ export default function (pi: ExtensionAPI) {
         return event.epoch === epoch && task?.turnSeq === event.turnSeq && task.finishSeq === event.finishSeq;
       });
       if (!events.length) return;
-      for (const [id] of events) pendingEvents.delete(id);
-      pushAgentEvent('perch-worker-event', events.map(([, event]) => event.content).join('\n'), {
+      const sent = pushAgentEvent('perch-worker-event', events.map(([, event]) => event.content).join('\n'), {
         workers: events.map(([, event]) => event.details),
       });
+      if (sent) {
+        for (const [id] of events) pendingEvents.delete(id);
+      }
     }, 0);
     notificationTimer.unref?.();
   }
@@ -1299,8 +1338,10 @@ export default function (pi: ExtensionAPI) {
   }
 
 
-  // 相同轮次的 wait 与 watcher 使用同一回执键；无法读取正文时不写占位回执。
+  // 相同轮次的 wait 与 watcher 使用同一回执键；同时落盘已刷出的历史缓冲，避免退出后丢失正文。
   function recordTerminal(id: string, task: TrackedTask, turn: number, status: string, error: string | undefined, data: { reply?: string; history?: Array<{ role: string; text: string }> }) {
+    if (data.history?.length) task.lastHistory = data.history;
+    if (data.reply) task.lastReplyText = data.reply;
     if (task.replyFinishSeq !== task.finishSeq && data.history && data.reply) {
       const previous = task.replyHistory;
       const lastUser = data.history.findLast(entry => entry.role === 'user');
@@ -1316,7 +1357,9 @@ export default function (pi: ExtensionAPI) {
       }
     }
     let recorded = task.boardReceiptSeq === task.finishSeq;
-    const body = error ? `Worker ${status}: ${error}` : data.reply;
+    const body = error
+      ? (data.reply ? `Worker ${status}: ${error}\n\n${data.reply}` : `Worker ${status}: ${error}`)
+      : data.reply;
     if (!recorded && body && task.boardRoot && task.boardItem) {
       try {
         recorded = recordPerchWorkerReceipt(task.boardRoot, id, `perch:${task.finishSeq}`, body);
@@ -1326,12 +1369,12 @@ export default function (pi: ExtensionAPI) {
     return recorded;
   }
 
-  // 查询单个 worker 的实时运行状态与 thinkingLevel，用于 interrupted 硬保护与 close 运行态守卫。
+  // 查询单个 worker 的实时运行状态、thinkingLevel 与真实 conversationId，用于 interrupted 保护、UUID 尽早回填与 close 守卫。
   async function readLiveWorkerInfo(
     id: string,
     provider: string | undefined,
     signal?: AbortSignal,
-  ): Promise<{ status?: string; thinkingLevel?: string } | undefined> {
+  ): Promise<{ status?: string; thinkingLevel?: string; conversationId?: string; launchTokenOnly?: boolean } | undefined> {
     const inferred = provider ?? (id.includes(':') ? id.split(':', 1)[0] : undefined);
     const args = inferred && PROVIDERS.has(inferred)
       ? ['list', '--provider', inferred, '--json']
@@ -1343,9 +1386,18 @@ export default function (pi: ExtensionAPI) {
       if (!Array.isArray(rows)) return undefined;
       const match = (rows as Array<Record<string, unknown>>).find(row => row?.id === id);
       if (!match) return undefined;
+      const conversationId = typeof match.conversationId === 'string' && match.conversationId.trim() ? match.conversationId.trim() : undefined;
+      const launchTokenOnly = !conversationId && match.launchTokenOnly === true;
+      const task = tasks.get(id);
+      if (task && conversationId) {
+        task.resumeId = conversationId;
+        task.launchTokenOnly = false;
+      }
       return {
         status: typeof match.status === 'string' ? match.status : undefined,
         thinkingLevel: typeof match.thinkingLevel === 'string' && match.thinkingLevel ? match.thinkingLevel : undefined,
+        ...(conversationId ? { conversationId } : {}),
+        ...(launchTokenOnly ? { launchTokenOnly: true } : {}),
       };
     } catch {
       return undefined;
@@ -1362,7 +1414,10 @@ export default function (pi: ExtensionAPI) {
     queueFailure?: { queuedNotDelivered: number; reason?: string },
   ) {
     if (!task) return;
-    const summary = (errorText || replyText || '').replace(/\s+/g, ' ').slice(0, 160);
+    const summaryRaw = errorText && replyText
+      ? `${errorText} | ${replyText}`
+      : (errorText || replyText || '');
+    const summary = summaryRaw.replace(/\s+/g, ' ').slice(0, 160);
     const content = `- ${taskLabel(id, task)} (turn #${task.turnSeq}): ${status}${task.boardItem ? ` [board:${task.boardItem}]` : ''}${summary ? ` — ${summary}` : ''}. Read with perch op=history id="${id}".`;
     pendingEvents.set(id, {
       epoch: sessionEpoch, turnSeq: task.turnSeq, finishSeq: task.finishSeq, content,
@@ -1441,14 +1496,19 @@ export default function (pi: ExtensionAPI) {
           let waitResult: { status?: string; error?: string; reason?: string } | undefined;
           try { waitResult = parseJson(result.stdout) as typeof waitResult; } catch {}
           if (waitResult?.status === 'timeout' && waitResult.reason === 'monitor_not_ready') {
-            // 未知投递仍占用并发名额。沿用同一轮次和通知设置，等监控恢复后确认终态。
+            // 未知投递与 AGY 原生初始化期均沿用同一轮次等待监控就绪，避免静默脱管导致后续 wait 退化或漏通知。
             const canRetry = () => {
               const task = tasks.get(id);
-              return watchers.get(id)?.generation === generation && task?.turnSeq === expectedTurnSeq
-                && task.state === 'running' && uncertainWorkers.has(id) && !closingWorkers.has(id);
+              if (watchers.get(id)?.generation !== generation || task?.turnSeq !== expectedTurnSeq
+                || task.state !== 'running' || closingWorkers.has(id)) return false;
+              if (uncertainWorkers.has(id)) return true;
+              return task.provider === 'agy' && task.mode === 'native' && nonTerminalRetries < MAX_WAIT_RECONNECTS;
             };
             if (canRetry()) {
-              await delay(300, undefined, { signal: controller.signal }).catch(() => {});
+              const isNativeAgyInit = !uncertainWorkers.has(id);
+              if (isNativeAgyInit) nonTerminalRetries += 1;
+              const backoffMs = isNativeAgyInit ? Math.min(3000, 300 * 2 ** (nonTerminalRetries - 1)) : 300;
+              await delay(backoffMs, undefined, { signal: controller.signal }).catch(() => {});
               if (stopping || controller.signal.aborted || epoch !== sessionEpoch) return;
               if (canRetry()) continue;
             }
@@ -1493,7 +1553,12 @@ export default function (pi: ExtensionAPI) {
             : baseError;
           break;
         }
-        const data = notify ? await readTerminalHistory(id, expectedTurnSeq) : {};
+        const trackedBeforeFlush = tasks.get(id);
+        const shouldFlushHistory = notify || status === 'interrupted' || trackedBeforeFlush?.provider === 'agy';
+        const data = shouldFlushHistory ? await readTerminalHistory(id, expectedTurnSeq) : {};
+        if (trackedBeforeFlush?.provider === 'agy' && trackedBeforeFlush.mode === 'native' && !trackedBeforeFlush.resumeId && status !== 'interrupted') {
+          await readLiveWorkerInfo(id, 'agy', controller.signal).catch(() => undefined);
+        }
         const replyText = queueFailure ? undefined : data.reply;
         if (watchers.get(id)?.generation === generation) {
           if (entry.timer) clearInterval(entry.timer);
@@ -1514,6 +1579,8 @@ export default function (pi: ExtensionAPI) {
           error: errorText,
         });
         if (alreadyObserved && notify && task.acknowledgedAt === undefined) task.unhandled = true;
+        if (data.history?.length) task.lastHistory = data.history;
+        if (replyText) task.lastReplyText = replyText;
         const receiptRecorded = notify && recordTerminal(id, task, expectedTurnSeq, status, errorText, { ...data, reply: replyText });
         updatePerchUi();
         if (notify && !alreadyObserved) deliverAsyncNotification(id, status, task, errorText, replyText, receiptRecorded, queueFailure);
@@ -1561,15 +1628,18 @@ export default function (pi: ExtensionAPI) {
       name: task.name,
       role: task.role,
       pendingRolePrompt: task.pendingRolePrompt ? { ...task.pendingRolePrompt, boardContext: undefined } : undefined,
+      ...(task.pendingAgyHint ? { pendingAgyHint: true } : {}),
       provider: inferredProvider,
       mode: inferredMode,
-      ...(task.launchTokenOnly ? { launchTokenOnly: true } : {}),
+      ...(task.resumeId ? { resumeId: task.resumeId } : task.launchTokenOnly ? { launchTokenOnly: true } : {}),
       model: task.model,
       requestedModel: task.requestedModel,
       thinkingLevel: task.thinkingLevel,
       cwd: task.cwd,
       boardItem: task.boardItem,
       boardRoot: task.boardRoot,
+      ...(task.lastReplyText ?? task.replyText ? { lastReplyText: task.lastReplyText ?? task.replyText } : {}),
+      ...(task.lastHistory ?? task.replyHistory ? { lastHistory: task.lastHistory ?? task.replyHistory } : {}),
       retiredAt: Date.now(),
     });
     while (retiredWorkers.size > MAX_RETIRED_WORKERS) {
@@ -1671,9 +1741,11 @@ export default function (pi: ExtensionAPI) {
       name?: string;
       role?: string;
       pendingRolePrompt?: TrackedTask['pendingRolePrompt'];
+      pendingAgyHint?: boolean;
       provider?: string;
       mode?: 'native' | 'managed';
       launchTokenOnly?: boolean;
+      resumeId?: string;
       model?: string;
       requestedModel?: string;
       thinkingLevel?: string;
@@ -1704,10 +1776,10 @@ export default function (pi: ExtensionAPI) {
     }
 
     if (ref.mode === 'native') {
-      if (ref.launchTokenOnly === true) {
+      if (!ref.resumeId && ref.launchTokenOnly === true) {
         throw new Error(`Cannot auto-resume native ${provider ?? 'worker'} session ${ref.id}: only a temporary launch token was recorded (real conversation ID is unavailable). Start a fresh worker with perch op=start and full handoff.`);
       }
-      const resumeId = extractNativeResumeId(provider, ref.id);
+      const resumeId = ref.resumeId ?? extractNativeResumeId(provider, ref.id);
       if (!resumeId || !provider || !NATIVE_DEFAULT_PROVIDERS.has(provider)) {
         throw new Error(`Cannot auto-resume native ${provider ?? 'worker'} session ${ref.id}: resumable conversation ID is unavailable. Start a new worker with op=start.`);
       }
@@ -1745,9 +1817,13 @@ export default function (pi: ExtensionAPI) {
           config: ref.pendingRolePrompt.config,
           roleCfg: ref.pendingRolePrompt.role,
           skills: ref.pendingRolePrompt.skills,
+          cwd,
           env: process.env,
         });
-        agyMessage = buildWorkerPrompt(agyMessage, ref.pendingRolePrompt.config, ref.pendingRolePrompt.role, undefined, { resolvedSkills: agyPendingSkills });
+        agyMessage = buildWorkerPrompt(agyMessage, ref.pendingRolePrompt.config, ref.pendingRolePrompt.role, undefined, { resolvedSkills: agyPendingSkills, cwd });
+      }
+      if (provider === 'agy' && ref.pendingAgyHint) {
+        agyMessage = withAgyFirstTurnHint(provider, agyMessage);
       }
       const agyInlinePrompt = provider === 'agy'
         ? `请阅读并严格执行该文件中的完整指令:${stageAgyNativePrompt(uid, agyMessage)}`
@@ -1806,7 +1882,7 @@ export default function (pi: ExtensionAPI) {
           checkOperation(options.operation);
         }
 
-        let discovered: { id: string; launchTokenOnly: boolean } | undefined;
+        let discovered: { id: string; launchTokenOnly: boolean; resumeId?: string } | undefined;
         try {
           discovered = await waitForNewNativeSession(provider, beforeIds, discoverMs, options.signal, {
             pane: paneRef, launchId,
@@ -1859,7 +1935,7 @@ export default function (pi: ExtensionAPI) {
           ...(provider !== 'agy' && ref.pendingRolePrompt ? { pendingRolePrompt: ref.pendingRolePrompt } : {}),
           provider,
           mode: 'native',
-          ...(discovered.launchTokenOnly ? { launchTokenOnly: true } : {}),
+          ...(discovered.resumeId ?? resumeId ? { resumeId: discovered.resumeId ?? resumeId, launchTokenOnly: false } : discovered.launchTokenOnly ? { launchTokenOnly: true } : {}),
           ...(ref.model ? { model: ref.model } : {}),
           ...(ref.requestedModel ? { requestedModel: ref.requestedModel } : {}),
           ...(ref.thinkingLevel ? { thinkingLevel: ref.thinkingLevel } : {}),
@@ -2476,7 +2552,7 @@ export default function (pi: ExtensionAPI) {
       approval: 'write',
       loadMode: 'essential',
       strict: false,
-      description: 'Inspect and update this root session’s shared work items and decisions. Unchanged snapshot reads are summarized; pass full=true to read the full result again.\nCommon ops & exact params:\n- snapshot: list items/decisions (optional item or decision ID for details)\n- create: title (<=80 chars), description, criteria (optional parentId)\n- edit: item, optional title/description/criteria/priority\n- assign: item, worker, role ("execute" | "review") — for already-live workers only; when spawning a new worker via perch op=start, pass item+boardRole on perch start instead of pre-calling board op=assign\n- progress: item, text (set handoff=true for durable findings/blockers/next steps)\n- submit / release / cancel: item, text\n- approve / accept: item, text (main can directly approve/accept awaiting_review items atomically)\n- archive: item (optional text; only done or cancelled items — approve/accept or cancel first)\n- reject: item, target ("same" | "pool"), text\n- decide: title, text (optional items[]) — NOTE: decision body uses "text", NOT "decision"!\n- note_decision: decision (ID), revision, text\n- replace: decision (ID), revision, title, text (optional items[])',
+      description: 'Inspect and update this root session’s shared work items and decisions. Unchanged snapshot reads are summarized; pass full=true to read the full result again.\nCore state transitions: unassigned -> (assign execute) -> working -> (submit) -> awaiting_review -> (assign review -> reviewing -> approve/reject | main approve/accept | main reopen) -> done -> (archive) -> archived; direct close: working|awaiting_review -> (main complete) -> done; any open -> (cancel) -> cancelled.\nCommon ops & exact params:\n- snapshot: list items/decisions (optional item or decision ID for details)\n- create: title (<=80 chars), criteria (REQUIRED non-empty acceptance criteria), optional description/parentId/priority\n- edit: item, optional title/description/criteria/priority\n- assign: item, worker, role ("execute" | "review") — for already-live workers only; when spawning a new worker via perch op=start, pass item+boardRole on perch start instead of pre-calling board op=assign\n- progress: item, text (set handoff=true for durable findings/blockers/next steps)\n- submit / release / cancel: item, text\n- approve / accept: item, text (main can directly approve/accept awaiting_review items atomically)\n- reopen: item, text (reason), optional target ("same" [default, returns awaiting_review/reviewing item to original executor in working] | "pool" [returns to unassigned]) — manager-only atomic rework transition\n- complete: item, text (evidence) — manager-only direct transition from working or awaiting_review to done for read-only/scout/lightweight T0 items that do not require formal review\n- archive: item (optional text; only done or cancelled items — approve/accept, complete, or cancel first)\n- reject: item, target ("same" | "pool"), text (reviewer only while reviewing)\n- decide: title, text (optional items[]) — NOTE: decision body uses "text", NOT "decision"!\n- note_decision: decision (ID), revision, text\n- replace: decision (ID), revision, title, text (optional items[])',
       parameters: type({
         op: 'string > 0',
         'item?': 'string | null',
@@ -2558,7 +2634,7 @@ export default function (pi: ExtensionAPI) {
       approval: 'exec',
       loadMode: 'essential',
       strict: false,
-      description: 'Delegate work to Perch worker agents (agy, omp, codex, claude). Use start to dispatch, send to reuse a worker, list to inspect workers, history to read a finished reply, and close when done. Pass skills (only effective for op=start) to automatically inline each skill\'s SKILL.md entry into the worker\'s first-turn context, merged and deduplicated with the role\'s defaultSkills. When binding a board item on start or send, ALWAYS pass BOTH item and boardRole ("execute" | "review") together, and do NOT pre-call board op=assign before perch op=start (perch start reserves and assigns the item atomically). By default, active workers notify the director automatically when they finish; do not repeatedly poll history, wait, list, or board snapshot for progress. Read a completed reply or board item once when needed for a decision. Unchanged reads are summarized; use full=true to read the full result again.',
+      description: 'Delegate work to Perch worker agents (agy, omp, codex, claude). Use start to dispatch, send to reuse a worker, list to inspect workers, wait to check/await a worker (pass id or name; if omitted and exactly 1 active worker exists, it is inferred automatically), history to read a finished reply, and close when done. Directory vs pane params: use cwd for the worker\'s filesystem working directory; workspace and tab are terminal multiplexer targets ONLY used with --pane (tern/tmux/herdr) — never pass a filesystem path in workspace. Pass skills (only effective for op=start) to automatically inline each skill\'s SKILL.md entry (searching <cwd>/.agents/skills/<name>/SKILL.md first, then ~/.agents/skills/<name>/SKILL.md), merged and deduplicated with the role\'s defaultSkills. Pass boardAutoCreate=false on op=start to skip auto-creating a board item for lightweight T0 tasks. When binding a board item on start or send, ALWAYS pass BOTH item and boardRole ("execute" | "review") together, and do NOT pre-call board op=assign before perch op=start (perch start reserves and assigns the item atomically). By default, active workers notify the director automatically when they finish; do not repeatedly poll history, wait, list, or board snapshot for progress. Read a completed reply or board item once when needed for a decision. Unchanged reads are summarized; use full=true to read the full result again.',
       parameters: type({
         op: "'list' | 'start' | 'send' | 'wait' | 'history' | 'resume' | 'close'",
         'role?': 'string | null',
@@ -2579,6 +2655,7 @@ export default function (pi: ExtensionAPI) {
         'steer?': 'boolean | null',
         'item?': 'string | null',
         'boardRole?': "'execute' | 'review' | null",
+        'boardAutoCreate?': 'boolean | null',
         'notify?': 'boolean | null',
         'heartbeatSeconds?': 'number | null',
         'timeout?': 'number | null',
@@ -2599,6 +2676,12 @@ export default function (pi: ExtensionAPI) {
         if (params.force !== undefined && typeof params.force !== 'boolean') throw new Error('force must be a boolean');
         if (params.op !== 'start' && params.skills !== undefined) {
           throw new Error('skills is only supported for perch start');
+        }
+        if (params.op !== 'start' && params.boardAutoCreate !== undefined) {
+          throw new Error('boardAutoCreate is only supported for perch start');
+        }
+        if (params.boardAutoCreate !== undefined && typeof params.boardAutoCreate !== 'boolean') {
+          throw new Error('boardAutoCreate must be a boolean');
         }
         if (isSubAgent(ctx)) {
           throw new Error('perch tool is only available in the main orchestrator session, not inside subagents.');
@@ -2651,6 +2734,23 @@ export default function (pi: ExtensionAPI) {
                 ? Math.max(0, Math.floor(((task.state === 'running' ? now : (task.finishedAt ?? now)) - task.startedAt) / 1000))
                 : undefined;
               const liveStatus = typeof live?.status === 'string' ? live.status : 'stopped';
+              const liveConversationId = typeof live?.conversationId === 'string' && live.conversationId.trim() ? live.conversationId.trim() : undefined;
+              if (task && liveConversationId) {
+                task.resumeId = liveConversationId;
+                task.launchTokenOnly = false;
+              }
+              const isLaunchTokenOnly = !task?.resumeId && (
+                task?.launchTokenOnly === true
+                || live?.launchTokenOnly === true
+                || (provider === 'agy' && task?.mode === 'native' && live?.history === false)
+              );
+              const effectiveResumable = isResumableWorker({
+                id,
+                provider,
+                mode: task?.mode,
+                launchTokenOnly: isLaunchTokenOnly,
+                resumeId: task?.resumeId,
+              });
               const liveThinking = typeof live?.thinkingLevel === 'string' && live.thinkingLevel ? live.thinkingLevel : task?.thinkingLevel;
               const resolvedModel = task && liveThinking
                 ? resolveEffectiveModel(task.requestedModel ?? task.model, liveThinking)
@@ -2660,6 +2760,7 @@ export default function (pi: ExtensionAPI) {
                 if (resolvedModel.model) task.model = resolvedModel.model;
                 if (resolvedModel.requestedModel) task.requestedModel = resolvedModel.requestedModel;
               }
+              const isUnhandled = Boolean(task?.unhandled || (task && pendingEvents.get(id)?.finishSeq === task.finishSeq));
               rows.push({
                 id,
                 ...(task?.name ? { name: task.name } : {}),
@@ -2671,10 +2772,11 @@ export default function (pi: ExtensionAPI) {
                 ...(task?.mode ? { mode: task.mode } : {}),
                 ...(task?.pane ? { pane: task.pane } : {}),
                 ...(task?.boardItem ? { boardItem: task.boardItem } : {}),
+                ...(task?.resumeId ? { conversationId: task.resumeId } : {}),
                 state: task?.state ?? liveStatus,
-                unhandled: task?.unhandled ?? false,
+                unhandled: isUnhandled,
                 liveStatus,
-                ...(liveStatus === 'stopped' ? { resumable: isResumableWorker({ id, provider, mode: task?.mode }) } : {}),
+                ...(liveStatus === 'stopped' || (provider === 'agy' && task?.mode === 'native' && isLaunchTokenOnly) ? { resumable: effectiveResumable } : {}),
                 ...(elapsedSeconds !== undefined ? { elapsedSeconds } : {}),
                 ...(task?.error ? { error: task.error } : {}),
                 cwd: task?.cwd ?? (typeof live?.cwd === 'string' ? live.cwd : null),
@@ -2704,14 +2806,25 @@ export default function (pi: ExtensionAPI) {
           const enriched = liveRows.map(row => {
             const id = typeof row?.id === 'string' ? row.id : '';
             const task = id ? tasks.get(id) : undefined;
-            if (!id || (!ownedSessions.has(id) && !task)) return row;
+            const liveConversationId = typeof row?.conversationId === 'string' && row.conversationId.trim() ? row.conversationId.trim() : undefined;
+            if (task && liveConversationId) {
+              task.resumeId = liveConversationId;
+              task.launchTokenOnly = false;
+            }
+            const launchOnly = !liveConversationId && !task?.resumeId && (row?.launchTokenOnly === true || task?.launchTokenOnly === true);
+            if (!id || (!ownedSessions.has(id) && !task)) {
+              return launchOnly && row?.resumable === undefined ? { ...row, resumable: false } : row;
+            }
+            const isUnhandled = Boolean(task?.unhandled || (task && pendingEvents.get(id)?.finishSeq === task.finishSeq));
             return {
               ...row,
               owned: true,
               ...(task?.name ? { name: task.name } : {}),
               ...(task?.role ? { role: task.role } : {}),
               ...(task?.boardItem ? { boardItem: task.boardItem } : {}),
-              ...(task?.unhandled ? { unhandled: true } : {}),
+              ...(task?.resumeId ? { conversationId: task.resumeId } : {}),
+              ...(launchOnly ? { resumable: false } : {}),
+              ...(isUnhandled ? { unhandled: true } : {}),
             };
           });
           return listReadResult(enriched, ctx, params.provider, false, params.full === true);
@@ -2757,6 +2870,7 @@ export default function (pi: ExtensionAPI) {
             config,
             roleCfg,
             skills: params.skills,
+            cwd,
             env: process.env,
           });
           if (useNative && provider === 'agy' && params.prompt === undefined) {
@@ -2770,9 +2884,10 @@ export default function (pi: ExtensionAPI) {
 
           // Optional / automatic session board binding
           const boardRoot = safeSessionFile(ctx);
+          const autoCreateAllowed = roleCfg?.boardAutoCreate !== false && params.boardAutoCreate !== false;
           const shouldBindBoard = !!boardRoot && (
             params.item !== undefined ||
-            (config.board.enabled && config.board.autoCreate && (perchModeEnabled || existsSync(boardPath(boardRoot))))
+            (config.board.enabled && config.board.autoCreate && autoCreateAllowed && (perchModeEnabled || existsSync(boardPath(boardRoot))))
           );
           let boardToken: string | undefined;
           let reservedItemId: string | undefined;
@@ -2858,8 +2973,9 @@ export default function (pi: ExtensionAPI) {
           };
 
           const effectivePrompt = params.prompt !== undefined
-            ? buildWorkerPrompt(params.prompt, config, roleCfg, boardContextPrompt, { resolvedSkills })
+            ? withAgyFirstTurnHint(provider, buildWorkerPrompt(params.prompt, config, roleCfg, boardContextPrompt, { resolvedSkills, cwd }))
             : undefined;
+          const pendingAgyHint = params.prompt === undefined && provider === 'agy' ? true : undefined;
           const pendingRolePrompt = params.prompt === undefined && (roleCfg || resolvedSkills.items.length > 0)
             ? {
                 config,
@@ -2920,7 +3036,7 @@ export default function (pi: ExtensionAPI) {
                 if (provider === 'agy' && agyInlineLaunchPrompt === undefined) {
                   return { fallback: false as const, id: undefined, started, paneRef, promptAlreadyDelivered: false };
                 }
-                let discovered: { id: string; launchTokenOnly: boolean } | undefined;
+                let discovered: { id: string; launchTokenOnly: boolean; resumeId?: string } | undefined;
                 try {
                   discovered = await waitForNewNativeSession(provider, beforeIds, discoverMs, signal, { pane: paneRef, launchId });
                 } catch (error) {
@@ -2951,9 +3067,10 @@ export default function (pi: ExtensionAPI) {
                   ...(taskName ? { name: taskName } : {}),
                   ...(roleCfg ? { role: roleCfg.name } : {}),
                   ...(pendingRolePrompt ? { pendingRolePrompt } : {}),
+                  ...(pendingAgyHint ? { pendingAgyHint } : {}),
                   provider,
                   mode: 'native',
-                  ...(discovered.launchTokenOnly ? { launchTokenOnly: true } : {}),
+                  ...(discovered.resumeId ? { resumeId: discovered.resumeId, launchTokenOnly: false } : discovered.launchTokenOnly ? { launchTokenOnly: true } : {}),
                   historyStartsEmpty: true,
                   ...(resolvedNativeModel.model ? { model: resolvedNativeModel.model } : {}),
                   ...(resolvedNativeModel.requestedModel ? { requestedModel: resolvedNativeModel.requestedModel } : {}),
@@ -3089,6 +3206,7 @@ export default function (pi: ExtensionAPI) {
               ...(taskName ? { name: taskName } : {}),
               ...(roleCfg ? { role: roleCfg.name } : {}),
               ...(pendingRolePrompt ? { pendingRolePrompt } : {}),
+              ...(pendingAgyHint ? { pendingAgyHint } : {}),
               provider,
               mode: 'managed',
               historyStartsEmpty: true,
@@ -3136,7 +3254,12 @@ export default function (pi: ExtensionAPI) {
             throw error;
           }
         }
-        const rawTarget = params.id ?? params.name;
+        let rawTarget = params.id ?? params.name;
+        if (!rawTarget && params.op === 'wait') {
+          const runningTasks = [...tasks.values()].filter(t => t.state === 'running');
+          const activeTasks = runningTasks.length > 0 ? runningTasks : [...tasks.values()];
+          if (activeTasks.length === 1) rawTarget = activeTasks[0].id;
+        }
         if (!rawTarget) throw new Error(`perch ${params.op} requires id or name`);
         if (/[?*]/.test(rawTarget)) throw new Error('Worker ID or name must be complete.');
         const resolved = resolveWorkerTarget(rawTarget);
@@ -3245,15 +3368,18 @@ export default function (pi: ExtensionAPI) {
           const observedTask = tasks.get(targetId);
           const waitPollKey = observedTask ? `wait:${targetId}:${observedTask.identitySeq}:${observedTask.turnSeq}` : undefined;
           const prevWaitPolls = waitPollKey ? (turnPollCounts.get(waitPollKey) ?? 0) : 0;
-          // 同轮首次 wait 维持 nonBlocking（鼓励主控结束 turn）；同轮第 2 次起对仍在运行的同一轮次 worker 切有界阻塞退避，遏制忙等风暴。
-          const repeatRunningPoll = perchModeEnabled && prevWaitPolls >= 1 && observedTask?.state === 'running';
+          // 原生 AGY 尚未拿到 hook（launchTokenOnly）时不退化为 30s 同步阻塞；其他运行中 worker 同轮第 2 次起切有界阻塞退避。
+          const isAgyMonitorInitializing = observedTask?.provider === 'agy' && observedTask?.mode === 'native' && observedTask?.launchTokenOnly === true;
+          const repeatRunningPoll = perchModeEnabled && prevWaitPolls >= 1 && observedTask?.state === 'running' && !isAgyMonitorInitializing;
           const forceNonBlocking = perchModeEnabled && !repeatRunningPoll && (params.timeout === undefined || params.timeout > 0);
           const effectiveTimeout = forceNonBlocking
             ? 0
             : repeatRunningPoll
               ? Math.min(Math.max(1, params.timeout ?? 30), 30)
               : params.timeout;
-          if (waitPollKey && observedTask?.state === 'running') turnPollCounts.set(waitPollKey, prevWaitPolls + 1);
+          if (waitPollKey && observedTask?.state === 'running' && !isAgyMonitorInitializing) {
+            turnPollCounts.set(waitPollKey, prevWaitPolls + 1);
+          }
           const args = ['wait', targetId, '--json'];
           if (effectiveTimeout !== undefined) {
             args.push('--timeout', String(effectiveTimeout));
@@ -3264,17 +3390,26 @@ export default function (pi: ExtensionAPI) {
           let parsed: { status?: string; error?: string; queuedNotDelivered?: number; reason?: string } | undefined;
           try { parsed = parseJson(result.stdout) as typeof parsed; } catch {}
           if (parsed && typeof parsed === 'object') {
-            if (forceNonBlocking && parsed.status === 'timeout' && parsed.reason !== 'monitor_not_ready') {
+            if (forceNonBlocking && parsed.status === 'timeout') {
+              const isMonitorNotReady = parsed.reason === 'monitor_not_ready';
+              if (isMonitorNotReady && resolved.task && !closingWorkers.has(targetId) && watchers.get(targetId)?.notify !== true) {
+                startWatcher(targetId, resolveHeartbeatMs(params.heartbeatSeconds, config, perchModeEnabled), true);
+              }
               const hasWatcher = watchers.get(targetId)?.notify === true;
               const details = {
                 id: targetId,
                 ...(resolved.task?.name ? { name: resolved.task.name } : {}),
                 status: 'running',
+                ...(isMonitorNotReady ? { reason: 'monitor_not_ready' } : {}),
                 nonBlocking: true,
                 watcherAttached: hasWatcher,
-                note: hasWatcher
-                  ? 'Worker is still running. End your turn and wait for the automatic [Perch async update].'
-                  : 'Worker is still running (no async watcher attached; check later with perch op=list or op=history).',
+                note: isMonitorNotReady
+                  ? (hasWatcher
+                    ? 'Worker is starting (AGY monitoring is initializing) and async watcher is attached. End your turn and wait for the automatic [Perch async update].'
+                    : 'Worker is starting (AGY monitoring is initializing); check later with perch op=list or op=history.')
+                  : (hasWatcher
+                    ? 'Worker is still running. End your turn and wait for the automatic [Perch async update].'
+                    : 'Worker is still running (no async watcher attached; check later with perch op=list or op=history).'),
               };
               const version = workerReadVersion(targetId);
               return version ? emitRead(['wait', epoch, ctx.sessionManager.getSessionId(), targetId, effectiveTimeout ?? null], details, [version, details], params.full === true, `Worker ${targetId}: running.`) : emit(details);
@@ -3282,10 +3417,12 @@ export default function (pi: ExtensionAPI) {
             const task = tasks.get(targetId);
             if (!stopping && epoch === sessionEpoch && task && task === observedTask && task.turnSeq === observedTurn
                 && !closingWorkers.has(targetId) && terminalReceipt(result, targetId)) {
+              const watcherWasNotifying = watchers.get(targetId)?.notify === true;
               if (task.finishSeq === observedFinish && (task.state === 'running' || task.state === 'idle')) {
                 task.state = parsed.status as TaskState;
                 task.finishSeq = ++finishCounter;
                 task.finishedAt = Date.now();
+                if (watcherWasNotifying && task.acknowledgedAt === undefined) task.unhandled = true;
               }
               uncertainWorkers.delete(targetId);
               if (typeof parsed.error === 'string') task.error = parsed.error;
@@ -3318,10 +3455,30 @@ export default function (pi: ExtensionAPI) {
           const observedState = observedTask?.state;
           const observedHistory = observedTask && observedTurn !== undefined && observedTask.replyTurnSeq === observedTurn && observedTask.replyFinishSeq === observedFinish && observedTask.replyHistoryValid ? observedTask.replyHistory : undefined;
           const result = await runPerchCli(args, { signal, timeoutMs: 15000 });
-          if (result.code !== 0) throw new Error(cliErrorMessage(result, 'perch history failed'));
+          if (result.code !== 0) {
+            const errMsg = cliErrorMessage(result, 'perch history failed');
+            const cachedHistory = observedTask?.lastHistory ?? observedTask?.replyHistory ?? resolved.retired?.lastHistory;
+            if (CLOSED_SESSION_RE.test(errMsg) && cachedHistory?.length) {
+              const sliced = params.all ? cachedHistory : cachedHistory.slice(-(params.limit ?? 20));
+              if (observedTask && observedTask.state !== 'running') {
+                observedTask.acknowledgedAt = Date.now();
+                observedTask.unhandled = false;
+                pendingEvents.delete(targetId);
+                updatePerchUi(ctx);
+              }
+              return emit(sliced);
+            }
+            throw new Error(errMsg);
+          }
           if (stopping || epoch !== sessionEpoch) throw new Error('Perch session changed; history receipt ignored.');
           const messages = parseJson(result.stdout);
           const task = tasks.get(targetId);
+          if (task && Array.isArray(messages) && messages.length > 0
+              && messages.every(entry => entry && typeof entry.role === 'string' && typeof entry.text === 'string')) {
+            if (params.all || messages.length >= (task.lastHistory?.length ?? 0)) {
+              task.lastHistory = messages as Array<{ role: string; text: string }>;
+            }
+          }
           // 返回窗口必须是已确认快照的唯一尾部，重复文本无法证明归属时保留提醒。
           let coversTurn = false;
           if (observedHistory && Array.isArray(messages) && messages.length > 0 && messages.length <= observedHistory.length) {
@@ -3359,7 +3516,7 @@ export default function (pi: ExtensionAPI) {
         if (params.op === 'resume') {
           const ref = resolved.retired ?? resolved.task;
           if (ref?.mode === 'native') {
-            if (ref.launchTokenOnly === true) {
+            if (!ref.resumeId && ref.launchTokenOnly === true) {
               throw new Error(`Cannot auto-resume native ${ref.provider ?? 'worker'} session ${targetId}: only a temporary launch token was recorded (real conversation ID is unavailable). Start a fresh worker with perch op=start and full handoff.`);
             }
             const msg = params.text ?? params.prompt;
@@ -3544,9 +3701,10 @@ export default function (pi: ExtensionAPI) {
         const ackAt = Date.now();
         for (const [id, seq] of delivered) {
           const task = tasks.get(id);
+          // 若完成事件仍在 pendingEvents 中尚未真正投递给主控，绝不能在并发回合结束时提前吞掉事件或清掉 UNHANDLED。
+          if (pendingEvents.get(id)?.finishSeq === seq) continue;
           if (task && task.finishSeq === seq && task.state !== 'running') {
             if (task.unhandled) task.acknowledgedAt = ackAt;
-            if (pendingEvents.get(id)?.finishSeq === seq) pendingEvents.delete(id);
             task.unhandled = false;
           }
         }
