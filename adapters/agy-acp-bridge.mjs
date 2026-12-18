@@ -27,7 +27,7 @@ const waiters = new Set();
 const requests = new Map();
 const history = [];
 const followUpQueue = [];
-const maxFollowUpQueue = 32;
+const maxFollowUpQueue = 10;
 const completed = { status: 'completed' };
 const stops = {
   end_turn: completed,
@@ -232,7 +232,9 @@ function sessionUpdate(params) {
   const content = update.content;
   const visible = content?.type === 'text' && typeof content.text === 'string';
   if (replay?.open) {
-    if (visible && (type === 'user_message_chunk' || type === 'agent_message_chunk')) {
+    if (type === 'config_option_update' && Array.isArray(update.configOptions)) {
+      replay.configOptions = update.configOptions;
+    } else if (visible && (type === 'user_message_chunk' || type === 'agent_message_chunk')) {
       keepChunk(replay, type === 'user_message_chunk' ? 'user' : 'assistant', update, content.text);
     }
     return;
@@ -315,7 +317,7 @@ function startPromptTurn(text, connection, reply, rolePrefix) {
   const turn = { id: ++nextId, text, rolePrefix, queued: !connection, permissions: new Map(), messageIds: new Map() };
   active = turn;
   if (connection && reply) {
-    const timer = setTimeout(() => turn.admission?.(failure('unknown', true)), admissionMs);
+    const timer = setTimeout(() => { turn.admissionTimedOut = true; turn.admission?.(failure('unknown', true)); }, admissionMs);
     function abandoned() { clearTimeout(timer); turn.admission = null; }
     connection.once('close', abandoned);
     turn.admission = (error, result) => {
@@ -339,9 +341,12 @@ function sendPrompt(params, connection, reply) {
   if (Buffer.byteLength(text) > MiB) return reply(failure('size'));
   if (params?.steer !== undefined && typeof params.steer !== 'boolean') return reply(failure('identity'));
   if (active) {
-    if (params?.steer === true && !closing && !fault && usable() && followUpQueue.length < maxFollowUpQueue) {
+    const canQueue = !closing && !fault && usable() && followUpQueue.length < maxFollowUpQueue
+      && active.permissions.size === 0
+      && (active.accepted || active.queued || (params?.steer === true && active.admissionTimedOut !== true));
+    if (canQueue) {
       followUpQueue.push(text);
-      return reply(null, { accepted: true, queued: true });
+      return reply(null, { accepted: true, queued: true, queueLength: followUpQueue.length });
     }
     return reply(failure('busy'));
   }
@@ -544,10 +549,22 @@ try {
   if (loading) {
     if (caps?.loadSession !== true) throw failure('noLoad');
     providerId = saved.sessionId;
-    replay = { open: true, messageIds: new Map() };
+    const loadReplay = { open: true, messageIds: new Map(), configOptions: undefined };
+    replay = loadReplay;
     const result = await rpc('session/load', { sessionId: providerId, cwd, mcpServers: [] }, undefined, 'load');
     replay = null;
     if (Object.hasOwn(result, 'sessionId') && result.sessionId !== providerId) throw failure('protocol');
+    const targetModel = model ?? saved.model;
+    const targetThoughtLevel = model !== undefined ? thoughtLevel : saved.thoughtLevel;
+    if (targetModel !== undefined) {
+      const loadOptions = Array.isArray(result.configOptions) && result.configOptions.length > 0
+        ? result.configOptions
+        : loadReplay.configOptions;
+      const options = await setConfigOption(loadOptions, 'model', targetModel, 'model', 'modelMismatch');
+      if (targetThoughtLevel !== undefined) {
+        await setConfigOption(options, 'thought_level', targetThoughtLevel, 'thoughtLevel', 'thoughtLevelMismatch');
+      }
+    }
   } else {
     const started = await rpc('session/new', { cwd, mcpServers: [] });
     if (model !== undefined) {
@@ -557,7 +574,14 @@ try {
       }
     }
     if (!usable()) throw failure(fault ?? 'stopped');
-    await publishRecord(join(directory, 'session.json'), { version: 1, handle: id, sessionId: providerId, cwd });
+    await publishRecord(join(directory, 'session.json'), {
+      version: 1,
+      handle: id,
+      sessionId: providerId,
+      cwd,
+      ...(model !== undefined ? { model } : {}),
+      ...(thoughtLevel !== undefined ? { thoughtLevel } : {}),
+    });
     ownDescriptor = true;
   }
   if (!usable() || !process.connected || !server.listening) throw failure(fault ?? 'stopped');

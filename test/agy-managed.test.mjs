@@ -483,6 +483,15 @@ test('AGY protocol v1 rejects malformed optional queue fields without rejecting 
     await chmod(row._socket, 0o600);
     response = { accepted: true, queued: 'false' };
     await assert.rejects(send(row, 'synthetic'), error => error.deliveryUnknown === true);
+    for (const badQueue of [
+      { accepted: true, queued: true, queueLength: 0 },
+      { accepted: true, queued: true, queueLength: '1' },
+      { accepted: true, queued: false, queueLength: 1 },
+      { accepted: true, queueLength: 1 },
+    ]) {
+      response = badQueue;
+      await assert.rejects(send(row, 'bad-queue-length'), error => error.deliveryUnknown === true);
+    }
     for (const status of ['completed', 'timeout', 'needs_input']) {
       for (const extra of [{ queuedNotDelivered: 1 }, { reason: 'auth' }]) {
         response = { status, ...extra };
@@ -779,39 +788,143 @@ test('AGY resume does not start a second ACP while a crashed owner still has a l
   }
 });
 
-test('managed AGY falls back to queuing follow-up turns on steer while busy and waits across both turns', async t => {
+test('managed AGY queues follow-up turns on ordinary send and steer while busy and waits across turns', async t => {
   const f = await fixture(t);
   const row = await f.start();
   const sending = send(row, 'fixture:gate');
   await f.release('progress');
   await sending;
-  await assert.rejects(() => send(row, 'blocked without steer'), /busy/);
-  const queued = await send(row, 'follow-up after gate', { steer: true });
-  assert.deepEqual(queued, { accepted: true, queued: true });
+  const queuedPlain = await send(row, 'queued without steer');
+  assert.deepEqual(queuedPlain, { accepted: true, queued: true, queueLength: 1 });
+  const queuedSteer = await send(row, 'follow-up after gate', { steer: true });
+  assert.deepEqual(queuedSteer, { accepted: true, queued: true, queueLength: 2 });
   const waiting = waitIdle(row, 5000);
   await f.release('finish');
   assert.deepEqual(await waiting, { status: 'completed' });
   const rows = await historyManaged(row, 20);
-  assert.ok(rows.some(m => m.role === 'user' && m.text === 'fixture:gate'));
-  assert.ok(rows.some(m => m.role === 'user' && m.text === 'follow-up after gate'));
-  assert.equal(rows.filter(m => m.role === 'assistant').length >= 2, true);
+  assert.deepEqual(rows.filter(m => m.role === 'user').map(m => m.text), [
+    'fixture:gate', 'queued without steer', 'follow-up after gate',
+  ]);
+  assert.equal(rows.filter(m => m.role === 'assistant').length >= 3, true);
 });
 
-test('managed AGY delivers queued follow-ups in FIFO order', async t => {
+test('managed AGY delivers queued follow-ups in FIFO order, enforces max queue cap of 10, and clears queue on close', async t => {
   const f = await fixture(t);
   const row = await f.start();
   const sending = send(row, 'fixture:gate');
   await f.release('progress');
   await sending;
-  for (const text of ['first follow-up', 'second follow-up', 'third follow-up']) {
-    assert.deepEqual(await send(row, text, { steer: true }), { accepted: true, queued: true });
+  const expected = [];
+  for (let i = 1; i <= 10; i++) {
+    const text = `queued-${i}`;
+    expected.push(text);
+    const res = i % 2 === 1
+      ? json(await f.run(['send', row.id, text, '--json']))
+      : await send(row, text, { steer: true });
+    assert.deepEqual(res, { accepted: true, queued: true, queueLength: i });
   }
+  const overflow = await f.run(['send', row.id, 'overflow-11', '--json']);
+  assert.equal(overflow.status, 1);
+  assert.deepEqual(json(overflow), { accepted: false });
+  assert.match(overflow.stderr, /busy/i);
   const waiting = waitIdle(row, 5000);
   await f.release('finish');
   assert.deepEqual(await waiting, { status: 'completed' });
   assert.deepEqual(prompts(await f.trace()).map(params => params.prompt[0].text), [
-    'fixture:gate', 'first follow-up', 'second follow-up', 'third follow-up',
+    'fixture:gate', ...expected,
   ]);
+
+  // close 必须清空未投递的排队消息且向等待方报告 queuedNotDelivered
+  const f2 = await fixture(t);
+  const row2 = await f2.start();
+  const sending2 = send(row2, 'fixture:gate');
+  await f2.release('progress');
+  await sending2;
+  assert.deepEqual(await send(row2, 'queued-before-close-1'), { accepted: true, queued: true, queueLength: 1 });
+  assert.deepEqual(await send(row2, 'queued-before-close-2'), { accepted: true, queued: true, queueLength: 2 });
+  const waiting2 = observe(waitIdle(row2, 5000));
+  await expectPending(waiting2);
+  await close(row2);
+  const stopped = await waiting2;
+  assert.equal(stopped.status, 'interrupted');
+  assert.equal(stopped.queuedNotDelivered, 2);
+  assert.deepEqual(prompts(await f2.trace()).map(params => params.prompt[0].text), ['fixture:gate']);
+});
+
+test('managed AGY resume preserves bound model and thought level from descriptor, CLI override, and replay config updates', async t => {
+  const f = await fixture(t);
+  const started = await f.run(['start', 'agy', '--model', 'fixture-model:low', '--json']);
+  assert.equal(started.status, 0, started.stderr);
+  const { id } = json(started);
+  const live1 = f.own(await lookupBridge(id));
+  await send(live1, 'turn 1');
+  assert.equal((await waitIdle(live1, 1000)).status, 'completed');
+  await close(live1);
+
+  const savedPath = descriptorPath(f, live1);
+  const savedJson = JSON.parse(await readFile(savedPath, 'utf8'));
+  assert.equal(savedJson.model, 'fixture-model');
+  assert.equal(savedJson.thoughtLevel, 'low');
+
+  // 1. 直接 perch resume <id>（不传 --model）自动从 session.json 恢复 model + thought_level
+  const offset1 = (await f.trace()).length;
+  const reopened1 = await f.run(resumeArgs(id));
+  assert.equal(reopened1.status, 0, reopened1.stderr);
+  assert.deepEqual(json(reopened1), { id, provider: 'agy' });
+  const trace1 = (await f.trace()).slice(offset1);
+  assert.deepEqual(methods(trace1), ['initialize', 'session/load', 'session/set_config_option', 'session/set_config_option']);
+  assert.deepEqual(
+    trace1.filter(e => e.method === 'session/set_config_option').map(e => [e.params.configId, e.params.value]),
+    [['select-model', 'fixture-model'], ['select-effort', 'low']],
+  );
+  const live2 = f.own(await lookupBridge(id));
+  await close(live2);
+
+  // 2. 旧版 4 字段 session.json 搭配 perch resume <id> --model fixture-model:low 也能显式恢复
+  const { model: _m, thoughtLevel: _tl, ...legacyDescriptor } = savedJson;
+  await writeFile(savedPath, JSON.stringify(legacyDescriptor), { mode: 0o600 });
+  const offset2 = (await f.trace()).length;
+  const reopened2 = await f.run(['resume', id, '--model', 'fixture-model:low', '--json']);
+  assert.equal(reopened2.status, 0, reopened2.stderr);
+  const trace2 = (await f.trace()).slice(offset2);
+  assert.deepEqual(
+    trace2.filter(e => e.method === 'session/set_config_option').map(e => [e.params.configId, e.params.value]),
+    [['select-model', 'fixture-model'], ['select-effort', 'low']],
+  );
+  const live3 = f.own(await lookupBridge(id));
+  await close(live3);
+
+  // 3. 损坏/非法扩展字段的 session.json（无 model 却有 thoughtLevel / 非法 level / 未知字段）必须被拒绝
+  for (const bad of [
+    { ...legacyDescriptor, thoughtLevel: 'low' },
+    { ...legacyDescriptor, model: 'fixture-model', thoughtLevel: 'ultra' },
+    { ...legacyDescriptor, model: 'fixture-model', extra: true },
+  ]) {
+    await writeFile(savedPath, JSON.stringify(bad), { mode: 0o600 });
+    const rejected = await f.run(resumeArgs(id));
+    assert.equal(rejected.status, 1);
+  }
+  await writeFile(savedPath, JSON.stringify(savedJson), { mode: 0o600 });
+
+  // 4. 若 session/load 响应未带 configOptions 或返回空数组 []，而是通过 replay 阶段 config_option_update 下发，仍可恢复 model/effort
+  for (const loadResultExpr of ['{}', '{ configOptions: [] }']) {
+    const replayOnlyProvider = provider.replace(
+      "result(id, startup === 'mismatch-load' ? { sessionId: 'another-session' } : { configOptions: options() });",
+      `update('config_option_update', { configOptions: options() }); result(id, startup === 'mismatch-load' ? { sessionId: 'another-session' } : ${loadResultExpr});`,
+    );
+    const fReplay = await fixture(t, '', replayOnlyProvider);
+    const rRow = await fReplay.start('fixture-model:low');
+    await close(rRow);
+    const offset3 = (await fReplay.trace()).length;
+    const reopened3 = await fReplay.run(resumeArgs(rRow.id));
+    assert.equal(reopened3.status, 0, `${loadResultExpr}: ${reopened3.stderr}`);
+    fReplay.own(await lookupBridge(rRow.id));
+    const trace3 = (await fReplay.trace()).slice(offset3);
+    assert.deepEqual(
+      trace3.filter(e => e.method === 'session/set_config_option').map(e => [e.params.configId, e.params.value]),
+      [['select-model', 'fixture-model'], ['select-effort', 'low']],
+    );
+  }
 });
 
 test('AGY steer rejects native and ACP observations without terminal delivery', async () => {
@@ -884,7 +997,7 @@ test('managed AGY wait reports a queued prompt rejected by the provider', async 
   const sending = send(row, 'fixture:gate');
   await f.release('progress');
   await sending;
-  assert.deepEqual(await send(row, 'fixture:invalid', { steer: true }), { accepted: true, queued: true });
+  assert.deepEqual(await send(row, 'fixture:invalid', { steer: true }), { accepted: true, queued: true, queueLength: 1 });
   const waiting = waitIdle(row, 5000);
   await f.release('finish');
   assert.equal((await waiting).status, 'failed');
@@ -906,7 +1019,7 @@ test('AGY counts a queued prompt rejected before any ACP write under backpressur
   const row = await f.start();
   await send(row, 'fixture:backpressure');
   const large = '\x00'.repeat(1024 * 1024);
-  for (let i = 0; i < 3; i++) assert.deepEqual(await send(row, large, { steer: true }), { accepted: true, queued: true });
+  for (let i = 0; i < 3; i++) assert.deepEqual(await send(row, large, { steer: true }), { accepted: true, queued: true, queueLength: i + 1 });
   const waiting = observe(waitIdle(row, 5000));
   const oldWaiting = observe(legacy.waitIdle(row, 5000));
   await expectPending(waiting);
@@ -926,7 +1039,7 @@ test('AGY does not count an already written queued prompt with unknown outcome a
   const first = send(row, 'fixture:gate');
   await f.release('progress');
   await first;
-  assert.deepEqual(await send(row, 'fixture:error-before-ack', { steer: true }), { accepted: true, queued: true });
+  assert.deepEqual(await send(row, 'fixture:error-before-ack', { steer: true }), { accepted: true, queued: true, queueLength: 1 });
   const waiting = waitIdle(row, 5000);
   await f.release('finish');
   const result = await waiting;
@@ -942,7 +1055,7 @@ test('AGY queued follow-up is not delivered after the preceding admission is rej
       const row = await f.start();
       const first = observe(send(row, text));
       await until(async () => prompts(await f.trace()).length === 1);
-      assert.deepEqual(await send(row, 'must stay queued', { steer: true }), { accepted: true, queued: true });
+      assert.deepEqual(await send(row, 'must stay queued', { steer: true }), { accepted: true, queued: true, queueLength: 1 });
       const waiting = waitIdle(row, 5000);
       await expectPending(waiting);
       await f.release('finish');
@@ -975,7 +1088,7 @@ test('AGY drains successful final frames after provider exit', async t => {
       const f = await fixture(t, '', custom);
       const row = await f.start();
       await send(row, 'fixture:exit-drain');
-      if (queued) assert.deepEqual(await send(row, 'must not be delivered', { steer: true }), { accepted: true, queued: true });
+      if (queued) assert.deepEqual(await send(row, 'must not be delivered', { steer: true }), { accepted: true, queued: true, queueLength: 1 });
       const waiting = waitIdle(row, 5000);
       const legacyWaiting = observe(legacy.waitIdle(row, 5000));
       await expectPending(waiting);

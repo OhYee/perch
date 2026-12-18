@@ -933,12 +933,28 @@ export default function (pi: ExtensionAPI) {
     } catch { return false; }
   }
 
+  // 恢复托管 AGY 时保留原角色绑定的 model 与 thought level，避免重连后漂移回默认档位。
+  function resolveAgyResumeModel(
+    ref: { model?: string; requestedModel?: string; thinkingLevel?: string; role?: string } | undefined,
+    provider: string | undefined,
+    config: PerchModeConfig,
+  ): string | undefined {
+    if (!ref || provider !== 'agy') return undefined;
+    const base = ref.requestedModel ?? ref.model ?? (ref.role ? config.roles[ref.role]?.model : undefined);
+    if (!base) return undefined;
+    if (!base.includes(':') && ref.thinkingLevel && ['low', 'medium', 'high', 'xhigh'].includes(ref.thinkingLevel)) {
+      return `${base}:${ref.thinkingLevel}`;
+    }
+    return base;
+  }
+
   // 恢复结果必须携带明确身份；未知结果保留名额并禁止再次自动恢复。
-  async function resumeManagedWorker(id: string, signal?: AbortSignal, operation?: WorkerOperation) {
+  async function resumeManagedWorker(id: string, signal?: AbortSignal, operation?: WorkerOperation, model?: string) {
     checkOperation(operation);
     let confirmed = false;
     try {
-      const result = await runPerchCli(['resume', id, '--json'], { signal, timeoutMs: 45000, env: { ...process.env, PERCH_RETURN_IDENTITY: '1' } });
+      const resumeArgs = ['resume', id, ...(model ? ['--model', model] : []), '--json'];
+      const result = await runPerchCli(resumeArgs, { signal, timeoutMs: 45000, env: { ...process.env, PERCH_RETURN_IDENTITY: '1' } });
       if (result.code !== 0) throw new Error(cliErrorMessage(result, 'perch resume failed'));
       const resumed = parseJson(result.stdout) as { id?: string; provider?: string; _identity?: { id?: string; generation?: string } } | undefined;
       if (!resumed || resumed.id !== id) throw new Error(`Resume outcome for ${id} is unknown; inspect the session before retrying.`);
@@ -992,10 +1008,12 @@ export default function (pi: ExtensionAPI) {
     id: string,
     message: string,
     options: { signal?: AbortSignal; notify: boolean; heartbeatMs: number; name?: string; steer?: boolean; operation?: WorkerOperation; monitor?: boolean },
-  ): Promise<{ accepted: boolean | null; running?: boolean; notify: boolean; warning?: string; injectedSkills?: string[]; missingDefaultSkills?: string[] }> {
+  ): Promise<{ accepted: boolean | null; running?: boolean; queued?: boolean; queueLength?: number; notify: boolean; warning?: string; injectedSkills?: string[]; missingDefaultSkills?: string[] }> {
     checkOperation(options.operation);
     const task = tasks.get(id);
-    const monitoredSteerTurn = options.steer && task?.state === 'running' && watchers.get(id)?.notify ? task.turnSeq : undefined;
+    const isManagedAgy = id.startsWith('agy:') && !/^agy:(?:native|pid)-/.test(id) && task?.mode !== 'native';
+    const preserveRunningTurn = options.steer === true || isManagedAgy;
+    const monitoredRunningTurn = preserveRunningTurn && task?.state === 'running' && watchers.get(id)?.notify ? task.turnSeq : undefined;
     if (task?.pendingRoleInFlight) throw new Error('The first role prompt is still being delivered.');
     const pendingRole = task?.pendingRolePrompt;
     const pendingAgyHint = task?.pendingAgyHint === true;
@@ -1022,10 +1040,10 @@ export default function (pi: ExtensionAPI) {
       const current = tasks.get(id);
       if (options.monitor || current) uncertainWorkers.add(id);
       if (!current || stopping || (options.operation && options.operation.epoch !== sessionEpoch)) return;
-      if (options.steer && current.state === 'running') {
-        // 未确认的 steer 不替换正在运行的轮次。保留 watcher，隔离发送前发起的显式 wait。
+      if (preserveRunningTurn && current.state === 'running') {
+        // 未确认的 steer 或托管 AGY 排队投递不替换正在运行的轮次。保留 watcher，隔离发送前发起的显式 wait。
         tasks.set(id, { ...current, finishedAt: undefined, acknowledgedAt: undefined, pendingRoleInFlight: false });
-        const notify = options.notify || (current === task && current.turnSeq === monitoredSteerTurn);
+        const notify = options.notify || (current === task && current.turnSeq === monitoredRunningTurn);
         if (!watchers.has(id) && !options.operation?.closed && (notify || options.monitor)) {
           startWatcher(id, options.heartbeatMs, notify);
         }
@@ -1057,7 +1075,8 @@ export default function (pi: ExtensionAPI) {
       const validReceipt = receipt && (receipt.accepted === true || receipt.accepted === false || receipt.accepted === null)
         && (receipt.steered === undefined || typeof receipt.steered === 'boolean')
         && (receipt.queued === undefined || typeof receipt.queued === 'boolean')
-        && (receipt.accepted === true || (receipt.steered === undefined && receipt.queued === undefined));
+        && (receipt.queueLength === undefined || (typeof receipt.queueLength === 'number' && Number.isSafeInteger(receipt.queueLength) && receipt.queueLength > 0 && receipt.queued === true))
+        && (receipt.accepted === true || (receipt.steered === undefined && receipt.queued === undefined && receipt.queueLength === undefined));
       if (result.code === 0 && validReceipt && receipt?.accepted === true) {
         const currentTask = tasks.get(id);
         if (receipt.steered === true && currentTask?.state === 'running') {
@@ -1066,6 +1085,7 @@ export default function (pi: ExtensionAPI) {
           updatePerchUi();
           return { ...receipt, accepted: true, notify: watchers.get(id)?.notify === true, ...skillReceiptMeta(pendingSkills) };
         }
+        const effectiveNotify = options.notify || (receipt.queued === true && currentTask?.state === 'running' && watchers.get(id)?.notify === true);
         const prevTurn = tasks.get(id)?.turnSeq ?? 0;
         pendingEvents.delete(id);
         ensureTask(id, {
@@ -1080,10 +1100,10 @@ export default function (pi: ExtensionAPI) {
           error: undefined,
           heartbeatCount: 0,
         });
-        if (options.notify || options.monitor) startWatcher(id, options.heartbeatMs, options.notify);
+        if (effectiveNotify || options.monitor) startWatcher(id, options.heartbeatMs, effectiveNotify);
         else cancelWatcher(id);
         updatePerchUi();
-        return { ...receipt, accepted: true, notify: options.notify, ...skillReceiptMeta(pendingSkills) };
+        return { ...receipt, accepted: true, notify: effectiveNotify, ...skillReceiptMeta(pendingSkills) };
       }
       if (result.code !== 0 && validReceipt && receipt?.accepted === null) {
         const probe = await runPerchCli(['wait', id, '--timeout', '0', '--json'], {
@@ -1096,7 +1116,7 @@ export default function (pi: ExtensionAPI) {
         if (probe?.code === 2 && probeJson?.status === 'timeout' && probeJson.reason !== 'monitor_not_ready'
             && (probeJson.id === undefined || probeJson.id === id)) {
           const currentTask = tasks.get(id);
-          if (options.steer === true && currentTask?.state === 'running') {
+          if (preserveRunningTurn && currentTask?.state === 'running') {
             if (options.name) currentTask.name = options.name;
             if (options.notify && !watchers.get(id)?.notify) startWatcher(id, options.heartbeatMs);
             updatePerchUi();
@@ -1104,7 +1124,9 @@ export default function (pi: ExtensionAPI) {
               accepted: null,
               running: true,
               notify: watchers.get(id)?.notify === true,
-              warning: 'Steer delivery is unknown; the worker is running. Do not resend.',
+              warning: options.steer === true
+                ? 'Steer delivery is unknown; the worker is running. Do not resend.'
+                : 'Queued delivery is unknown; the worker is running. Do not resend.',
               ...skillReceiptMeta(pendingSkills),
             };
           }
@@ -1864,7 +1886,8 @@ export default function (pi: ExtensionAPI) {
             nativeArgs.push('--split', 'down', '--target', stackTarget);
           }
         }
-        if (ref.model) nativeArgs.push('--model', ref.model);
+        const nativeResumeModel = resolveAgyResumeModel(ref, provider, config) ?? ref.model;
+        if (nativeResumeModel) nativeArgs.push('--model', nativeResumeModel);
         const launchId = provider === 'omp' ? randomBytes(16).toString('hex') : undefined;
         const childEnv = provider === 'omp'
           ? { ...process.env, PERCH_MANAGED_WORKER: '1', PERCH_LAUNCH_ID: launchId! }
@@ -2008,7 +2031,8 @@ export default function (pi: ExtensionAPI) {
     }
 
     // Managed worker auto-resume via `perch resume <id> --json`
-    const resumed = await resumeManagedWorker(ref.id, options.signal, options.operation);
+    const resumeModel = resolveAgyResumeModel(ref, provider, config);
+    const resumed = await resumeManagedWorker(ref.id, options.signal, options.operation, resumeModel);
     const targetId = resumed.id;
     retiredWorkers.delete(ref.id);
     retiredWorkers.delete(targetId);
@@ -2634,7 +2658,7 @@ export default function (pi: ExtensionAPI) {
       approval: 'exec',
       loadMode: 'essential',
       strict: false,
-      description: 'Delegate work to Perch worker agents (agy, omp, codex, claude). Use start to dispatch, send to reuse a worker, list to inspect workers, wait to check/await a worker (pass id or name; if omitted and exactly 1 active worker exists, it is inferred automatically), history to read a finished reply, and close when done. Directory vs pane params: use cwd for the worker\'s filesystem working directory; workspace and tab are terminal multiplexer targets ONLY used with --pane (tern/tmux/herdr) — never pass a filesystem path in workspace. Pass skills (only effective for op=start) to automatically inline each skill\'s SKILL.md entry (searching <cwd>/.agents/skills/<name>/SKILL.md first, then ~/.agents/skills/<name>/SKILL.md), merged and deduplicated with the role\'s defaultSkills. Pass boardAutoCreate=false on op=start to skip auto-creating a board item for lightweight T0 tasks. When binding a board item on start or send, ALWAYS pass BOTH item and boardRole ("execute" | "review") together, and do NOT pre-call board op=assign before perch op=start (perch start reserves and assigns the item atomically). By default, active workers notify the director automatically when they finish; do not repeatedly poll history, wait, list, or board snapshot for progress. Read a completed reply or board item once when needed for a decision. Unchanged reads are summarized; use full=true to read the full result again.',
+      description: 'Delegate work to Perch worker agents (agy, omp, codex, claude). Use start to dispatch, send to reuse a worker, list to inspect workers, wait to check/await a worker (pass id or name; if omitted and exactly 1 active worker exists, it is inferred automatically), history to read a finished reply, and close when done. Directory vs pane params: use cwd for the worker\'s filesystem working directory; workspace and tab are terminal multiplexer targets ONLY used with --pane (tern/tmux/herdr) — never pass a filesystem path in workspace. Pass skills (only effective for op=start) to automatically inline each skill\'s SKILL.md entry (searching <cwd>/.agents/skills/<name>/SKILL.md first, then ~/.agents/skills/<name>/SKILL.md, then ~/.omp/agent/managed-skills/<name>/SKILL.md), merged and deduplicated with the role\'s defaultSkills. Pass boardAutoCreate=false on op=start to skip auto-creating a board item for lightweight T0 tasks. When binding a board item on start or send, ALWAYS pass BOTH item and boardRole ("execute" | "review") together, and do NOT pre-call board op=assign before perch op=start (perch start reserves and assigns the item atomically). By default, active workers notify the director automatically when they finish; do not repeatedly poll history, wait, list, or board snapshot for progress. Read a completed reply or board item once when needed for a decision. Unchanged reads are summarized; use full=true to read the full result again.',
       parameters: type({
         op: "'list' | 'start' | 'send' | 'wait' | 'history' | 'resume' | 'close'",
         'role?': 'string | null',
@@ -3532,7 +3556,9 @@ export default function (pi: ExtensionAPI) {
             }
             throw new Error(`To resume native ${ref.provider ?? 'worker'} session ${targetId}, call perch op=send id="${ref.name ?? targetId}" with your next message — it will automatically reopen and resume the conversation.`);
           }
-          const resumed = await resumeManagedWorker(targetId, signal, operation);
+          const resumeProvider = ref?.provider ?? (targetId.includes(':') ? targetId.split(':', 1)[0] : undefined);
+          const resumeModel = resolveAgyResumeModel(ref, resumeProvider, config);
+          const resumed = await resumeManagedWorker(targetId, signal, operation, resumeModel);
           if (resumed?.id) {
             retiredWorkers.delete(targetId);
             retiredWorkers.delete(resumed.id);

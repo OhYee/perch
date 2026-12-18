@@ -136,7 +136,7 @@ createInterface({ input: process.stdin }).on('line', line => {
       if (params?.sessionId !== sessionId) return error(id, -32602);
       if (params.configId === 'select-model' && params.value === 'fixture-model') {
         if (startup !== 'ignore-model') model = params.value;
-      } else if (params.configId === 'select-effort' && model === 'fixture-model' && params.value === 'medium') {
+      } else if (params.configId === 'select-effort' && model === 'fixture-model' && ['low', 'medium', 'high', 'xhigh'].includes(params.value)) {
         if (startup === 'reject-thought-level') return error(id, -32602);
         if (startup !== 'ignore-thought-level') thoughtLevel = params.value;
       } else return error(id, -32602);
