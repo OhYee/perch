@@ -537,7 +537,8 @@ async function run([command, ...args]) {
   else if (command === 'debate') Object.assign(options, { topic: opt('string'), mode: opt('string'), participants: opt('string'), 'max-rounds': opt('string'), 'no-evidence': opt(), actor: opt('string'), claim: opt('string'), claims: opt('string'), dispute: opt('string'), stance: opt('string'), summary: opt('string'), evidence: opt('string'), viewer: opt('string'), stdin: opt() });
   else if (command === 'board') Object.assign(options, { socket: opt('string'), token: opt('string'), item: opt('string'), text: opt('string'), stdin: opt(), handoff: opt(), title: opt('string'), decision: opt('string'), revision: opt('string'), target: opt('string'), items: opt('string') });
   else if (command === 'close') options.force = opt();
-  else if (!['resume', 'integration', 'view', 'version', 'update'].includes(command)) throw Error(tr(`Unknown command: ${quote(command)}\n${rootHelp}`, `未知命令：${quote(command)}\n${rootHelp}`));
+  else if (command === 'resume') options.model = opt('string');
+  else if (!['integration', 'view', 'version', 'update'].includes(command)) throw Error(tr(`Unknown command: ${quote(command)}\n${rootHelp}`, `未知命令：${quote(command)}\n${rootHelp}`));
   let values, positionals;
   try { ({ values, positionals } = parseArgs({ args: command === 'start' ? beforeBoundary : args, options, allowPositionals: true })); }
   catch (error) { throw argumentError(error); }
@@ -923,7 +924,8 @@ async function run([command, ...args]) {
   const api = await adapter(provider);
   if (command === 'resume') {
     if (!api.resume) throw Error(tr('resume supports managed OMP and AGY sessions only', 'resume 只支持 OMP 和 agy 托管会话'));
-    const session = await api.resume(id);
+    if (values.model !== undefined && provider !== 'agy') throw Error(tr('--model on resume is currently supported only for managed AGY', 'resume 的 --model 目前仅支持托管 AGY'));
+    const session = await api.resume(id, values.model !== undefined ? { model: values.model } : undefined);
     const identity = process.env.PERCH_RETURN_IDENTITY === '1' ? optionalManagedIdentity(session) : undefined;
     return values.json ? json({ id: session.id, provider: session.provider, ...(identity ? { _identity: identity } : {}) }) : console.log(`${style(tr('Available', '会话可用'), 32)}: ${style(quote(session.id), 36)}`);
   }
@@ -988,8 +990,17 @@ async function run([command, ...args]) {
   if (command === 'send') {
     deliveryAttempted = true;
     const result = await api.send(session, text, { lang, ...(values.steer ? { steer: true } : {}) });
-    if (values.json) return json({ accepted: true, ...(result?.steered ? { steered: true } : {}), ...(result?.queued ? { queued: true } : {}) });
-    return console.log(style(result?.steered ? tr('Accepted (steered).', '已接收（中途纠偏）。') : result?.queued ? tr('Accepted (queued).', '已接收（已排队）。') : tr('Accepted.', '已接收。'), 32));
+    const queueLength = result?.queued && Number.isSafeInteger(result.queueLength) && result.queueLength > 0 ? result.queueLength : undefined;
+    if (values.json) return json({ accepted: true, ...(result?.steered ? { steered: true } : {}), ...(result?.queued ? { queued: true } : {}), ...(queueLength !== undefined ? { queueLength } : {}) });
+    return console.log(style(
+      result?.steered ? tr('Accepted (steered).', '已接收（中途纠偏）。')
+        : result?.queued ? tr(
+          queueLength !== undefined ? `Accepted (queued, #${queueLength}).` : 'Accepted (queued).',
+          queueLength !== undefined ? `已接收（已排队，当前队列第 ${queueLength} 条）。` : '已接收（已排队）。',
+        )
+        : tr('Accepted.', '已接收。'),
+      32,
+    ));
   }
   if (command === 'close') {
     // 仍在运行中的会话默认拒绝关闭，避免误杀健康 worker；显式传入 --force 才允许强行终止。

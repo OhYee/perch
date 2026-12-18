@@ -983,6 +983,8 @@ export function resolveWorkerSkills(params = {}) {
   }
 
   const skillsRoot = resolveSkillsDir(config, env);
+  const home = env?.HOME ? resolve(env.HOME) : resolve(homedir());
+  const ompManagedSkillsDir = join(home, '.omp', 'agent', 'managed-skills');
   const projectConfineRoot = !env?.PERCH_SKILLS_DIR?.trim() && config?.skillsDirScope === 'project'
     ? config.skillsDirBaseDir
     : undefined;
@@ -995,8 +997,11 @@ export function resolveWorkerSkills(params = {}) {
     }
   }
   searchRoots.push({ dir: skillsRoot, confineRoot: projectConfineRoot });
+  if (!searchRoots.some(root => root.dir === ompManagedSkillsDir)) {
+    searchRoots.push({ dir: ompManagedSkillsDir, confineRoot: undefined });
+  }
 
-  // 先查 <cwd>/.agents/skills/<name>/SKILL.md（若传了 cwd），再回退到 skillsRoot（默认 ~/.agents/skills）。
+  // 按顺序查找：<cwd>/.agents/skills（若传了 cwd）→ skillsRoot（默认 ~/.agents/skills）→ ~/.omp/agent/managed-skills。
   const loaded = [];
   for (const entry of ordered) {
     let foundPath;
@@ -1005,6 +1010,7 @@ export function resolveWorkerSkills(params = {}) {
     const searchedPaths = [];
     for (const candidate of searchRoots) {
       const candidatePath = join(candidate.dir, entry.name, 'SKILL.md');
+      if (!isLexicallyWithinDir(candidatePath, candidate.dir)) continue;
       searchedPaths.push(candidatePath);
       const result = readRegularSkillFile(candidatePath, candidate.confineRoot);
       if (result && 'escaped' in result) {

@@ -710,3 +710,58 @@ test('resolveWorkerSkills rejects NUL bytes and safely bounds-reads oversized SK
   assert.match(giant.items[0].content, /已截断，完整内容请直接读取/);
   assert.equal(giant.items[0].content.includes('\uFFFD'), false);
 });
+
+test('resolveWorkerSkills falls back to ~/.omp/agent/managed-skills/<name>/SKILL.md with precedence and traversal guards', async t => {
+  const { root, home, cwd, env } = await fixture(t);
+  const repoSkills = join(cwd, '.agents', 'skills');
+  const globalSkills = join(home, '.agents', 'skills');
+  const managedSkills = join(home, '.omp', 'agent', 'managed-skills');
+  await mkdir(join(repoSkills, 'layered'), { recursive: true });
+  await mkdir(join(globalSkills, 'layered'), { recursive: true });
+  await mkdir(join(managedSkills, 'layered'), { recursive: true });
+  await mkdir(join(globalSkills, 'global-wins'), { recursive: true });
+  await mkdir(join(managedSkills, 'global-wins'), { recursive: true });
+  await mkdir(join(managedSkills, 'fc-partition-pool-node-zero-triage'), { recursive: true });
+  await mkdir(join(managedSkills, 'bad-nul'), { recursive: true });
+
+  await writeFile(join(repoSkills, 'layered', 'SKILL.md'), '# Repo Layered\nFROM_REPO\n');
+  await writeFile(join(globalSkills, 'layered', 'SKILL.md'), '# Global Layered\nFROM_GLOBAL\n');
+  await writeFile(join(managedSkills, 'layered', 'SKILL.md'), '# Managed Layered\nFROM_MANAGED\n');
+  await writeFile(join(globalSkills, 'global-wins', 'SKILL.md'), '# Global Wins\nGLOBAL_WINS_BODY\n');
+  await writeFile(join(managedSkills, 'global-wins', 'SKILL.md'), '# Managed Loses\nMANAGED_LOSES_BODY\n');
+  await writeFile(join(managedSkills, 'fc-partition-pool-node-zero-triage', 'SKILL.md'), '# Triage\nMANAGED_TRIAGE_BODY\n');
+  await writeFile(join(managedSkills, 'bad-nul', 'SKILL.md'), 'NUL\0BYTE');
+
+  const cfg = loadPerchConfig({ cwd, env });
+  const resolved = resolveWorkerSkills({
+    config: cfg,
+    skills: ['layered', 'global-wins', 'fc-partition-pool-node-zero-triage'],
+    cwd,
+    env,
+  });
+  assert.deepEqual(resolved.injectedSkills, ['layered', 'global-wins', 'fc-partition-pool-node-zero-triage']);
+  assert.match(resolved.prompt, /FROM_REPO/);
+  assert.doesNotMatch(resolved.prompt, /FROM_GLOBAL|FROM_MANAGED/);
+  assert.match(resolved.prompt, /GLOBAL_WINS_BODY/);
+  assert.doesNotMatch(resolved.prompt, /MANAGED_LOSES_BODY/);
+  assert.match(resolved.prompt, /MANAGED_TRIAGE_BODY/);
+  assert.ok(resolved.prompt.includes(join(managedSkills, 'fc-partition-pool-node-zero-triage', 'SKILL.md')));
+
+  // 显式缺失技能错误应包含 ~/.omp/agent/managed-skills 回退查找路径
+  assert.throws(
+    () => resolveWorkerSkills({ config: cfg, skills: ['does-not-exist'], cwd, env }),
+    new RegExp(join(managedSkills, 'does-not-exist', 'SKILL.md').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')),
+  );
+
+  // 路径穿越名称与项目内软链逃逸不得绕过或回退读取 managed-skills
+  assert.throws(() => resolveWorkerSkills({ config: cfg, skills: ['../fc-partition-pool-node-zero-triage'], cwd, env }), /Invalid skill name/);
+  assert.throws(() => resolveWorkerSkills({ config: cfg, skills: ['bad-nul'], cwd, env }), /not found or unreadable/);
+  const outside = join(root, 'outside-escape');
+  await mkdir(outside, { recursive: true });
+  await writeFile(join(outside, 'SKILL.md'), 'ESCAPED_SECRET');
+  await symlink(outside, join(repoSkills, 'fc-partition-pool-node-zero-triage'));
+  assert.throws(
+    () => resolveWorkerSkills({ config: cfg, skills: ['fc-partition-pool-node-zero-triage'], cwd, env }),
+    /escape project root/,
+  );
+});

@@ -136,13 +136,19 @@ export async function publishRecord(path, record) {
   } finally { await unlink(temporary); }
 }
 
+const descriptorKeys = new Set(['version', 'handle', 'sessionId', 'cwd', 'model', 'thoughtLevel']);
+const thoughtLevels = new Set(['low', 'medium', 'high', 'xhigh']);
+
 export async function descriptor(id, directory) {
   directory ??= await sessionDirectory(id);
   if (!directory) return;
   const data = await readRecord(join(directory, 'session.json'), 'invalidSaved');
   if (data === undefined) return;
-  if (!object(data) || Object.keys(data).length !== 4 || data.version !== 1 || data.handle !== id || !opaqueId(data.sessionId) ||
-      typeof data.cwd !== 'string' || !isAbsolute(data.cwd) || data.cwd.includes('\0')) throw failure('invalidSaved');
+  const keys = object(data) ? Object.keys(data) : null;
+  if (!keys || keys.some(key => !descriptorKeys.has(key)) || data.version !== 1 || data.handle !== id || !opaqueId(data.sessionId) ||
+      typeof data.cwd !== 'string' || !isAbsolute(data.cwd) || data.cwd.includes('\0') ||
+      data.model !== undefined && !opaqueId(data.model) ||
+      data.thoughtLevel !== undefined && (data.model === undefined || !thoughtLevels.has(data.thoughtLevel))) throw failure('invalidSaved');
   return data;
 }
 
@@ -236,7 +242,9 @@ async function request(id, method, params, expectedGeneration) {
       if (!Object.hasOwn(message, 'result')) return finish('identity');
       if (checked) {
         const value = message.result;
-        if (method === 'send' && (value?.accepted !== true || value.queued !== undefined && typeof value.queued !== 'boolean') ||
+        if (method === 'send' && (value?.accepted !== true
+            || value.queued !== undefined && typeof value.queued !== 'boolean'
+            || value.queueLength !== undefined && (!Number.isSafeInteger(value.queueLength) || value.queueLength < 1 || value.queueLength > 32 || value.queued !== true)) ||
             method === 'close' && value?.closed !== true || method === 'wait' &&
             (!waitStatuses.has(value?.status) || value.error !== undefined && !waitErrors.has(value.error)
               || value.reason !== undefined && !waitReasons.has(value.reason)
@@ -341,11 +349,24 @@ export async function savedSession(id) {
     send: false, history: false, wait: false, close: false, sendReason: problems.closed, historyReason: problems.closed };
 }
 
-export async function resume(id) {
+export async function resume(id, { model } = {}) {
   if (!token(id)) throw failure('stableId');
+  if (model !== undefined && !opaqueId(model)) throw failure('model');
   const saved = await descriptor(id);
   if (!saved) throw failure('notSaved');
   const cwd = await workingDirectory(saved.cwd, true);
+  let effectiveModel = saved.model;
+  let effectiveThoughtLevel = saved.thoughtLevel;
+  if (model !== undefined) {
+    const parsed = parseAgyModel(model);
+    effectiveModel = parsed.model;
+    effectiveThoughtLevel = parsed.thoughtLevel;
+  }
+  const loadArgs = ['load', id];
+  if (effectiveModel !== undefined) {
+    loadArgs.push(effectiveModel);
+    if (effectiveThoughtLevel !== undefined) loadArgs.push(effectiveThoughtLevel);
+  }
   const findOwner = () => lookupBridge(id).catch(error => {
     if (['connection', 'requestTimeout'].includes(error.reason)) return null;
     throw error;
@@ -353,7 +374,7 @@ export async function resume(id) {
   let sawOwner = Boolean(await ownerRecord(id));
   const live = await findOwner();
   if (live) return live;
-  try { return await launch(cwd, ['load', id]); }
+  try { return await launch(cwd, loadArgs); }
   catch (error) { if (error.message !== problems.starting) throw error; }
   // 竞争方不重发 load。已观测的持锁者完成清理后可提前返回；发布标记前的空窗不代表无人持锁。
   const deadline = performance.now() + 25000;

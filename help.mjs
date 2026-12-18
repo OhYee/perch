@@ -13,7 +13,7 @@ const syntax = {
     'perch start agy [prompt] --native --pane right|tern|herdr|tmux [--prompt text] [--cwd dir] [--model model] [--resume id] [--workspace name] [--tab name] [--json] [--lang zh|en]',
     'perch start [<omp|codex|claude|agy>] --role name [prompt] [--native --pane right|tern|herdr|tmux] [--prompt text] [--cwd dir] [--model model] [--json] [--lang zh|en] [-- provider-args...]',
   ],
-  resume: ['perch resume <id> [--json] [--lang zh|en]'],
+  resume: ['perch resume <id> [--model model] [--json] [--lang zh|en]'],
   send: [
     'perch send <id> <message> [--steer] [--json] [--lang zh|en]',
     'perch send <id> --stdin [--steer] [--json] [--lang zh|en]',
@@ -291,15 +291,17 @@ perch start agy '你好' --native --pane right`,
 interrupted work is not restarted. For agy, only conversations created by Perch
 are eligible, and the provider must support loading them. To read a closed agy
 conversation, resume it first. A long conversation can still reopen; only the
-retained history window is available afterward. Use the same XDG_STATE_HOME
-as at startup. Native and process-only IDs cannot be resumed.`,
+retained history window is available afterward. For managed agy, --model (for example
+model:low) optionally sets or overrides the restored model and thought level. Use the
+same XDG_STATE_HOME as at startup. Native and process-only IDs cannot be resumed.`,
       examples: 'perch resume "$id" --json',
     },
     zh: {
       purpose: '重新打开 OMP 或 agy 托管对话；如果仍在运行，则直接复用。',
       details: `使用 start 或 list 返回的同一个稳定 ID。不会发送消息或重做中断的任务。
 agy 只允许恢复 Perch 创建的对话，并要求提供方支持加载。要读取已关闭的 agy 对话，
-请先 resume。长对话仍可恢复，但只保留窗口内的历史。请使用启动时的 XDG_STATE_HOME。
+请先 resume。长对话仍可恢复，但只保留窗口内的历史。托管 agy 可选传入 --model
+（如 model:low）指定或覆盖恢复后的模型与思考等级。请使用启动时的 XDG_STATE_HOME。
 原生对话 ID 和只有进程号的 ID 不能恢复。`,
       examples: 'perch resume "$id" --json',
     },
