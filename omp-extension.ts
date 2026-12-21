@@ -567,6 +567,15 @@ const PERCH_SUBCOMMANDS: CommandCompletion[] = [
   { value: 'close', label: 'close', description: 'Close worker panes: close <name> | all' },
 ];
 
+/** 解析 ENABLE_PERCH 环境变量覆盖值；仅识别显式布尔字面量，未设置或无效时返回 undefined。 */
+export function resolveEnvPerchOverride(env: Record<string, string | undefined> = process.env): boolean | undefined {
+  const raw = typeof env?.ENABLE_PERCH === 'string' ? env.ENABLE_PERCH.trim().toLowerCase() : '';
+  if (!raw) return undefined;
+  if (raw === 'false' || raw === '0' || raw === 'off' || raw === 'no') return false;
+  if (raw === 'true' || raw === '1' || raw === 'on' || raw === 'yes') return true;
+  return undefined;
+}
+
 /** Argument completions for `/perch`: subcommands, then worker names after `close`. Free-form prompts get none. */
 export function completePerchCommand(
   prefix: string,
@@ -751,8 +760,15 @@ export default function (pi: ExtensionAPI) {
     ui.setStatus('perch', `perch(${running.length} running/${unhandled.length} done)`);
   }
 
+  function isVibeActive(ctx: ExtensionContext): boolean {
+    return (ctx as unknown as { sessionModes?: { getState?: () => { vibe?: { status?: string } } } })?.sessionModes?.getState?.()?.vibe?.status === 'active';
+  }
+
   function restorePerchModeFromBranch(ctx: ExtensionContext, config: PerchModeConfig): boolean {
     if (isManagedWorker || isSubAgent(ctx)) return false;
+    // ENABLE_PERCH 有明确值时强制覆盖 config.default 与历史分支 perch-mode 记录。
+    const envOverride = resolveEnvPerchOverride();
+    if (envOverride !== undefined) return envOverride;
     try {
       const branch = ctx.sessionManager.getBranch() as Array<{ type?: string; customType?: string; data?: { enabled?: unknown } }>;
       for (let i = branch.length - 1; i >= 0; i--) {
@@ -769,8 +785,11 @@ export default function (pi: ExtensionAPI) {
     if (isManagedWorker || isSubAgent(ctx)) return;
     if (typeof anyPi.getActiveTools !== 'function' || typeof anyPi.setActiveTools !== 'function') return;
     const active = anyPi.getActiveTools();
+    const vibeActive = isVibeActive(ctx);
+    // 非 Perch 且非 Vibe 模式下显式隔离 perch 与 board；Vibe 激活时保留两者（与 ensureToolActiveInVibe 一致）。
+    const filterIsolatedTools = (tools: string[]) => tools.filter(tool => vibeActive || (tool !== 'perch' && tool !== 'board'));
     if (perchModeEnabled) {
-      if (!savedToolsBeforePerch) savedToolsBeforePerch = [...active];
+      if (!savedToolsBeforePerch) savedToolsBeforePerch = filterIsolatedTools(active);
       const basePool = [...new Set([...savedToolsBeforePerch, ...active])];
       const disabled = new Set(config.disableTools);
       let next: string[];
@@ -787,10 +806,11 @@ export default function (pi: ExtensionAPI) {
       }
       return;
     }
-    if (savedToolsBeforePerch) {
-      const restore = savedToolsBeforePerch;
-      savedToolsBeforePerch = undefined;
-      await anyPi.setActiveTools(restore);
+    const base = savedToolsBeforePerch ?? active;
+    savedToolsBeforePerch = undefined;
+    const next = filterIsolatedTools(base);
+    if (next.length !== active.length || next.some((t, i) => t !== active[i])) {
+      await anyPi.setActiveTools(next);
     }
   }
 
@@ -3888,7 +3908,13 @@ export default function (pi: ExtensionAPI) {
 
   pi.on('mode_changed', async (event, ctx) => {
     const state = (event as { state?: { vibe?: { status?: string } } })?.state;
-    if (state?.vibe?.status === 'active') await ensureToolActiveInVibe(ctx);
+    if (state?.vibe?.status === 'active') {
+      await ensureToolActiveInVibe(ctx);
+      return;
+    }
+    if (!perchModeEnabled && !isManagedWorker && !isSubAgent(ctx)) {
+      await syncPerchTools(ctx, loadPerchConfig({ cwd: ctx.cwd }));
+    }
   });
 
   pi.on('before_agent_start', async (event, ctx) => {
@@ -3934,8 +3960,8 @@ export default function (pi: ExtensionAPI) {
     lastAssistantText = '';
 
     const config = loadPerchConfig({ cwd: ctx.cwd });
+    await syncPerchTools(ctx, config);
     if (perchModeEnabled) {
-      await syncPerchTools(ctx, config);
       await reapIdleWorkers(config.idleCloseSeconds);
       syncIdleReaper(ctx, config);
     }
@@ -3976,8 +4002,9 @@ export default function (pi: ExtensionAPI) {
     }
 
     let boardMessage: { customType: string; content: string; display: boolean; attribution: 'agent' } | undefined;
-    const vibeActive = (ctx as unknown as { sessionModes?: { getState?: () => { vibe?: { status?: string } } } })?.sessionModes?.getState?.()?.vibe?.status === 'active';
-    if (file && (existsSync(boardPath(file)) || vibeActive || (perchModeEnabled && config.board.enabled))) {
+    const vibeActive = isVibeActive(ctx);
+    // 仅在 Perch 模式或 Vibe 模式激活时注入 session-board-guide，避免普通 OMP 会话发生看板提示词泄漏。
+    if (file && (vibeActive || (perchModeEnabled && (config.board.enabled || existsSync(boardPath(file)))))) {
       const snapshot = withBoard(file, store => store.snapshot(), false) ?? { items: [], decisions: [] };
       if (snapshot.items.length || snapshot.decisions.length || vibeActive) {
         boardMessage = {
