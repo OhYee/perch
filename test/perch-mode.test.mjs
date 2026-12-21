@@ -2,15 +2,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import extension from '../omp-extension.ts';
+import extension, { resolveEnvPerchOverride } from '../omp-extension.ts';
 import { isInteractiveOmp } from '../adapters/omp.mjs';
 import { BoardStore } from '../board/store.ts';
-import { boardPath } from '../board/runtime.ts';
+import { boardPath, withBoard } from '../board/runtime.ts';
 
 const execFileAsync = promisify(execFile);
 const cliPath = fileURLToPath(new URL('../cli.mjs', import.meta.url));
@@ -717,9 +718,9 @@ perch:
   assert.ok(calls.some(c => c.args[0] === 'start' && c.args[1] === 'agy' && c.args.includes('--resume') && c.args.includes('11111111-1111-4111-8111-111111111111')));
   assert.ok(calls.some(c => c.args[0] === 'start' && c.args[1] === 'omp' && c.args.includes('--resume') && c.args.includes('22222222-2222-4222-8222-222222222222')));
 
-  // 8. /perch off restores all original tools
+  // 8. /perch off restores original non-perch tools and strips perch/board
   await commands.get('perch').handler('off', ctx);
-  assert.deepEqual([...activeTools].sort(), ['ask', 'bash', 'edit', 'glob', 'grep', 'perch', 'read', 'task', 'todo', 'write']);
+  assert.deepEqual([...activeTools].sort(), ['ask', 'bash', 'edit', 'glob', 'grep', 'read', 'task', 'todo', 'write']);
 });
 
 test('cli start --resume requires --native, only accepts omp/agy, and enforces UUID for agy', async () => {
@@ -835,4 +836,329 @@ test('OMP mode consumes standalone default, roles, and system prompt', async t =
   const result = await handlers.get('before_agent_start')({ reason: 'prompt', prompt: 'hello', systemPrompt: ['base'] }, ctx);
   assert.match(result.systemPrompt[1], /Project director/);
   assert.match(result.systemPrompt[1], /`reviewer`.*`fixture-model`/);
+});
+
+test('resolveEnvPerchOverride parses boolean literals and ignores empty or unknown values', () => {
+  for (const val of ['false', '0', 'off', 'no', ' FALSE ', ' Off ', '\tNo\n']) {
+    assert.equal(resolveEnvPerchOverride({ ENABLE_PERCH: val }), false, `expected false for ${JSON.stringify(val)}`);
+  }
+  for (const val of ['true', '1', 'on', 'yes', ' TRUE ', ' On ', '\tYes\n']) {
+    assert.equal(resolveEnvPerchOverride({ ENABLE_PERCH: val }), true, `expected true for ${JSON.stringify(val)}`);
+  }
+  for (const val of [undefined, '', '   ', 'maybe', '2']) {
+    assert.equal(resolveEnvPerchOverride({ ENABLE_PERCH: val }), undefined, `expected undefined for ${JSON.stringify(val)}`);
+  }
+});
+
+test('ENABLE_PERCH=false overrides config default and branch history, isolates tools/prompts, preserves manual /perch on and /perch off', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'perch-env-false-'));
+  const home = join(root, 'home');
+  const cwd = join(root, 'project');
+  const sessionFile = join(root, 'sessions', 'main.jsonl');
+  await Promise.all([
+    mkdir(join(home, '.config', 'perch'), { recursive: true }),
+    mkdir(join(cwd, '.perch'), { recursive: true }),
+    mkdir(join(root, 'sessions'), { recursive: true }),
+  ]);
+  await writeFile(join(home, '.config', 'perch', 'config.yml'), `
+defaults:
+  default: true
+board:
+  enabled: true
+  autoCreate: true
+roles:
+  scout: "omp:fixture-model"
+`);
+  await writeFile(join(home, '.config', 'perch', 'SYSTEM.md'), '# Perch System Fixture\n{{roles}}\n');
+
+  // 预先在磁盘创建带任务的真实看板数据库，验证未开启 Perch 且非 Vibe 时不会泄漏 session-board-guide。
+  withBoard(sessionFile, store => store.apply(
+    { kind: 'main', id: 'main' },
+    { op: 'create', title: 'Existing board item', description: 'Should stay hidden when perch is off', criteria: 'done' },
+  ));
+
+  const prev = {
+    HOME: process.env.HOME,
+    PERCH_CONFIG_DIR: process.env.PERCH_CONFIG_DIR,
+    XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
+    ENABLE_PERCH: process.env.ENABLE_PERCH,
+  };
+  process.env.HOME = home;
+  delete process.env.PERCH_CONFIG_DIR;
+  delete process.env.XDG_CONFIG_HOME;
+  process.env.ENABLE_PERCH = 'false';
+
+  const handlers = new Map();
+  const commands = new Map();
+  let activeTools = ['read', 'bash', 'task', 'perch', 'board'];
+  const entries = [{ type: 'custom', customType: 'perch-mode', data: { enabled: true } }];
+  const statuses = new Map();
+  const deliveredUserMessages = [];
+
+  const ctx = {
+    mode: 'tui',
+    cwd,
+    agent: { kind: 'main', id: 'main' },
+    sessionModes: { getState: () => ({ vibe: { status: 'inactive' } }) },
+    isIdle: () => true,
+    hasPendingMessages: () => false,
+    sessionManager: {
+      getSessionId: () => 'env-false-session',
+      getSessionFile: () => sessionFile,
+      getBranch: () => entries,
+      getEntries: () => entries,
+    },
+    hasUI: true,
+    ui: {
+      notify: () => {},
+      setStatus: (key, val) => statuses.set(key, val),
+    },
+  };
+
+  extension({
+    arktype: schema => schema,
+    on: (event, handler) => handlers.set(event, handler),
+    registerCommand: (name, def) => commands.set(name, def),
+    registerTool: () => {},
+    getSessionName: () => 'Clean OMP',
+    getActiveTools: () => [...activeTools],
+    setActiveTools: async next => { activeTools = [...next]; },
+    appendEntry: (customType, data) => { entries.push({ type: 'custom', customType, data }); },
+    sendMessage: () => {},
+    sendUserMessage: async text => { deliveredUserMessages.push(text); },
+  });
+
+  t.after(async () => {
+    await handlers.get('session_shutdown')?.({}, ctx).catch(() => {});
+    for (const [key, value] of Object.entries(prev)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await rm(root, { recursive: true, force: true });
+  });
+
+  // 1. session_start: ENABLE_PERCH=false overrides defaults.default:true and branch perch-mode:true
+  await handlers.get('session_start')({}, ctx);
+  assert.deepEqual([...activeTools].sort(), ['bash', 'read', 'task']);
+  assert.equal(activeTools.includes('perch'), false);
+  assert.equal(activeTools.includes('board'), false);
+  assert.equal(statuses.get('perch'), undefined);
+
+  // 2. before_agent_start: zero prompt / board-guide leakage even though board SQLite exists on disk
+  const cleanBefore = await handlers.get('before_agent_start')(
+    { reason: 'prompt', prompt: 'hello', systemPrompt: ['BASE'] },
+    ctx,
+  );
+  assert.equal(cleanBefore, undefined);
+
+  // 2b. Control-plane socket remains live under ENABLE_PERCH=false so external perch list/send still works
+  const sockDir = `/tmp/agent-session-${process.getuid()}`;
+  const sockRequest = (sockPath, payload) => new Promise((resolve, reject) => {
+    const socket = connect(sockPath);
+    socket.setEncoding('utf8');
+    let raw = '';
+    socket.on('error', reject);
+    socket.on('data', chunk => { raw += chunk; });
+    socket.on('end', () => {
+      try { resolve(JSON.parse(raw.trim())); } catch (err) { reject(err); }
+    });
+    socket.write(`${JSON.stringify(payload)}\n`);
+  });
+  const ownSock = await until(async () => {
+    const files = await readdir(sockDir).catch(() => []);
+    const match = files.find(f => f.startsWith(`${process.pid}-`) && f.endsWith('.sock'));
+    return match ? join(sockDir, match) : undefined;
+  });
+  const info = await sockRequest(ownSock, { op: 'info' });
+  assert.equal(info.ok, true);
+  assert.equal(info.sessionId, 'env-false-session');
+  const sent = await sockRequest(ownSock, { op: 'send', id: info.id, text: 'hello from perch' });
+  assert.equal(sent.ok, true);
+  assert.deepEqual(deliveredUserMessages, ['hello from perch']);
+
+  // 3. Manual /perch on during the session restores Perch mode (ENABLE_PERCH does not lock out manual toggle)
+  await commands.get('perch').handler('on', ctx);
+  assert.equal(activeTools.includes('perch'), true);
+  assert.equal(activeTools.includes('board'), true);
+  assert.equal(statuses.get('perch'), 'perch(0 running/0 done)');
+
+  const onBefore = await handlers.get('before_agent_start')(
+    { reason: 'prompt', prompt: 'now orchestrate', systemPrompt: ['BASE'] },
+    ctx,
+  );
+  assert.ok(Array.isArray(onBefore?.systemPrompt));
+  assert.match(onBefore.systemPrompt[1], /# Perch System Fixture/);
+  assert.equal(onBefore?.message?.customType, 'session-board-guide');
+
+  // 4. Manual /perch off returns to clean isolation (no perch/board tools, no prompt/board-guide injection)
+  await commands.get('perch').handler('off', ctx);
+  assert.deepEqual([...activeTools].sort(), ['bash', 'read', 'task']);
+  assert.equal(activeTools.includes('perch'), false);
+  assert.equal(activeTools.includes('board'), false);
+  const offBefore = await handlers.get('before_agent_start')(
+    { reason: 'prompt', prompt: 'back to plain', systemPrompt: ['BASE'] },
+    ctx,
+  );
+  assert.equal(offBefore, undefined);
+
+  // 5. When vibe mode is active even with perchModeEnabled=false, board guidance stays available without PERCH_SYSTEM prompt
+  const vibeCtx = { ...ctx, sessionModes: { getState: () => ({ vibe: { status: 'active' } }) } };
+  await handlers.get('mode_changed')({ state: { vibe: { status: 'active' } } }, vibeCtx);
+  assert.equal(activeTools.includes('perch'), true);
+  assert.equal(activeTools.includes('board'), true);
+  const vibeBefore = await handlers.get('before_agent_start')(
+    { reason: 'prompt', prompt: 'vibe turn', systemPrompt: ['BASE'] },
+    vibeCtx,
+  );
+  assert.equal(vibeBefore?.systemPrompt, undefined);
+  assert.equal(vibeBefore?.message?.customType, 'session-board-guide');
+  assert.equal(activeTools.includes('perch'), true);
+  assert.equal(activeTools.includes('board'), true);
+
+  // 6. Exiting vibe back to inactive under ENABLE_PERCH=false immediately strips perch/board (no leakage)
+  await handlers.get('mode_changed')({ state: { vibe: { status: 'inactive' } } }, ctx);
+  assert.deepEqual([...activeTools].sort(), ['bash', 'read', 'task']);
+  assert.equal(activeTools.includes('perch'), false);
+  assert.equal(activeTools.includes('board'), false);
+  // Even if external hook re-injects perch/board, before_agent_start re-enforces clean isolation
+  activeTools = ['read', 'bash', 'task', 'perch', 'board'];
+  const afterExitBefore = await handlers.get('before_agent_start')(
+    { reason: 'prompt', prompt: 'plain turn after vibe', systemPrompt: ['BASE'] },
+    ctx,
+  );
+  assert.equal(afterExitBefore, undefined);
+  assert.deepEqual([...activeTools].sort(), ['bash', 'read', 'task']);
+});
+
+test('ENABLE_PERCH=true overrides defaults.default:false and branch perch-mode:false', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'perch-env-true-'));
+  const home = join(root, 'home');
+  const cwd = join(root, 'project');
+  await Promise.all([
+    mkdir(join(home, '.config', 'perch'), { recursive: true }),
+    mkdir(cwd, { recursive: true }),
+  ]);
+  await writeFile(join(home, '.config', 'perch', 'config.yml'), `
+defaults:
+  default: false
+board:
+  enabled: true
+roles:
+  scout: "omp:fixture-model"
+`);
+  await writeFile(join(home, '.config', 'perch', 'SYSTEM.md'), '# Forced Perch\n{{roles}}\n');
+
+  const prev = {
+    HOME: process.env.HOME,
+    PERCH_CONFIG_DIR: process.env.PERCH_CONFIG_DIR,
+    XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
+    ENABLE_PERCH: process.env.ENABLE_PERCH,
+  };
+  process.env.HOME = home;
+  delete process.env.PERCH_CONFIG_DIR;
+  delete process.env.XDG_CONFIG_HOME;
+  process.env.ENABLE_PERCH = 'true';
+
+  const handlers = new Map();
+  let activeTools = ['read', 'bash', 'task'];
+  const entries = [{ type: 'custom', customType: 'perch-mode', data: { enabled: false } }];
+
+  const ctx = {
+    mode: 'tui',
+    cwd,
+    agent: { kind: 'main', id: 'main' },
+    sessionModes: { getState: () => ({ vibe: { status: 'inactive' } }) },
+    sessionManager: {
+      getSessionId: () => 'env-true-session',
+      getSessionFile: () => undefined,
+      getBranch: () => entries,
+      getEntries: () => entries,
+    },
+    hasUI: false,
+  };
+
+  extension({
+    arktype: schema => schema,
+    on: (event, handler) => handlers.set(event, handler),
+    registerCommand: () => {},
+    registerTool: () => {},
+    getActiveTools: () => [...activeTools],
+    setActiveTools: async next => { activeTools = [...next]; },
+    appendEntry: () => {},
+  });
+
+  t.after(async () => {
+    await handlers.get('session_shutdown')?.({}, ctx).catch(() => {});
+    for (const [key, value] of Object.entries(prev)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await rm(root, { recursive: true, force: true });
+  });
+
+  await handlers.get('session_start')({}, ctx);
+  assert.equal(activeTools.includes('perch'), true);
+  assert.equal(activeTools.includes('board'), true);
+  const before = await handlers.get('before_agent_start')(
+    { reason: 'prompt', prompt: 'hello', systemPrompt: ['BASE'] },
+    ctx,
+  );
+  assert.match(before?.systemPrompt?.[1] ?? '', /# Forced Perch/);
+});
+
+test('cli start omp --native forwards ENABLE_PERCH only when non-empty and omits it when unset', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'perch-cli-env-'));
+  const home = join(root, 'home');
+  const workDir = join(root, 'work');
+  const bin = join(root, 'bin');
+  const paneLog = join(root, 'pane.jsonl');
+  await Promise.all([
+    mkdir(home, { recursive: true }),
+    mkdir(workDir, { recursive: true }),
+    mkdir(bin, { recursive: true }),
+  ]);
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const fakeOmp = join(bin, 'omp');
+  await writeFile(fakeOmp, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  await chmod(fakeOmp, 0o755);
+
+  const fakePane = join(bin, 'terminal-pane');
+  await writeFile(fakePane, `#!${process.execPath}
+const fs = require('node:fs');
+fs.appendFileSync(process.env.MOCK_PANE_LOG, JSON.stringify(process.argv.slice(2)) + '\\n');
+console.log(JSON.stringify({ backend: 'tern', pane: 902 }));
+`, { mode: 0o755 });
+  await chmod(fakePane, 0o755);
+
+  const baseEnv = {
+    ...process.env,
+    HOME: home,
+    PATH: `${bin}:${process.env.PATH ?? ''}`,
+    MOCK_PANE_LOG: paneLog,
+  };
+  delete baseEnv.ENABLE_PERCH;
+
+  await execFileAsync(process.execPath, [
+    cliPath, 'start', 'omp', '--native', '--pane', 'right', '--cwd', workDir, '--json',
+  ], { env: { ...baseEnv, ENABLE_PERCH: 'false' } });
+
+  await execFileAsync(process.execPath, [
+    cliPath, 'start', 'omp', '--native', '--pane', 'right', '--cwd', workDir, '--json',
+  ], { env: { ...baseEnv, ENABLE_PERCH: 'true' } });
+
+  await execFileAsync(process.execPath, [
+    cliPath, 'start', 'omp', '--native', '--pane', 'right', '--cwd', workDir, '--json',
+  ], { env: baseEnv });
+
+  await execFileAsync(process.execPath, [
+    cliPath, 'start', 'omp', '--native', '--pane', 'right', '--cwd', workDir, '--json',
+  ], { env: { ...baseEnv, ENABLE_PERCH: '' } });
+
+  const launches = (await readFile(paneLog, 'utf8')).trim().split('\n').map(JSON.parse);
+  assert.equal(launches.length, 4);
+  assert.ok(launches[0].includes('ENABLE_PERCH=false'));
+  assert.ok(launches[1].includes('ENABLE_PERCH=true'));
+  assert.ok(!launches[2].some(arg => arg.startsWith('ENABLE_PERCH=')));
+  assert.ok(!launches[3].some(arg => arg.startsWith('ENABLE_PERCH=')));
 });

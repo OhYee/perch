@@ -170,6 +170,9 @@ function nativeEnvironment(provider, roleBootstrap) {
     assignments.push('PERCH_MANAGED_WORKER=1');
     if (/^[a-f0-9]{32}$/.test(process.env.PERCH_LAUNCH_ID ?? '')) assignments.push(`PERCH_LAUNCH_ID=${process.env.PERCH_LAUNCH_ID}`);
   }
+  if (provider === 'omp' && process.env.ENABLE_PERCH !== undefined && process.env.ENABLE_PERCH.trim() !== '') {
+    assignments.push(`ENABLE_PERCH=${process.env.ENABLE_PERCH}`);
+  }
   if (provider === 'omp' && roleBootstrap) assignments.push(`PERCH_NATIVE_ROLE_ID=${roleBootstrap.id}`, `PERCH_NATIVE_ROLE_NAME=${roleBootstrap.role}`, ...(roleBootstrap.resume ? ['PERCH_NATIVE_ROLE_RESUME=1'] : []));
   return [...unset, ...assignments];
 }
