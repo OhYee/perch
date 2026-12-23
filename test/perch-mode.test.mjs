@@ -518,6 +518,7 @@ process.exit(0);
   const tools = new Map();
   const commands = new Map();
   const notifications = [];
+  const sentEvents = [];
   let activeTools = ['ask', 'bash', 'edit', 'glob', 'grep', 'perch', 'read', 'task', 'todo', 'write'];
 
   const ctx = {
@@ -565,7 +566,7 @@ process.exit(0);
     getActiveTools: () => [...activeTools],
     setActiveTools: async next => { activeTools = [...next]; },
     appendEntry: () => {},
-    sendMessage: () => {},
+    sendMessage: msg => sentEvents.push(msg),
     sendUserMessage: async () => {},
   });
 
@@ -643,8 +644,9 @@ process.exit(0);
   t.after(() => boardStore.close());
   assert.equal(boardStore.bindingForWorker(revivedAgy.details.id)?.item, agy.details.boardItem);
 
-  // Wait for scout's watcher to finish so scout transitions to completed/unhandled, then ack via context + message_end
+  // Wait for scout's watcher to finish AND flush its perch-worker-event notification so message_end can ack it
   await until(() => {
+    if (!sentEvents.some(m => m?.customType === 'perch-worker-event')) return false;
     const c = handlers.get('context')({ messages: [] }, ctx);
     const txt = c?.messages?.find(m => m.customType === 'perch-task-ledger')?.content ?? '';
     return /scout.*completed \[UNHANDLED/.test(txt);
