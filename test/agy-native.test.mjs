@@ -1470,5 +1470,10 @@ test('AGY external ACP hosted by Tern stays read-only when conversation or pane 
     assert.equal(session.history, false);
     assert.equal(session.wait, false);
     assert.equal(session.send, false);
+    const lookedUp = await f.api.lookupNative(session.id);
+    assert.equal(lookedUp.status, 'unknown');
+    assert.equal(lookedUp.history, false);
+    assert.equal(lookedUp.wait, false);
+    assert.equal(lookedUp.send, false);
   }
 });

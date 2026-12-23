@@ -88,7 +88,7 @@ export async function sendTernPaneInput({ paneId, windowKey, mode, text, enter, 
     const mutate = async (kind, value) => {
       await confirm();
       attempted = true;
-      await command('tern', ['send', id, kind === 'text' ? 'text' : 'keys', value, ...windowArgs]);
+      await command('tern', ['send', ...windowArgs, id, kind === 'text' ? 'text' : 'keys', value]);
     };
     if (mode === 'text') {
       await mutate('text', text);

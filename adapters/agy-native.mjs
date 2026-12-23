@@ -1196,7 +1196,7 @@ export function createNativeAdapter({
     const acpClaims = await acpReports();
     const candidate = acp(row) && acpClaims.sessions.find(item => item.owner.pid === pid && item.report.conversation === native[3]);
     const [titles, ternMap] = candidate
-      ? await Promise.all([readAcpMetadataTitles([candidate]), bindTernAgents([candidate], readTernAgents, readParentPid)])
+      ? await Promise.all([readAcpMetadataTitles([candidate]), bindTernAgents(acpClaims.sessions, readTernAgents, readParentPid)])
       : [new Map(), new Map()];
     const owner = candidate && (await currentRows(pid)).get(pid);
     const stable = await stableClaims(acpClaims, reports);
@@ -1410,7 +1410,7 @@ export function createNativeAdapter({
           const remainingMs = timeoutMs === null ? 30_000 : Math.max(0, deadline - performance.now());
           const timeoutSeconds = Math.max(1, Math.min(30, Math.ceil(remainingMs / 1000)));
           const result = await waitTernAgent(live._ternPane.id, live._ternPane.window, timeoutSeconds);
-          if (result?.status !== 'timeout' || timeoutMs !== null) return result;
+          if (result?.status !== 'timeout' || (timeoutMs !== null && remainingMs <= 30_000)) return result;
         }
       }
       if (session?._agy !== 'native' || !['hook', 'launch'].includes(session._nativeSource)) throw new Error(nativeIdentityUnavailable);
