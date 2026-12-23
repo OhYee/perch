@@ -18,9 +18,95 @@ const keys = {
 };
 export const supportedTerminalKeys = Object.freeze(Object.keys(keys));
 
-async function command(file, args) {
-  const { stdout } = await exec(file, args, { timeout: 2500, maxBuffer: 8 * 1024 * 1024, env: { ...process.env, LC_ALL: 'C' } });
+async function command(file, args, options = {}) {
+  const { stdout } = await exec(file, args, {
+    timeout: options.timeout ?? 2500,
+    maxBuffer: 8 * 1024 * 1024,
+    env: { ...process.env, LC_ALL: 'C' },
+  });
   return stdout;
+}
+
+function ternWindowArgs(windowKey) {
+  return typeof windowKey === 'string' ? ['--window', windowKey] : [];
+}
+
+function normalizeTernAgent(agent) {
+  if (!agent || typeof agent !== 'object') return null;
+  if (!Number.isSafeInteger(agent.pane) || agent.pane <= 0) return null;
+  if (!Number.isSafeInteger(agent.pid) || agent.pid <= 0) return null;
+  return agent;
+}
+
+export async function ternAgents() {
+  try {
+    const data = JSON.parse(await command('tern', ['agents', '--all-windows', '--json']));
+    return Array.isArray(data) ? data.map(normalizeTernAgent).filter(Boolean) : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function ternAgentTranscript(paneId, windowKey, limit = 20) {
+  const requested = limit === Infinity ? 1000 : Math.min(1000, Math.max(limit * 4, 50));
+  const raw = await command('tern', ['agents', 'transcript', String(paneId), '--last', String(requested), ...ternWindowArgs(windowKey), '--json'], { timeout: 10000 });
+  const data = JSON.parse(raw);
+  if (!Array.isArray(data)) throw Error('invalid Tern transcript');
+  return data
+    .filter(item => item && (item.role === 'user' || item.role === 'assistant') && typeof item.text === 'string' && item.text.trim())
+    .map(item => ({ role: item.role, text: item.text.trim() }));
+}
+
+export async function ternAgentWait(paneId, windowKey, timeoutSeconds = 30) {
+  const seconds = Math.max(1, Math.min(3600, Math.ceil(timeoutSeconds)));
+  let raw;
+  try {
+    raw = await command('tern', ['agents', 'wait', String(paneId), '--timeout', String(seconds), ...ternWindowArgs(windowKey), '--json'], { timeout: (seconds + 10) * 1000 });
+  } catch (error) {
+    if (error?.code === 124) return { status: 'timeout' };
+    return { status: 'interrupted', error: 'Antigravity CLI stopped unexpectedly' };
+  }
+  let agent;
+  try { agent = JSON.parse(raw); } catch { return { status: 'interrupted', error: 'Invalid Tern wait response' }; }
+  if (!agent || typeof agent !== 'object') return { status: 'interrupted', error: 'Invalid Tern wait response' };
+  if (agent.alive === false || agent.state === 'exited') return { status: 'interrupted', error: 'Antigravity CLI stopped unexpectedly' };
+  if (agent.delivery_error) return { status: 'failed', error: String(agent.delivery_error) };
+  if (agent.state === 'waiting_input') return { status: 'needs_input' };
+  if (agent.state === 'idle') return { status: 'completed' };
+  return { status: 'timeout' };
+}
+
+export async function sendTernPaneInput({ paneId, windowKey, mode, text, enter, confirm, lang, trackDelivery = false }) {
+  const tr = (en, zh) => lang === 'zh' ? zh : en;
+  let attempted = false;
+  try {
+    const id = String(paneId ?? '');
+    if (!/^[1-9]\d*$/u.test(id) || typeof confirm !== 'function' || !['text', 'key'].includes(mode)) throw Error('invalid request');
+    const key = mode === 'key' && typeof text === 'string' && Object.hasOwn(keys, text.toLowerCase()) ? keys[text.toLowerCase()] : null;
+    if (mode === 'key' && !key) throw Error('invalid key');
+    const windowArgs = ternWindowArgs(windowKey);
+    const mutate = async (kind, value) => {
+      await confirm();
+      attempted = true;
+      await command('tern', ['send', ...windowArgs, id, kind === 'text' ? 'text' : 'keys', value]);
+    };
+    if (mode === 'text') {
+      await mutate('text', text);
+      if (enter) await mutate('key', keys.enter[0]);
+    } else {
+      const value = key[0];
+      await mutate(value === ctrlEnter ? 'text' : 'key', value);
+    }
+  } catch (error) {
+    if (!attempted) {
+      if (error && error.message && /busy|unavailable|identity|cannot/i.test(error.message)) throw error;
+    }
+    const wrapped = new Error(attempted
+      ? tr('Terminal input may have been partially delivered; do not retry automatically.', '终端输入可能已部分送达；请勿自动重试。')
+      : tr('Terminal input refused: could not verify the live Tern agent pane.', '终端输入已拒绝：无法验证当前 Tern 智能体窗格。'));
+    if (attempted || trackDelivery) wrapped.deliveryUnknown = attempted;
+    throw wrapped;
+  }
 }
 
 async function processInfo(pid) {

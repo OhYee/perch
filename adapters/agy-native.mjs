@@ -8,7 +8,14 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { processes } from './processes.mjs';
 import { entry } from '../portable-runtime.mjs';
-import { paneForegroundPid as defaultPaneForegroundPid, sendTerminalInput } from '../terminal-input.mjs';
+import {
+  paneForegroundPid as defaultPaneForegroundPid,
+  sendTerminalInput,
+  sendTernPaneInput as defaultSendTernInput,
+  ternAgents as defaultTernAgents,
+  ternAgentTranscript as defaultTernTranscript,
+  ternAgentWait as defaultTernWait,
+} from '../terminal-input.mjs';
 import { buildWorkerPrompt, loadPerchConfig } from '../perch-config.mjs';
 
 const exec = promisify(execFile);
@@ -902,13 +909,82 @@ async function stageNativePrompt(text) {
   return path;
 }
 
-function sessionRow(row, report) {
+function ternAgentStatus(agent) {
+  if (!agent || typeof agent !== 'object') return 'unknown';
+  if (agent.alive === false || agent.state === 'exited') return 'stopped';
+  if (agent.state === 'idle') return 'idle';
+  if (agent.state === 'working') return 'running';
+  if (agent.state === 'waiting_input') return 'blocked';
+  return 'unknown';
+}
+
+function ternPaneInfo(agent) {
+  return {
+    id: String(agent.pane),
+    window: typeof agent.window === 'string' ? agent.window : undefined,
+    shellPid: agent.pid,
+    state: typeof agent.state === 'string' ? agent.state : 'unknown',
+    busy: agent.busy === true,
+    atPrompt: agent.at_prompt === true,
+    alive: agent.alive !== false,
+    deliveryError: agent.delivery_error ?? null,
+  };
+}
+
+// 仅当同一 agy acp 进程只上报一个对话，且其祖先链唯一命中一个存活 Tern agent 时才绑定。
+async function bindTernAgents(sessions, readAgents, readParent) {
+  if (!sessions.length) return new Map();
+  let agents;
+  try { agents = await readAgents(); } catch { return new Map(); }
+  if (!Array.isArray(agents) || !agents.length) return new Map();
+  const byShellPid = new Map();
+  for (const agent of agents) {
+    if (!agent || agent.alive === false || !Number.isSafeInteger(agent.pane) || agent.pane <= 0 || !Number.isSafeInteger(agent.pid) || agent.pid <= 0) continue;
+    const list = byShellPid.get(agent.pid) ?? [];
+    list.push(agent);
+    byShellPid.set(agent.pid, list);
+  }
+  if (!byShellPid.size) return new Map();
+  const countsByPid = new Map();
+  for (const { owner } of sessions) countsByPid.set(owner.pid, (countsByPid.get(owner.pid) ?? 0) + 1);
+  const bound = new Map();
+  for (const { owner, report } of sessions) {
+    if (countsByPid.get(owner.pid) !== 1) continue;
+    const matches = [];
+    let current = owner.pid;
+    for (let hop = 0; hop < 4 && current > 1; hop++) {
+      const parent = await readParent(current).catch(() => 0);
+      if (!Number.isSafeInteger(parent) || parent <= 1) break;
+      const hit = byShellPid.get(parent);
+      if (hit) matches.push(...hit);
+      current = parent;
+    }
+    if (matches.length === 1) bound.set(`${owner.pid}:${report.conversation}`, matches[0]);
+  }
+  return bound;
+}
+
+function sessionRow(row, report, ternAgent = null) {
   if (acp(row)) {
-    return {
+    const base = {
       ...processRow(row), id: `agy:native-${row.pid}.${report.generation}-${report.conversation}`, kind: 'session',
       _agy: 'native', _nativeSource: 'acp', cwd: report.cwd,
       title: safeTitle(report.title), status: 'unknown',
       sendReason: 'AGY ACP hook identity is unverified; session closure is not observable',
+    };
+    if (!ternAgent) return base;
+    return {
+      ...base,
+      _ternPane: ternPaneInfo(ternAgent),
+      _transcriptPath: report.transcriptPath ?? null,
+      title: safeTitle(report.title) ?? safeTitle(ternAgent.title) ?? null,
+      status: ternAgentStatus(ternAgent),
+      history: true,
+      historyMode: 'persisted',
+      historyReason: undefined,
+      wait: true,
+      send: true,
+      sendReason: undefined,
     };
   }
   if (report.source === 'hook') {
@@ -967,6 +1043,11 @@ export function createNativeAdapter({
   sendInput = sendTerminalInput,
   readAcpMetadataTitles = acpMetadataTitles,
   paneForegroundPid: resolvePane = defaultPaneForegroundPid,
+  readParentPid = parentPid,
+  readTernAgents = defaultTernAgents,
+  readTernTranscript = defaultTernTranscript,
+  waitTernAgent = defaultTernWait,
+  sendTernInput = defaultSendTernInput,
   confirmTurnMs = 500,
 } = {}) {
   const canObserveStatus = process.platform === 'darwin' || verifySource !== inspectStatusSource;
@@ -1114,12 +1195,15 @@ export function createNativeAdapter({
     const reports = acp(row) ? new Map() : await reportsFor(rows, since, pid);
     const acpClaims = await acpReports();
     const candidate = acp(row) && acpClaims.sessions.find(item => item.owner.pid === pid && item.report.conversation === native[3]);
-    const titles = candidate ? await readAcpMetadataTitles([candidate]) : new Map();
+    const [titles, ternMap] = candidate
+      ? await Promise.all([readAcpMetadataTitles([candidate]), bindTernAgents(acpClaims.sessions, readTernAgents, readParentPid)])
+      : [new Map(), new Map()];
     const owner = candidate && (await currentRows(pid)).get(pid);
     const stable = await stableClaims(acpClaims, reports);
     if (acp(row)) {
       if (!stable.acp || !candidate || !owner || !acp(owner) || !ownsReport(candidate.report, owner) || generation(owner) !== native[2]) return undefined;
-      return sessionRow(owner, { ...candidate.report, title: safeTitle(candidate.report.title) ?? titles.get(candidate.report.conversation) ?? null });
+      const ternAgent = ternMap.get(`${owner.pid}:${candidate.report.conversation}`) ?? null;
+      return sessionRow(owner, { ...candidate.report, title: safeTitle(candidate.report.title) ?? titles.get(candidate.report.conversation) ?? null }, ternAgent);
     }
     const report = reports.get(pid);
     const launch = (await activeLaunches(rows, resolvePane)).get(pid);
@@ -1192,6 +1276,13 @@ export function createNativeAdapter({
   // 保留原生输入身份和忙碌状态校验，供公开检查及锁内写入共同使用。
   async function confirmNativeTui(session, action) {
     if (session?._agy === 'process') throw new Error(nativeIdentityUnavailable);
+    if (session?._agy === 'native' && session._nativeSource === 'acp') {
+      const live = await lookupNative(session.id);
+      if (!live || live._nativeSource !== 'acp' || !live._ternPane?.alive) throw new Error(nativeIdentityUnavailable);
+      if (action?.enter && (live._ternPane.busy || ['running', 'blocked'].includes(live.status))) throw new Error(nativeBusyEnter);
+      if (action?.mode === 'text' && (live._ternPane.busy || ['running', 'blocked'].includes(live.status))) throw new Error(nativeBusySend);
+      return live;
+    }
     if (session?._agy !== 'native' || session._nativeSource !== 'hook') throw new Error(nativeInputUnavailable);
     const live = await lookupNative(session.id);
     if (!live || live._nativeSource !== 'hook') throw new Error(nativeIdentityUnavailable);
@@ -1207,7 +1298,10 @@ export function createNativeAdapter({
       const tuiRows = new Map([...rows].filter(([, row]) => !acp(row)));
       const reports = await reportsFor(tuiRows, since);
       const claims = await acpReports();
-      const titles = await readAcpMetadataTitles(claims.sessions);
+      const [titles, ternMap] = await Promise.all([
+        readAcpMetadataTitles(claims.sessions),
+        bindTernAgents(claims.sessions, readTernAgents, readParentPid),
+      ]);
       const owners = claims.sessions.length ? await currentRows() : new Map();
       const stable = await stableClaims(claims, reports);
       const launches = await activeLaunches(tuiRows, resolvePane);
@@ -1225,7 +1319,11 @@ export function createNativeAdapter({
         const current = owners.get(owner.pid);
         return current && acp(current) && ownsReport(report, current) && generation(current) === generation(owner);
       }).map(claim => ({ ...claim, owner: owners.get(claim.owner.pid) })) : [];
-      return [...tui, ...acpSessions.map(({ owner, report }) => sessionRow(owner, { ...report, title: safeTitle(report.title) ?? titles.get(report.conversation) ?? null }))];
+      return [...tui, ...acpSessions.map(({ owner, report }) => sessionRow(
+        owner,
+        { ...report, title: safeTitle(report.title) ?? titles.get(report.conversation) ?? null },
+        ternMap.get(`${owner.pid}:${report.conversation}`) ?? null,
+      ))];
     },
     lookupNative,
     lookupExitedNative,
@@ -1257,6 +1355,31 @@ export function createNativeAdapter({
     },
     async historyNative(session, limit = 20) {
       if (limit !== Infinity && (!Number.isSafeInteger(limit) || limit < 1)) throw new Error('Invalid history limit');
+      if (session?._agy === 'native' && session._nativeSource === 'acp') {
+        const live = await lookupNative(session.id);
+        if (!live || live._nativeSource !== 'acp' || !live._ternPane) throw new Error(nativeHistoryUnavailable);
+        try {
+          const messages = await readTernTranscript(live._ternPane.id, live._ternPane.window, limit);
+          const cleaned = messages
+            .filter(item => item && (item.role === 'user' || item.role === 'assistant') && typeof item.text === 'string' && item.text.trim())
+            .map(item => ({ role: item.role, text: item.text.trim() }));
+          return Number.isFinite(limit) ? cleaned.slice(-limit) : cleaned;
+        } catch {
+          if (!live._transcriptPath) throw new Error(nativeHistoryUnavailable);
+          let file;
+          try {
+            file = await open(live._transcriptPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+          } catch (error) {
+            if (error.code === 'ENOENT') return [];
+            throw new Error(nativeHistoryUnavailable);
+          }
+          try {
+            const info = await file.stat();
+            if (!info.isFile() || info.uid !== uid || info.size > transcriptLimit) throw new Error(nativeHistoryUnavailable);
+            return parseAgyTranscript(await file.readFile('utf8'), limit);
+          } finally { await file.close(); }
+        }
+      }
       if (session?._agy !== 'native' || session._nativeSource !== 'hook') throw new Error(nativeHistoryUnavailable);
       const live = await lookupNative(session.id);
       const target = live ?? await lookupExitedNative(session.id);
@@ -1279,6 +1402,17 @@ export function createNativeAdapter({
     // 2. lookupNative 返回 undefined 时核实进程代际与收据，避免并发 hook 刷新导致误报 interrupted。
     async waitNative(session, timeoutMs = null) {
       if (timeoutMs !== null && (!Number.isSafeInteger(timeoutMs) || timeoutMs < 0)) throw new Error('Invalid wait timeout');
+      if (session?._agy === 'native' && session._nativeSource === 'acp') {
+        const live = await lookupNative(session.id);
+        if (!live || live._nativeSource !== 'acp' || !live._ternPane) throw new Error(nativeIdentityUnavailable);
+        const deadline = timeoutMs === null ? Infinity : performance.now() + timeoutMs;
+        for (;;) {
+          const remainingMs = timeoutMs === null ? 30_000 : Math.max(0, deadline - performance.now());
+          const timeoutSeconds = Math.max(1, Math.min(30, Math.ceil(remainingMs / 1000)));
+          const result = await waitTernAgent(live._ternPane.id, live._ternPane.window, timeoutSeconds);
+          if (result?.status !== 'timeout' || (timeoutMs !== null && remainingMs <= 30_000)) return result;
+        }
+      }
       if (session?._agy !== 'native' || !['hook', 'launch'].includes(session._nativeSource)) throw new Error(nativeIdentityUnavailable);
       const parsed = nativeId.exec(session.id);
       const pid = pidFrom(parsed);
@@ -1341,7 +1475,19 @@ export function createNativeAdapter({
     confirmNativeTui,
     // input 与 send 共用锁；明确完成的编辑操作可解除自己的预留，提交仍需轮次确认。
     async inputNative(session, action, { lang = 'en' } = {}) {
-      await confirmNativeTui(session, action);
+      const confirmed = await confirmNativeTui(session, action);
+      if (confirmed._nativeSource === 'acp') {
+        const pane = confirmed._ternPane;
+        await sendTernInput({
+          paneId: pane.id,
+          windowKey: pane.window,
+          ...action,
+          confirm: () => confirmNativeTui(session, action),
+          lang,
+          trackDelivery: true,
+        });
+        return;
+      }
       return withNativeInput(session, async (live, { directory, key, original }) => {
         const confirm = () => confirmNativeTui(session, action);
         await confirm();
@@ -1362,6 +1508,30 @@ export function createNativeAdapter({
     async sendNative(session, text, { lang = 'en' } = {}) {
       if (typeof text !== 'string' || !text.trim()) throw new Error('Message must not be empty');
       if (session?._agy === 'process') throw new Error(nativeIdentityUnavailable);
+      if (session?._agy === 'native' && session._nativeSource === 'acp') {
+        const live = await lookupNative(session.id);
+        if (!live || live._nativeSource !== 'acp' || !live._ternPane?.alive) throw new Error(hintOnly);
+        if (live._ternPane.busy || ['running', 'blocked'].includes(live.status)) throw new Error(nativeBusySend);
+        if (!live._ternPane.atPrompt) throw new Error(nativeInputUnavailable);
+        const inline = Buffer.byteLength(text, 'utf8') <= inlineSendLimit && !/[\x00-\x1f\x7f-\x9f\u2028\u2029]/u.test(text);
+        const delivered = inline ? text : `Read and follow the complete instructions in ${await stageNativePrompt(text)}`;
+        await sendTernInput({
+          paneId: live._ternPane.id,
+          windowKey: live._ternPane.window,
+          mode: 'text',
+          text: delivered,
+          enter: true,
+          lang,
+          trackDelivery: true,
+          confirm: async () => {
+            const current = await lookupNative(session.id);
+            if (!current || current._nativeSource !== 'acp' || !current._ternPane?.alive) throw new Error(nativeIdentityUnavailable);
+            if (current._ternPane.id !== live._ternPane.id || current._ternPane.window !== live._ternPane.window) throw new Error(nativeIdentityUnavailable);
+            if (current._ternPane.busy || ['running', 'blocked'].includes(current.status)) throw new Error(nativeBusySend);
+          },
+        });
+        return { accepted: true };
+      }
       if (!nativeControllable(session)) throw new Error(hintOnly);
       return withNativeInput(session, async (live, { directory, key, original }) => {
         if (['running', 'blocked'].includes(live.status)) throw new Error(nativeBusySend);
