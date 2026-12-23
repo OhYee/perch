@@ -72,6 +72,7 @@ async function fixture(t, adapterOptions = {}) {
       if (sendHandler) return await sendHandler(request);
     },
     confirmTurnMs: 40,
+    readTernAgents: async () => [],
     ...adapterOptions,
   });
   return {
@@ -1329,4 +1330,145 @@ test('AGY waitNative recognizes launch-token native sessions during concurrent h
   assert.equal((await launchApi.lookupNative(running.id))?.status, 'blocked');
   await launchApi.recordNativeStatus(report(f, uuid, 'idle-title', { agent_state: 'idle', tool_confirmation_pending: false }));
   assert.equal((await launchApi.lookupNative(running.id))?.status, 'idle');
+});
+
+test('AGY external ACP hosted by Tern supports history, wait, input, and send via PID ancestor chain', async t => {
+  const uuid = uuids[0];
+  const shellPid = 52532;
+  const ternAcpPid = 52796;
+  const agyAcpPid = 52799;
+  const parents = new Map([
+    [agyAcpPid, ternAcpPid],
+    [ternAcpPid, shellPid],
+    [shellPid, 1],
+  ]);
+  const ternAgent = {
+    pane: 154910880432169,
+    pid: shellPid,
+    title: 'Tern ACP Chat',
+    cwd: null,
+    state: 'idle',
+    busy: false,
+    at_prompt: true,
+    alive: true,
+    window: '',
+    delivery_error: null,
+  };
+  const ternSent = [];
+  let transcriptCalls = 0;
+  let waitResult = { status: 'completed' };
+  const f = await fixture(t, {
+    readParentPid: async pid => parents.get(pid) ?? 0,
+    readTernAgents: async () => [ternAgent],
+    readTernTranscript: async (paneId, windowKey, limit) => {
+      transcriptCalls += 1;
+      assert.equal(paneId, String(ternAgent.pane));
+      assert.equal(windowKey, '');
+      return [
+        { role: 'user', text: 'first question' },
+        { role: 'assistant', text: '' },
+        { role: 'assistant', text: 'first reply' },
+        { role: 'user', text: 'second question' },
+        { role: 'assistant', text: 'second reply' },
+      ].slice(-limit);
+    },
+    waitTernAgent: async (paneId, windowKey, timeoutSeconds) => {
+      assert.equal(paneId, String(ternAgent.pane));
+      assert.equal(windowKey, '');
+      assert.ok(timeoutSeconds > 0);
+      return waitResult;
+    },
+    sendTernInput: async request => {
+      await request.confirm?.();
+      ternSent.push({
+        paneId: request.paneId,
+        windowKey: request.windowKey,
+        mode: request.mode,
+        text: request.text,
+        enter: request.enter,
+      });
+    },
+  });
+  ternAgent.cwd = f.cwd;
+  f.rows.set(agyAcpPid, f.proc(agyAcpPid, { ppid: ternAcpPid, tty: '?', argv: [f.executable, 'acp'] }));
+  await f.publishHook(agyAcpPid, hookPayload(f, uuid, 'SessionStart'));
+
+  const [session] = await f.api.listNative();
+  assert.equal(session.kind, 'session');
+  assert.equal(session._nativeSource, 'acp');
+  assert.equal(session.title, 'Tern ACP Chat');
+  assert.equal(session.status, 'idle');
+  assert.equal(session.history, true);
+  assert.equal(session.wait, true);
+  assert.equal(session.send, true);
+  assert.equal(session.close, false);
+
+  const history = await f.api.historyNative(session, 2);
+  assert.equal(transcriptCalls, 1);
+  assert.deepEqual(history, [
+    { role: 'user', text: 'second question' },
+    { role: 'assistant', text: 'second reply' },
+  ]);
+
+  assert.deepEqual(await f.api.waitNative(session, 5000), { status: 'completed' });
+  waitResult = { status: 'timeout' };
+  assert.deepEqual(await f.api.waitNative(session, 1000), { status: 'timeout' });
+
+  await f.api.sendNative(session, 'hello from perch');
+  assert.deepEqual(ternSent, [{
+    paneId: String(ternAgent.pane),
+    windowKey: '',
+    mode: 'text',
+    text: 'hello from perch',
+    enter: true,
+  }]);
+
+  await f.api.inputNative(session, { mode: 'key', text: 'Escape', enter: false });
+  assert.equal(ternSent.at(-1).mode, 'key');
+  assert.equal(ternSent.at(-1).text, 'Escape');
+
+  ternAgent.state = 'working';
+  ternAgent.busy = true;
+  assert.equal((await f.api.lookupNative(session.id)).status, 'running');
+  await assert.rejects(() => f.api.sendNative(session, 'should fail'), /busy/i);
+  await assert.rejects(() => f.api.inputNative(session, { mode: 'text', text: 'x', enter: true }), /busy/i);
+  assert.equal(ternSent.length, 2);
+});
+
+test('AGY external ACP hosted by Tern stays read-only when conversation or pane binding is ambiguous', async t => {
+  const [first, second] = uuids;
+  const shellPid = 52532;
+  const ternAcpPid = 52796;
+  const agyAcpPid = 52799;
+  const parents = new Map([
+    [agyAcpPid, ternAcpPid],
+    [ternAcpPid, shellPid],
+    [shellPid, 1],
+  ]);
+  const f = await fixture(t, {
+    readParentPid: async pid => parents.get(pid) ?? 0,
+    readTernAgents: async () => [{
+      pane: 154910880432169,
+      pid: shellPid,
+      title: 'Tern ACP Chat',
+      state: 'idle',
+      busy: false,
+      at_prompt: true,
+      alive: true,
+      window: '',
+      delivery_error: null,
+    }],
+  });
+  f.rows.set(agyAcpPid, f.proc(agyAcpPid, { ppid: ternAcpPid, tty: '?', argv: [f.executable, 'acp'] }));
+  await f.publishHook(agyAcpPid, hookPayload(f, first, 'SessionStart'));
+  await f.publishHook(agyAcpPid, hookPayload(f, second, 'SessionStart'));
+
+  const sessions = await f.api.listNative();
+  assert.equal(sessions.length, 2);
+  for (const session of sessions) {
+    assert.equal(session.status, 'unknown');
+    assert.equal(session.history, false);
+    assert.equal(session.wait, false);
+    assert.equal(session.send, false);
+  }
 });
