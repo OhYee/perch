@@ -367,7 +367,7 @@ export async function list() {
   return known;
 }
 
-export async function start({ cwd, model, executable, providerArgs = [] }) {
+export async function start({ cwd, model, executable, providerArgs = [], role, allowNestedTask }) {
   if (executable !== undefined) throw new Error('OMP does not support an executable override');
   const args = [];
   if (model !== undefined) {
@@ -383,7 +383,16 @@ export async function start({ cwd, model, executable, providerArgs = [] }) {
     if (!value || value.startsWith('-')) throw new Error('Expected a value for the managed OMP argument');
   }
   args.push(...providerArgs);
-  return launchBridge(new URL('./omp-rpc-bridge.mjs', import.meta.url), { cwd, args });
+  const workerRole = typeof role === 'string' && role.trim()
+    ? role.trim()
+    : (process.env.PERCH_WORKER_ROLE?.trim() || 'worker');
+  const allowNested = allowNestedTask === true || (allowNestedTask === undefined && process.env.PERCH_ALLOW_NESTED_TASK === '1');
+  const env = {
+    ...process.env,
+    PERCH_WORKER_ROLE: workerRole,
+    PERCH_ALLOW_NESTED_TASK: allowNested ? '1' : '0',
+  };
+  return launchBridge(new URL('./omp-rpc-bridge.mjs', import.meta.url), { cwd, env, args });
 }
 async function legacyNativeTui(pid) {
   const processInfo = (await processes()).find(row => row.pid === pid);

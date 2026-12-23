@@ -9,6 +9,7 @@ import {
   resolveSkillsDir as resolveSkillsDirImpl,
   resolveWorkerSkills as resolveWorkerSkillsImpl,
   skillReceiptMeta as skillReceiptMetaImpl,
+  isWriteRole as isWriteRoleImpl,
 } from './perch-config.mjs';
 export { parseYaml, resolveOmpAgentDir } from './perch-config.mjs';
 
@@ -22,6 +23,7 @@ export type PerchRoleConfig = {
   model?: string;
   native?: boolean;
   write?: boolean;
+  writeCapability?: boolean;
   /** Whether perch op=start without an explicit board item should auto-create a board item for this role. */
   boardAutoCreate?: boolean;
   capabilities?: string;
@@ -116,6 +118,7 @@ export const resolveWorkerSkills: (params?: {
 export const skillReceiptMeta: (
   resolved: ResolvedWorkerSkills | undefined | null,
 ) => { injectedSkills?: string[]; missingDefaultSkills?: string[] } = skillReceiptMetaImpl;
+export const isWriteRole: (roleName?: string, roleConfig?: PerchRoleConfig) => boolean = isWriteRoleImpl;
 export const buildWorkerPrompt: (
   rawPrompt: string,
   config: PerchModeConfig,

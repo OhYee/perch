@@ -584,7 +584,12 @@ try {
   }
   child = spawn('omp', ['--mode', 'rpc', '--session-dir', sessionDir, '--approval-mode', 'yolo', ...startupArgs], {
     stdio: ['pipe', 'pipe', 'ignore'],
-    env: { ...process.env, PERCH_MANAGED_WORKER: '1' },
+    env: {
+      ...process.env,
+      PERCH_MANAGED_WORKER: '1',
+      PERCH_WORKER_ROLE: process.env.PERCH_WORKER_ROLE?.trim() || 'worker',
+      PERCH_ALLOW_NESTED_TASK: process.env.PERCH_ALLOW_NESTED_TASK === '1' ? '1' : '0',
+    },
   });
   child.stdin.on('error', () => {});
   child.on('error', () => failStartup('Unable to start OMP RPC process'));

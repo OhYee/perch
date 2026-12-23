@@ -538,6 +538,103 @@ export class BoardStore {
     }).immediate();
   }
 
+  // 只读预检看板交接前提条件，供 worker 实际关闭前校验，避免关闭失败后留下已修改的看板状态。
+  private resolveHandoffPlan(
+    fromWorker: string,
+    toTarget: string,
+    director?: string,
+  ): {
+    row: WorkerBinding & { worker: string; initial_attempt: number; director: string | null };
+    item: ItemRow;
+    activeExecute: boolean;
+    activeReview: boolean;
+    rawTarget: string;
+    normalizedTo?: string;
+    existingDest?: WorkerBinding & { worker: string; initial_attempt: number; director: string | null };
+  } | undefined {
+    const row = this.bindingRowForWorker(fromWorker);
+    if (!row) return undefined;
+    if (director !== undefined && row.director !== null && row.director !== director) return undefined;
+    const item = this.item(row.item);
+    const activeExecute = row.role === 'execute' && item.state === 'working' && sameWorkerIdentity(item.owner, row.worker);
+    const activeReview = row.role === 'review' && item.state === 'reviewing' && sameWorkerIdentity(item.reviewer, row.worker);
+    if (!activeExecute && !activeReview) return undefined;
+    const rawTarget = toTarget.trim();
+    if (rawTarget === 'director' || rawTarget === 'main') {
+      return { row, item, activeExecute, activeReview, rawTarget };
+    }
+    const normalizedTo = normalizeWorkerId(rawTarget);
+    if (normalizedTo === 'user') throw new Error('boardHandoff target cannot be user');
+    if (sameWorkerIdentity(normalizedTo, row.worker)) throw new Error('boardHandoff target must be a different worker');
+    const existingDest = this.bindingRowForWorker(normalizedTo);
+    if (existingDest && this.isActiveBinding(existingDest, existingDest.worker)
+      && (existingDest.item !== item.id || existingDest.role !== row.role)) {
+      throw new Error('boardHandoff target worker is already assigned to another active item');
+    }
+    if (activeReview) {
+      this.requireIndependentReviewer({ kind: 'worker', id: normalizedTo }, item);
+    }
+    return { row, item, activeExecute, activeReview, rawTarget, normalizedTo, existingDest };
+  }
+
+  // 只读预检 worker 关闭前的看板交接合法性，不写入任何数据库变更。
+  validateHandoffWorker(
+    fromWorker: string,
+    toTarget: string,
+    director?: string,
+  ): { item: string; role: Role } | undefined {
+    required(fromWorker, 'worker');
+    required(toTarget, 'handoff target');
+    return this.db.transaction(() => {
+      const plan = this.resolveHandoffPlan(fromWorker, toTarget, director);
+      return plan ? { item: plan.item.id, role: plan.row.role } : undefined;
+    }).deferred();
+  }
+
+  // 关闭 worker 确认后原子移交活跃看板项归属：支持移交给主控（director/main）保留可完成/可审批态，或移交给另一存活 worker。
+  handoffWorker(
+    fromWorker: string,
+    toTarget: string,
+    reason: string,
+    director?: string,
+  ): { item: string; role: Role; state: ItemState; assignee: string } | undefined {
+    required(fromWorker, 'worker');
+    required(toTarget, 'handoff target');
+    required(reason, 'reason');
+    return this.db.transaction(() => {
+      const plan = this.resolveHandoffPlan(fromWorker, toTarget, director);
+      if (!plan) return undefined;
+      const { row, item, activeExecute, rawTarget, normalizedTo, existingDest } = plan;
+
+      if (rawTarget === 'director' || rawTarget === 'main') {
+        this.db.query('DELETE FROM bindings WHERE worker = ?').run(row.worker);
+        if (activeExecute) {
+          this.db.query("UPDATE items SET owner = 'main' WHERE id = ?").run(item.id);
+          this.record('item', item.id, 'main', `Handoff execute from ${row.worker} to main: ${reason}`, 'handoff', item.attempt);
+          return { item: item.id, role: 'execute', state: 'working', assignee: 'main' };
+        }
+        this.db.query("UPDATE items SET state = 'awaiting_review', reviewer = NULL WHERE id = ?").run(item.id);
+        this.record('item', item.id, 'main', `Handoff review from ${row.worker} to main: ${reason}`, 'handoff', item.attempt);
+        return { item: item.id, role: 'review', state: 'awaiting_review', assignee: 'main' };
+      }
+
+      if (existingDest && existingDest.worker !== normalizedTo) {
+        this.db.query('DELETE FROM bindings WHERE worker = ?').run(existingDest.worker);
+      }
+      this.db.query('DELETE FROM bindings WHERE worker = ?').run(row.worker);
+      if (activeExecute) {
+        this.db.query('UPDATE items SET owner = ? WHERE id = ?').run(normalizedTo!, item.id);
+      } else {
+        this.db.query('UPDATE items SET reviewer = ? WHERE id = ?').run(normalizedTo!, item.id);
+      }
+      this.db.query(
+        "INSERT INTO bindings(worker,item,role,attempt,initial_attempt,director) VALUES(?,?,?,?,?,?) ON CONFLICT(worker) WHERE worker NOT IN ('main', 'user') DO UPDATE SET item=excluded.item, role=excluded.role, attempt=excluded.attempt, initial_attempt=CASE WHEN bindings.item = excluded.item THEN MIN(bindings.initial_attempt, excluded.initial_attempt) ELSE excluded.initial_attempt END, director=excluded.director",
+      ).run(normalizedTo!, item.id, row.role, item.attempt, item.attempt, director ?? row.director ?? null);
+      this.record('item', item.id, 'main', `Handoff ${row.role} from ${row.worker} to ${normalizedTo!}: ${reason}`, 'handoff', item.attempt);
+      return { item: item.id, role: row.role, state: item.state, assignee: normalizedTo! };
+    }).immediate();
+  }
+
   beginAutomaticSpawn(token: string, title: string, prompt: string, director?: string): void {
     required(token, 'spawn token');
     required(title, 'title');
@@ -773,9 +870,9 @@ export class BoardStore {
     if (previousBindings.some(row => sameWorkerIdentity(row.worker, actor.id))) {
       throw new Error('an executor cannot review their own item');
     }
-    // 即使执行者后续热复用、改绑或切换 provider 前缀/原生代际，仍须通过历史记录禁止其回头审查自己执行过的项。
+    // 即使执行者后续热复用、连续交接、改绑或切换 provider 前缀/原生代际，仍须通过历史记录禁止其回头审查自己执行过的项。
     const previousHistory = this.db.query(
-      "SELECT actor, kind, text FROM history WHERE target = 'item' AND target_id = ? AND kind IN ('submit', 'assign')",
+      "SELECT actor, kind, text FROM history WHERE target = 'item' AND target_id = ? AND kind IN ('submit', 'assign', 'handoff')",
     ).all(item.id) as { actor: string; kind: string; text: string }[];
     for (const entry of previousHistory) {
       if (entry.kind === 'submit' && sameWorkerIdentity(entry.actor, actor.id)) {
@@ -784,6 +881,12 @@ export class BoardStore {
       if (entry.kind === 'assign') {
         const assigned = /^Assigned (.+) to execute$/.exec(entry.text);
         if (assigned && sameWorkerIdentity(assigned[1], actor.id)) {
+          throw new Error('an executor cannot review their own item');
+        }
+      }
+      if (entry.kind === 'handoff') {
+        const handed = /^Handoff execute from (.+?) to (.+?): /.exec(entry.text);
+        if (handed && (sameWorkerIdentity(handed[1], actor.id) || sameWorkerIdentity(handed[2], actor.id))) {
           throw new Error('an executor cannot review their own item');
         }
       }

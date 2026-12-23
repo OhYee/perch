@@ -1,3 +1,8 @@
+import { realpathSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { isWriteRole } from './perch-config.mjs';
+
 // 只按启动关联标识或目标窗格前台 PID 接受唯一会话，工作目录和模型不是归属凭据。
 export function matchingNativeSessions(rows, { provider, launchId, pid, expectedResumeId, beforeIds, hasTask, allowTaskId, resumeId }) {
   return rows.filter(row => {
@@ -71,4 +76,181 @@ export async function confirmedChildClose(child, startClose, timeoutMs = 2500) {
   return await waitForChildExit(child, timeoutMs, startClose)
     ? { closed: true }
     : { error: 'Claude close outcome is unknown', deliveryUnknown: true };
+}
+
+export const NESTED_TASK_BLOCK_REASON = 'Nested task spawning is disabled for managed perch workers unless explicitly authorized via allowNestedTask=true.';
+export const INSTALLED_SKILL_WRITE_BLOCK_REASON = 'Installed skill directory is managed by cortex sync and is read-only. Read skill://modify-skills and edit ~/projects/self/skills/<name>/ instead, then run cortex sync --global --no-cache.';
+export const NONBLOCKING_WAIT_COOLDOWN_MS = 10_000;
+
+// 判断当前托管 worker 是否应禁用嵌套 task 工具调用。
+export function isNestedTaskDisabled(env = process.env) {
+  return Boolean(typeof env?.PERCH_WORKER_ROLE === 'string' && env.PERCH_WORKER_ROLE.trim())
+    && env?.PERCH_ALLOW_NESTED_TASK !== '1';
+}
+
+// 在受管控的托管 worker 环境中从活跃工具列表剔除 task 工具。
+export function filterWorkerActiveTools(tools, env = process.env) {
+  if (!Array.isArray(tools)) return [];
+  return isNestedTaskDisabled(env) ? tools.filter(tool => tool !== 'task') : [...tools];
+}
+
+// 检查同一 Git worktree 根目录下是否存在另一个运行中的写角色冲突。
+export function findWorktreeWriteConflict(tasks, targetRoot, targetRole, excludeId, options = {}) {
+  if (!targetRoot || typeof targetRoot !== 'string') return null;
+  const targetIsWrite = typeof targetRole === 'object' && targetRole !== null
+    ? (typeof targetRole.isWrite === 'boolean' ? targetRole.isWrite : isWriteRole(targetRole.role, targetRole.roleConfig))
+    : isWriteRole(targetRole, options?.targetRoleConfig);
+  if (!targetIsWrite) return null;
+  const list = tasks instanceof Map ? tasks.values() : tasks;
+  if (!list || typeof list[Symbol.iterator] !== 'function') return null;
+  for (const task of list) {
+    if (!task || task.state !== 'running') continue;
+    if (excludeId && task.id === excludeId) continue;
+    const root = task.repoRoot ?? task.worktreeRoot;
+    if (!root || root !== targetRoot) continue;
+    const taskIsWrite = typeof task.isWriteRole === 'boolean'
+      ? task.isWriteRole
+      : isWriteRole(task.role, task.roleConfig ?? options?.resolveRoleConfig?.(task.role));
+    if (taskIsWrite) return task;
+  }
+  return null;
+}
+
+// 构造同 worktree 写互斥拒绝文案，提示串行等待、复用或独立 worktree。
+export function formatWorktreeWriteConflict(conflict, repoRoot) {
+  const name = conflict?.name || conflict?.id || 'unknown';
+  const id = conflict?.id || 'unknown';
+  return `WORKTREE_WRITE_CONFLICT: worker ${name} (${id}) is currently writing in ${repoRoot}. Wait for it to finish, serialize via perch send, or use an isolated git worktree (pass allowSharedWorktree=true only if directories are strictly disjoint).`;
+}
+
+// 防止主控在已有异步 watcher 的同一轮次内短时间忙轮询非阻塞 wait。
+export function checkNonBlockingWaitCooldown(task, { watcherAttached = false, now = Date.now(), cooldownMs = NONBLOCKING_WAIT_COOLDOWN_MS } = {}) {
+  if (!task || task.state !== 'running' || !watcherAttached) return null;
+  if (task.lastNonBlockingWaitAt === undefined || task.lastNonBlockingWaitTurnSeq !== task.turnSeq) return null;
+  if (now - task.lastNonBlockingWaitAt >= cooldownMs) return null;
+  const ref = task.name || task.id;
+  return `ALREADY_WATCHING_NONBLOCKING: worker ${ref} is still running on the same turn; end your turn now and wait for the automatic [Perch async update] instead of polling.`;
+}
+
+// 优化忙碌态 send 拒绝文案，明示当前轮次及 steer=true / queue=true 两种显式选项。
+export function formatBusySendError(id, task, rawError) {
+  const label = task?.name ? `${task.name} (${id})` : id;
+  const turnPart = Number.isSafeInteger(task?.turnSeq) && task.turnSeq > 0 ? ` (turn #${task.turnSeq})` : '';
+  return `${rawError}. Worker ${label}${turnPart} is busy; pass steer=true to redirect the running turn, or queue=true to enqueue 1 follow-up message after it completes.`;
+}
+
+// 解析可能尚不存在的目标路径的真实路径：向上追溯最近存在祖先做 realpath 后拼回尾部段。
+function resolveRealishPath(targetPath) {
+  let cursor = resolve(targetPath);
+  const tail = [];
+  for (;;) {
+    try {
+      const real = realpathSync(cursor);
+      return tail.length ? join(real, ...tail.reverse()) : real;
+    } catch {
+      const parent = dirname(cursor);
+      if (parent === cursor) return resolve(targetPath);
+      tail.push(basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
+// 判断路径是否位于给定目录内（严格按路径分隔符边界匹配，避免前缀误伤）。
+function isPathInsideDir(candidate, dir) {
+  return candidate === dir || candidate.startsWith(dir.endsWith(sep) ? dir : `${dir}${sep}`);
+}
+
+// 判定目标路径是否落入 cortex sync 管理的只读已安装技能目录（~/.agents/skills 或 ~/.gemini/skills）。
+export function isInstalledSkillPath(filePath, homeDir, cwd = process.cwd()) {
+  if (typeof filePath !== 'string' || !filePath.trim()) return false;
+  const raw = filePath.trim();
+  const home = resolve(homeDir || process.env.HOME || homedir());
+  const expanded = raw === '~'
+    ? home
+    : raw.startsWith('~/')
+      ? join(home, raw.slice(2))
+      : isAbsolute(raw)
+        ? resolve(raw)
+        : resolve(cwd || process.cwd(), raw);
+  const realTarget = resolveRealishPath(expanded);
+  const protectedDirs = [
+    join(home, '.agents', 'skills'),
+    join(home, '.gemini', 'skills'),
+  ];
+  for (const dir of protectedDirs) {
+    const lexicalDir = resolve(dir);
+    const realDir = resolveRealishPath(lexicalDir);
+    if (isPathInsideDir(expanded, lexicalDir) || isPathInsideDir(realTarget, realDir)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const DIRECT_PATH_KEYS = ['path', 'file_path', 'filePath', 'target_file', 'file', 'new_path', 'old_path', 'move_to', 'destination'];
+const NESTED_PATH_KEYS = ['files', 'edits', 'paths', 'operations', 'changes'];
+const PATCH_TEXT_KEYS = ['input', 'patch', 'diff'];
+
+// 从 apply_patch、unified diff 或 OMP hashline 补丁文本中提取全部变更目标文件路径，忽略 /dev/null。
+function extractPathsFromPatchText(text, out) {
+  const push = raw => {
+    const candidate = raw.trim().replace(/^["']|["']$/g, '');
+    if (candidate && candidate !== '/dev/null') out.add(candidate);
+  };
+  for (const rawLine of text.split(/\r?\n/)) {
+    const patchMatch = /^\*\*\*\s+(?:Update File|Add File|Delete File|Move to):\s*(.+)$/.exec(rawLine);
+    if (patchMatch) { push(patchMatch[1]); continue; }
+    const hashlineMatch = /^\[([^\]\r\n]+?)(?:#[^\]\r\n]+)?\]\s*$/.exec(rawLine.trim());
+    if (hashlineMatch) { push(hashlineMatch[1]); continue; }
+    const mvPairMatch = /^MV\s+(.+?)\s*(?:->|=>)\s*(.+)$/.exec(rawLine.trim());
+    if (mvPairMatch) { push(mvPairMatch[1]); push(mvPairMatch[2]); continue; }
+    const mvSingleMatch = /^MV\s+([^\r\n]+)$/.exec(rawLine.trim());
+    if (mvSingleMatch) { push(mvSingleMatch[1]); continue; }
+    const diffMatch = /^(?:\+\+\+|---)\s+([^\t\r\n]+)/.exec(rawLine);
+    if (diffMatch) {
+      let candidate = diffMatch[1].trim();
+      if (!candidate || candidate === '/dev/null') continue;
+      if ((candidate.startsWith('a/') || candidate.startsWith('b/')) && !candidate.startsWith('a//') && !candidate.startsWith('b//')) {
+        candidate = candidate.slice(2);
+      }
+      push(candidate);
+    }
+  }
+}
+
+// 从 edit/write 工具入参中提取全部待写入目标路径（兼容顶层字段、多文件数组及 patch/diff 文本）。
+export function extractToolTargetPaths(toolName, input) {
+  const out = new Set();
+  const add = value => {
+    if (typeof value !== 'string') return;
+    const trimmed = value.trim();
+    if (trimmed && trimmed !== '/dev/null') out.add(trimmed);
+  };
+  const visit = (node, depth) => {
+    if (depth > 4 || node == null) return;
+    if (typeof node === 'string') {
+      if (toolName === 'edit') extractPathsFromPatchText(node, out);
+      return;
+    }
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        if (typeof item === 'string') add(item);
+        else visit(item, depth + 1);
+      }
+      return;
+    }
+    if (typeof node !== 'object') return;
+    for (const key of DIRECT_PATH_KEYS) add(node[key]);
+    for (const key of NESTED_PATH_KEYS) {
+      if (node[key] !== undefined) visit(node[key], depth + 1);
+    }
+    if (toolName === 'edit') {
+      for (const key of PATCH_TEXT_KEYS) {
+        if (typeof node[key] === 'string') extractPathsFromPatchText(node[key], out);
+      }
+    }
+  };
+  visit(input, 0);
+  return [...out];
 }

@@ -592,6 +592,7 @@ function parseRoleEntry(name, raw, modelRoles) {
     ...(model ? { model } : {}),
     ...(typeof obj.native === 'boolean' ? { native: obj.native } : {}),
     ...(typeof obj.write === 'boolean' ? { write: obj.write } : {}),
+    ...(typeof obj.writeCapability === 'boolean' ? { writeCapability: obj.writeCapability } : {}),
     ...(typeof obj.boardAutoCreate === 'boolean' ? { boardAutoCreate: obj.boardAutoCreate } : {}),
     ...(typeof obj.capabilities === 'string' && obj.capabilities.trim() ? { capabilities: obj.capabilities.trim() } : {}),
     ...(typeof obj.constraints === 'string' && obj.constraints.trim() ? { constraints: obj.constraints.trim() } : {}),
@@ -1100,6 +1101,16 @@ export function resolveWorkerSkills(params = {}) {
     missingDefaultSkills,
     prompt: items.map(item => item.block).join('\n\n'),
   };
+}
+
+const DEFAULT_WRITE_ROLES = new Set(['coder', 'writer', 'specialist']);
+
+// 判断角色是否具备写工作区能力：显式 writeCapability / write 配置优先，其余按默认写角色集合判定。
+export function isWriteRole(roleName, roleConfig) {
+  if (typeof roleConfig?.writeCapability === 'boolean') return roleConfig.writeCapability;
+  if (typeof roleConfig?.write === 'boolean') return roleConfig.write;
+  const normalized = typeof roleName === 'string' ? roleName.trim().toLowerCase() : '';
+  return normalized ? DEFAULT_WRITE_ROLES.has(normalized) : false;
 }
 
 // 1. 避免重复前置 worker 提示词；2. 追加角色提示、只读约束与预加载技能（幂等去重）；3. 保留看板上下文和用户原文。

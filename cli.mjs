@@ -155,12 +155,12 @@ async function resolveExecutable(name) {
 }
 
 function nativeEnvironment(provider, roleBootstrap) {
-  if (provider === 'agy') return ['-u', 'PERCH_NATIVE_ROLE_ID', '-u', 'PERCH_NATIVE_ROLE_NAME', '-u', 'PERCH_NATIVE_ROLE_RESUME', '-u', 'PERCH_PARENT_WRAPPED', '-u', 'PERCH_LAUNCH_ID', `HOME=${resolve(homedir())}`, ...(roleBootstrap ? [`PERCH_NATIVE_ROLE_ID=${roleBootstrap.id}`, `PERCH_NATIVE_ROLE_NAME=${roleBootstrap.role}`] : [])];
+  if (provider === 'agy') return ['-u', 'PERCH_NATIVE_ROLE_ID', '-u', 'PERCH_NATIVE_ROLE_NAME', '-u', 'PERCH_NATIVE_ROLE_RESUME', '-u', 'PERCH_PARENT_WRAPPED', '-u', 'PERCH_LAUNCH_ID', '-u', 'PERCH_WORKER_ROLE', '-u', 'PERCH_ALLOW_NESTED_TASK', `HOME=${resolve(homedir())}`, ...(roleBootstrap ? [`PERCH_NATIVE_ROLE_ID=${roleBootstrap.id}`, `PERCH_NATIVE_ROLE_NAME=${roleBootstrap.role}`] : [])];
   const names = provider === 'codex' ? ['CODEX_HOME']
     : provider === 'claude' ? ['CLAUDE_CONFIG_DIR']
       : ['OMP_PROFILE', 'PI_PROFILE', 'PI_CONFIG_DIR', 'PI_CODING_AGENT_DIR', 'XDG_STATE_HOME'];
   const paths = new Set(['CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'PI_CODING_AGENT_DIR', 'XDG_STATE_HOME']);
-  const unset = ['-u', 'PERCH_NATIVE_ROLE_ID', '-u', 'PERCH_NATIVE_ROLE_NAME', '-u', 'PERCH_NATIVE_ROLE_RESUME', '-u', 'PERCH_PARENT_WRAPPED', '-u', 'PERCH_LAUNCH_ID'], assignments = [];
+  const unset = ['-u', 'PERCH_NATIVE_ROLE_ID', '-u', 'PERCH_NATIVE_ROLE_NAME', '-u', 'PERCH_NATIVE_ROLE_RESUME', '-u', 'PERCH_PARENT_WRAPPED', '-u', 'PERCH_LAUNCH_ID', '-u', 'PERCH_WORKER_ROLE', '-u', 'PERCH_ALLOW_NESTED_TASK'], assignments = [];
   for (const name of names) {
     const value = process.env[name];
     if (value === undefined) unset.push('-u', name);
@@ -169,6 +169,10 @@ function nativeEnvironment(provider, roleBootstrap) {
   if (provider === 'omp' && process.env.PERCH_MANAGED_WORKER === '1') {
     assignments.push('PERCH_MANAGED_WORKER=1');
     if (/^[a-f0-9]{32}$/.test(process.env.PERCH_LAUNCH_ID ?? '')) assignments.push(`PERCH_LAUNCH_ID=${process.env.PERCH_LAUNCH_ID}`);
+    if (process.env.PERCH_WORKER_ROLE?.trim()) assignments.push(`PERCH_WORKER_ROLE=${process.env.PERCH_WORKER_ROLE.trim()}`);
+    if (process.env.PERCH_ALLOW_NESTED_TASK === '0' || process.env.PERCH_ALLOW_NESTED_TASK === '1') {
+      assignments.push(`PERCH_ALLOW_NESTED_TASK=${process.env.PERCH_ALLOW_NESTED_TASK}`);
+    }
   }
   if (provider === 'omp' && process.env.ENABLE_PERCH !== undefined && process.env.ENABLE_PERCH.trim() !== '') {
     assignments.push(`ENABLE_PERCH=${process.env.ENABLE_PERCH}`);
@@ -863,7 +867,7 @@ async function run([command, ...args]) {
       process.env.PERCH_PENDING_ROLE_PREFIX = buildWorkerPrompt('', roleConfig, roleCfg, undefined, { resolvedSkills }).trim();
     }
     let session;
-    try { session = await api.start({ cwd, model: values.model, executable: values.executable, providerArgs }); }
+    try { session = await api.start({ cwd, model: values.model, executable: values.executable, providerArgs, ...(roleCfg ? { role: roleCfg.name } : {}) }); }
     finally {
       if (previousRolePrefix === undefined) delete process.env.PERCH_PENDING_ROLE_PREFIX;
       else process.env.PERCH_PENDING_ROLE_PREFIX = previousRolePrefix;

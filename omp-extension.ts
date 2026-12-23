@@ -1,6 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
 import { createServer, type Server } from 'node:net';
-import { existsSync, mkdirSync, lstatSync, chmodSync, openSync, writeFileSync, closeSync, unlinkSync } from 'node:fs';
+import { existsSync, mkdirSync, lstatSync, chmodSync, openSync, writeFileSync, closeSync, unlinkSync, realpathSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { randomBytes, createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -11,8 +11,24 @@ import { systemLanguage } from './locale.mjs';
 import { translateDiagnostic } from './diagnostics.mjs';
 import { resolveNodeExecutable } from './portable-runtime.mjs';
 import { paneForegroundPid } from './terminal-input.mjs';
-import { canAutoReap, managedCloseArgs, matchingNativeSessions, observeCloseState, pendingNativeRole } from './worker-safety.mjs';
-import { loadPerchConfig, renderPerchSystemPromptWithWarnings, renderRolesTable, buildWorkerPrompt, resolveWorkerSkills, skillReceiptMeta, type PerchModeConfig, type PerchRoleConfig, type ResolvedWorkerSkills } from './perch-config.ts';
+import {
+  canAutoReap,
+  checkNonBlockingWaitCooldown,
+  extractToolTargetPaths,
+  filterWorkerActiveTools,
+  findWorktreeWriteConflict,
+  formatBusySendError,
+  formatWorktreeWriteConflict,
+  INSTALLED_SKILL_WRITE_BLOCK_REASON,
+  isInstalledSkillPath,
+  isNestedTaskDisabled,
+  managedCloseArgs,
+  matchingNativeSessions,
+  NESTED_TASK_BLOCK_REASON,
+  observeCloseState,
+  pendingNativeRole,
+} from './worker-safety.mjs';
+import { loadPerchConfig, renderPerchSystemPromptWithWarnings, renderRolesTable, buildWorkerPrompt, resolveWorkerSkills, skillReceiptMeta, isWriteRole, type PerchModeConfig, type PerchRoleConfig, type ResolvedWorkerSkills } from './perch-config.ts';
 import { BoardStore, sameWorkerIdentity, type Command, type ReceiptNotice } from './board/store.ts';
 import { createBoardBridge } from './board/bridge.ts';
 import { DiscussionFailure, summarizeDiscussion, type DiscussionModelContext } from './board/discussion.ts';
@@ -63,6 +79,11 @@ type PerchToolParams = {
   skills?: string[];
   text?: string;
   steer?: boolean;
+  queue?: boolean;
+  allowNestedTask?: boolean;
+  allowSharedWorktree?: boolean;
+  reason?: string;
+  boardHandoff?: string;
   item?: string;
   boardRole?: 'execute' | 'review';
   boardAutoCreate?: boolean;
@@ -84,12 +105,24 @@ type CliRunResult = {
 
 type TaskState = 'idle' | 'running' | 'completed' | 'failed' | 'needs_input' | 'interrupted';
 
+type QueuedFollowUp = {
+  text: string;
+  notify: boolean;
+  heartbeatMs: number;
+  name?: string;
+  allowSharedWorktree?: boolean;
+};
+
 type TrackedTask = {
   identitySeq: number;
   id: string;
   name?: string;
   role?: string;
+  allowNestedTask?: boolean;
+  repoRoot?: string;
+  isWriteRole?: boolean;
   pendingRolePrompt?: { config: PerchModeConfig; role?: PerchRoleConfig; skills?: string[]; boardContext?: string; boardRole?: 'execute' | 'review' };
+  pendingBoardGuide?: string;
   pendingRoleInFlight?: boolean;
   pendingAgyHint?: boolean;
   provider?: string;
@@ -107,6 +140,9 @@ type TrackedTask = {
   unhandled: boolean;
   turnSeq: number;
   finishSeq: number;
+  lastNonBlockingWaitAt?: number;
+  lastNonBlockingWaitTurnSeq?: number;
+  queuedMessage?: QueuedFollowUp;
   boardReceiptSeq?: number;
   replyTurnSeq?: number;
   replyFinishSeq?: number;
@@ -128,6 +164,9 @@ type RetiredWorker = {
   id: string;
   name?: string;
   role?: string;
+  allowNestedTask?: boolean;
+  repoRoot?: string;
+  isWriteRole?: boolean;
   pendingRolePrompt?: TrackedTask['pendingRolePrompt'];
   pendingAgyHint?: boolean;
   provider?: string;
@@ -156,6 +195,8 @@ type WorkerOperation = {
   id?: string;
   originId?: string;
   pane?: PaneRef;
+  writeRepoRoot?: string;
+  writeWorkerName?: string;
   closed: boolean;
   epoch: number;
   done: Promise<void>;
@@ -661,6 +702,7 @@ export default function (pi: ExtensionAPI) {
   const inFlightSends = new Map<string, number>();
   const workerOperations = new Set<WorkerOperation>();
   const closingWorkers = new Set<string>();
+  const pendingHandoffTargets = new Set<string>();
   const uncertainWorkers = new Set<string>();
   const uncertainCloses = new Set<string>();
   const managedIdentities = new Map<string, { id: string; generation: string }>();
@@ -781,13 +823,70 @@ export default function (pi: ExtensionAPI) {
     return ctx.mode === 'tui' && config.default === true;
   }
 
+  // 解析目标目录所属的真实 Git worktree 根目录；非 Git 目录回退到规范化后的真实路径。
+  async function resolveWorktreeRoot(cwd: string): Promise<string> {
+    let fallback = cwd;
+    try { fallback = realpathSync(cwd); } catch {}
+    try {
+      const { stdout } = await execFileAsync('git', ['-C', cwd, 'rev-parse', '--show-toplevel'], { timeout: 3000 });
+      const top = stdout.trim();
+      if (top) {
+        try { return realpathSync(top); } catch { return top; }
+      }
+    } catch {}
+    return fallback;
+  }
+
+  // 在进入任何异步启动/恢复前同步校验并登记写角色的 worktree 占用，消除并发 TOCTOU 竞态。
+  function claimWriteWorktree(
+    operation: WorkerOperation | undefined,
+    repoRoot: string,
+    excludeId: string | undefined,
+    label?: string,
+  ): void {
+    const activeEntries: Array<{ id: string; name?: string; state: string; repoRoot?: string; isWriteRole?: boolean; role?: string }> = [...tasks.values()];
+    for (const op of workerOperations) {
+      if (op === operation || op.closed || op.epoch !== sessionEpoch || !op.writeRepoRoot) continue;
+      activeEntries.push({
+        id: op.id ?? 'pending-worker',
+        name: op.writeWorkerName ?? op.id ?? 'pending-worker',
+        state: 'running',
+        repoRoot: op.writeRepoRoot,
+        isWriteRole: true,
+      });
+    }
+    const conflict = findWorktreeWriteConflict(activeEntries, repoRoot, { isWrite: true }, excludeId);
+    if (conflict) throw new Error(formatWorktreeWriteConflict(conflict, repoRoot));
+    if (operation) {
+      operation.writeRepoRoot = repoRoot;
+      operation.writeWorkerName = label ?? excludeId;
+    }
+  }
+
+  // 在受管控的托管 worker 进程中自动剔除非授权 task 工具，防止越权嵌套派生子代理。
+  async function syncManagedWorkerTools(): Promise<void> {
+    if (!isNestedTaskDisabled(process.env)) return;
+    if (typeof anyPi.getActiveTools !== 'function' || typeof anyPi.setActiveTools !== 'function') return;
+    const active = anyPi.getActiveTools();
+    const next = filterWorkerActiveTools(active, process.env);
+    if (next.length !== active.length || next.some((t, i) => t !== active[i])) {
+      await anyPi.setActiveTools(next);
+    }
+  }
+
   async function syncPerchTools(ctx: ExtensionContext, config: PerchModeConfig): Promise<void> {
-    if (isManagedWorker || isSubAgent(ctx)) return;
+    if (isManagedWorker || isSubAgent(ctx)) {
+      await syncManagedWorkerTools();
+      return;
+    }
     if (typeof anyPi.getActiveTools !== 'function' || typeof anyPi.setActiveTools !== 'function') return;
     const active = anyPi.getActiveTools();
     const vibeActive = isVibeActive(ctx);
-    // 非 Perch 且非 Vibe 模式下显式隔离 perch 与 board；Vibe 激活时保留两者（与 ensureToolActiveInVibe 一致）。
-    const filterIsolatedTools = (tools: string[]) => tools.filter(tool => vibeActive || (tool !== 'perch' && tool !== 'board'));
+    // 非 Perch 且非 Vibe 模式下显式隔离 perch 与 board；受管控 worker 同时剔除非授权 task 工具。
+    const filterIsolatedTools = (tools: string[]) => filterWorkerActiveTools(
+      tools.filter(tool => vibeActive || (tool !== 'perch' && tool !== 'board')),
+      process.env,
+    );
     if (perchModeEnabled) {
       if (!savedToolsBeforePerch) savedToolsBeforePerch = filterIsolatedTools(active);
       const basePool = [...new Set([...savedToolsBeforePerch, ...active])];
@@ -1036,6 +1135,7 @@ export default function (pi: ExtensionAPI) {
     const monitoredRunningTurn = preserveRunningTurn && task?.state === 'running' && watchers.get(id)?.notify ? task.turnSeq : undefined;
     if (task?.pendingRoleInFlight) throw new Error('The first role prompt is still being delivered.');
     const pendingRole = task?.pendingRolePrompt;
+    const pendingBoardGuide = task?.pendingBoardGuide;
     const pendingAgyHint = task?.pendingAgyHint === true;
     let pendingSkills: ResolvedWorkerSkills | undefined;
     if (task && pendingRole) {
@@ -1049,6 +1149,10 @@ export default function (pi: ExtensionAPI) {
       task.pendingRolePrompt = undefined;
       task.pendingRoleInFlight = true;
       message = buildWorkerPrompt(message, pendingRole.config, pendingRole.role, pendingRole.boardContext, { resolvedSkills: pendingSkills, cwd: task.cwd });
+    }
+    if (task && pendingBoardGuide) {
+      task.pendingBoardGuide = undefined;
+      message = `${pendingBoardGuide}\n\n${message}`;
     }
     if (task && pendingAgyHint) {
       task.pendingAgyHint = false;
@@ -1113,6 +1217,8 @@ export default function (pi: ExtensionAPI) {
           state: 'running',
           unhandled: false,
           turnSeq: prevTurn + 1,
+          lastNonBlockingWaitAt: undefined,
+          lastNonBlockingWaitTurnSeq: undefined,
           sentText: message,
           startedAt: Date.now(),
           finishedAt: undefined,
@@ -1185,13 +1291,16 @@ export default function (pi: ExtensionAPI) {
           ...skillReceiptMeta(pendingSkills),
         };
       }
-      const error = new Error(cliErrorMessage(result, 'perch send failed'));
+      const rawError = cliErrorMessage(result, 'perch send failed');
+      const isBusyRejection = result.code !== 0 && validReceipt && receipt?.accepted === false && /\bbusy\b/i.test(rawError);
+      const error = new Error(isBusyRejection ? formatBusySendError(id, tasks.get(id), rawError) : rawError);
       if (result.code !== 0 && validReceipt && receipt?.accepted === false) {
         Object.assign(error, { deliveryRejected: true });
       }
       throw error;
     } catch (error) {
       if (task && pendingRole && error instanceof Error && 'deliveryRejected' in error && error.deliveryRejected === true) task.pendingRolePrompt = pendingRole;
+      if (task && pendingBoardGuide && error instanceof Error && 'deliveryRejected' in error && error.deliveryRejected === true) task.pendingBoardGuide = pendingBoardGuide;
       if (task && pendingAgyHint && error instanceof Error && 'deliveryRejected' in error && error.deliveryRejected === true) task.pendingAgyHint = true;
       if (!(error instanceof Error && 'deliveryRejected' in error)) markUncertainDelivery();
       throw error;
@@ -1468,6 +1577,48 @@ export default function (pi: ExtensionAPI) {
     scheduleWorkerNotifications(current);
   }
 
+  // 在 WorkerOperation 保护下自动投递单槽排队消息：同时校验写互斥并防 close 竞态复活已关闭任务。
+  async function deliverQueuedFollowUp(id: string, task: TrackedTask, queued: QueuedFollowUp, epoch: number): Promise<void> {
+    if (stopping || epoch !== sessionEpoch || closingWorkers.has(id) || !tasks.has(id)) return;
+    const maxConcurrent = loadPerchConfig({ cwd: current?.cwd }).maxConcurrent;
+    let queueOp: WorkerOperation | undefined;
+    try {
+      queueOp = reserveWorker(id, maxConcurrent);
+      if (task.isWriteRole && !queued.allowSharedWorktree) {
+        const queueRoot = task.repoRoot ?? (task.cwd ? await resolveWorktreeRoot(task.cwd) : undefined);
+        checkOperation(queueOp);
+        if (queueRoot) {
+          task.repoRoot = queueRoot;
+          claimWriteWorktree(queueOp, queueRoot, id, queued.name ?? task.name ?? id);
+        }
+      }
+      await deliverPrompt(id, queued.text, {
+        operation: queueOp,
+        monitor: maxConcurrent > 0,
+        notify: queued.notify,
+        heartbeatMs: queued.heartbeatMs,
+        name: queued.name,
+      });
+    } catch (queueErr) {
+      if (stopping || epoch !== sessionEpoch || queueOp?.closed || closingWorkers.has(id) || !tasks.has(id)) return;
+      const qMsg = queueErr instanceof Error ? queueErr.message : String(queueErr);
+      const latestTask = tasks.get(id);
+      if (latestTask) {
+        latestTask.error = `Queued follow-up failed to deliver: ${qMsg}`;
+        if (queued.notify) latestTask.unhandled = true;
+      }
+      updatePerchUi();
+      if (queued.notify) {
+        deliverAsyncNotification(id, 'failed', latestTask ?? task, `Queued follow-up failed to deliver: ${qMsg}`, undefined, false, { queuedNotDelivered: 1, reason: qMsg });
+      }
+    } finally {
+      if (queueOp) {
+        workerOperations.delete(queueOp);
+        queueOp.finish();
+      }
+    }
+  }
+
   function startWatcher(id: string, heartbeatMs: number, notify = true) {
     cancelWatcher(id);
     const controller = new AbortController();
@@ -1611,21 +1762,42 @@ export default function (pi: ExtensionAPI) {
         if (closingWorkers.has(id)) return;
         uncertainWorkers.delete(id);
         const existing = tasks.get(id);
+        const pendingQueued = existing?.queuedMessage;
+        if (existing && pendingQueued) existing.queuedMessage = undefined;
+        if (status !== 'completed' && pendingQueued) {
+          queueFailure = {
+            queuedNotDelivered: (queueFailure?.queuedNotDelivered ?? 0) + 1,
+            reason: queueFailure?.reason ?? `worker ${status}`,
+          };
+          errorText = `${errorText ? `${errorText}; ` : ''}1 queued follow-up(s) cleared and not delivered because worker ${status}`;
+        }
+        const queuedFailureNeedsNotify = status !== 'completed' && pendingQueued?.notify === true;
+        const shouldNotify = notify || queuedFailureNeedsNotify;
         const alreadyObserved = existing?.finishSeq !== expectedFinishSeq && existing?.state !== 'running';
         const task = alreadyObserved ? existing! : ensureTask(id, {
           state: status,
-          unhandled: notify,
+          unhandled: shouldNotify,
           finishSeq: ++finishCounter,
           finishedAt: Date.now(),
           acknowledgedAt: undefined,
           error: errorText,
         });
-        if (alreadyObserved && notify && task.acknowledgedAt === undefined) task.unhandled = true;
+        if (alreadyObserved && shouldNotify && task.acknowledgedAt === undefined) task.unhandled = true;
         if (data.history?.length) task.lastHistory = data.history;
         if (replyText) task.lastReplyText = replyText;
         const receiptRecorded = notify && recordTerminal(id, task, expectedTurnSeq, status, errorText, { ...data, reply: replyText });
         updatePerchUi();
-        if (notify && !alreadyObserved) deliverAsyncNotification(id, status, task, errorText, replyText, receiptRecorded, queueFailure);
+        if (status === 'completed' && pendingQueued && !stopping && epoch === sessionEpoch && !closingWorkers.has(id)) {
+          void deliverQueuedFollowUp(id, task, pendingQueued, epoch);
+        } else if ((shouldNotify && !alreadyObserved) || queuedFailureNeedsNotify) {
+          if (alreadyObserved && queuedFailureNeedsNotify) {
+            task.error = errorText;
+            task.unhandled = true;
+            task.finishSeq = ++finishCounter;
+            updatePerchUi();
+          }
+          deliverAsyncNotification(id, status, task, errorText, replyText, receiptRecorded, queueFailure);
+        }
       } catch (error) {
         if (watchers.get(id)?.generation === generation) {
           if (entry.timer) clearInterval(entry.timer);
@@ -1634,10 +1806,17 @@ export default function (pi: ExtensionAPI) {
         if (stopping || controller.signal.aborted || epoch !== sessionEpoch) return;
         if ((tasks.get(id)?.turnSeq ?? 0) !== expectedTurnSeq) return;
         if (closingWorkers.has(id) || tasks.get(id)?.state !== 'running') return;
-        const message = error instanceof Error ? error.message : String(error);
+        const rawMessage = error instanceof Error ? error.message : String(error);
+        const queuedForNotify = tasks.get(id)?.queuedMessage;
+        const queuedDropped = queuedForNotify ? 1 : 0;
+        if (queuedForNotify) tasks.get(id)!.queuedMessage = undefined;
+        const message = queuedDropped
+          ? `${rawMessage}; ${queuedDropped} queued follow-up(s) cleared and not delivered`
+          : rawMessage;
+        const shouldNotifyCatch = notify || queuedForNotify?.notify === true;
         const task = ensureTask(id, {
           state: 'running',
-          unhandled: notify,
+          unhandled: shouldNotifyCatch,
           finishSeq: ++finishCounter,
           error: message,
         });
@@ -1648,7 +1827,17 @@ export default function (pi: ExtensionAPI) {
           } catch {}
         }
         updatePerchUi();
-        if (notify) deliverAsyncNotification(id, 'failed', task, message, undefined, receiptRecorded);
+        if (shouldNotifyCatch) {
+          deliverAsyncNotification(
+            id,
+            'failed',
+            task,
+            message,
+            undefined,
+            receiptRecorded,
+            queuedDropped > 0 ? { queuedNotDelivered: queuedDropped, reason: rawMessage } : undefined,
+          );
+        }
       } finally {
         if (entry.timer) clearInterval(entry.timer);
         if (watchers.get(id)?.generation === generation) watchers.delete(id);
@@ -1669,6 +1858,9 @@ export default function (pi: ExtensionAPI) {
       id: task.id,
       name: task.name,
       role: task.role,
+      ...(task.allowNestedTask ? { allowNestedTask: true } : {}),
+      ...(task.repoRoot ? { repoRoot: task.repoRoot } : {}),
+      ...(typeof task.isWriteRole === 'boolean' ? { isWriteRole: task.isWriteRole } : {}),
       pendingRolePrompt: task.pendingRolePrompt ? { ...task.pendingRolePrompt, boardContext: undefined } : undefined,
       ...(task.pendingAgyHint ? { pendingAgyHint: true } : {}),
       provider: inferredProvider,
@@ -1782,6 +1974,9 @@ export default function (pi: ExtensionAPI) {
       id: string;
       name?: string;
       role?: string;
+      allowNestedTask?: boolean;
+      repoRoot?: string;
+      isWriteRole?: boolean;
       pendingRolePrompt?: TrackedTask['pendingRolePrompt'];
       pendingAgyHint?: boolean;
       provider?: string;
@@ -1910,7 +2105,13 @@ export default function (pi: ExtensionAPI) {
         if (nativeResumeModel) nativeArgs.push('--model', nativeResumeModel);
         const launchId = provider === 'omp' ? randomBytes(16).toString('hex') : undefined;
         const childEnv = provider === 'omp'
-          ? { ...process.env, PERCH_MANAGED_WORKER: '1', PERCH_LAUNCH_ID: launchId! }
+          ? {
+              ...process.env,
+              PERCH_MANAGED_WORKER: '1',
+              PERCH_LAUNCH_ID: launchId!,
+              PERCH_WORKER_ROLE: ref.role ?? 'worker',
+              PERCH_ALLOW_NESTED_TASK: ref.allowNestedTask ? '1' : '0',
+            }
           : process.env;
         checkOperation(options.operation);
         const startedResult = await runPerchCli(nativeArgs, { signal: options.signal, timeoutMs: 45000, env: childEnv });
@@ -1975,6 +2176,9 @@ export default function (pi: ExtensionAPI) {
         ensureTask(discoveredId, {
           ...(effectiveName ? { name: effectiveName } : {}),
           ...(ref.role ? { role: ref.role } : {}),
+          ...(ref.allowNestedTask ? { allowNestedTask: true } : {}),
+          ...(ref.repoRoot ? { repoRoot: ref.repoRoot } : {}),
+          ...(typeof ref.isWriteRole === 'boolean' ? { isWriteRole: ref.isWriteRole } : {}),
           ...(provider !== 'agy' && ref.pendingRolePrompt ? { pendingRolePrompt: ref.pendingRolePrompt } : {}),
           provider,
           mode: 'native',
@@ -2064,6 +2268,9 @@ export default function (pi: ExtensionAPI) {
     if (!tasks.has(targetId)) ensureTask(targetId, {
       ...(effectiveName ? { name: effectiveName } : {}),
       ...(ref.role ? { role: ref.role } : {}),
+      ...(ref.allowNestedTask ? { allowNestedTask: true } : {}),
+      ...(ref.repoRoot ? { repoRoot: ref.repoRoot } : {}),
+      ...(typeof ref.isWriteRole === 'boolean' ? { isWriteRole: ref.isWriteRole } : {}),
       ...(ref.pendingRolePrompt ? { pendingRolePrompt: ref.pendingRolePrompt } : {}),
       provider: resumed?.provider ?? provider,
       mode: 'managed',
@@ -2134,12 +2341,30 @@ export default function (pi: ExtensionAPI) {
   async function closeTrackedWorker(
     id: string,
     signal?: AbortSignal,
-    options?: { force?: boolean },
-  ): Promise<{ id: string; closed: boolean; paneClosed?: boolean }> {
+    options?: { force?: boolean; boardHandoff?: string },
+  ): Promise<{ id: string; closed: boolean; paneClosed?: boolean; boardHandoff?: { item: string; role: 'execute' | 'review'; state: string; assignee: string }; queuedNotDelivered?: number; note?: string }> {
     const key = workerKey(id);
     if ([...closingWorkers].some(target => workerKey(target) === key)) throw new Error(`Worker ${id} is already closing.`);
+    if ([...pendingHandoffTargets].some(target => workerKey(target) === key)) {
+      throw new Error(`Cannot close worker ${id} while it is an active boardHandoff target.`);
+    }
     if ([...uncertainCloses].some(target => workerKey(target) === key) && !closeObservations.get(key)?.retry) {
       throw new Error(`Close outcome for ${id} is unknown; inspect new worker state before retrying.`);
+    }
+    let handoffTarget: { kind: 'director' } | { kind: 'worker'; id: string } | undefined;
+    if (options?.boardHandoff !== undefined) {
+      const rawHandoff = options.boardHandoff.trim();
+      if (!rawHandoff) throw new Error('boardHandoff must be "director" or a live worker ID/name.');
+      if (rawHandoff === 'director') {
+        handoffTarget = { kind: 'director' };
+      } else {
+        const resolvedHandoff = resolveWorkerTarget(rawHandoff);
+        if (!resolvedHandoff.task || resolvedHandoff.id === id
+          || [...closingWorkers].some(target => workerKey(target) === workerKey(resolvedHandoff.id))) {
+          throw new Error(`Invalid boardHandoff target "${options.boardHandoff}": specify "director" or another live worker ID/name.`);
+        }
+        handoffTarget = { kind: 'worker', id: resolvedHandoff.id };
+      }
     }
     const pending = [...workerOperations].filter(op => workerKey(op.id ?? '') === key || workerKey(op.originId ?? '') === key);
     if (pending.some(op => op.originId && op.originId !== id)) throw new Error('Native worker identity changed; inspect the current handle before closing.');
@@ -2149,16 +2374,31 @@ export default function (pi: ExtensionAPI) {
     const epoch = sessionEpoch;
     closingWorkers.add(id);
     let attempted = false;
+    let lockedHandoffTarget: string | undefined;
     try {
       // 缺失启动代际且无在途启动/恢复时立即拦截，既避免运行态分支误导“传 force=true”，也避免重试循环反复查询 list。
       const preTask = tasks.get(id);
       if (!pending.length && !preTask?.pane && (ownedSessions.has(id) || preTask?.mode === 'managed') && !hasManagedGeneration(id)) {
         rejectMissingGenerationClose(id, key, options?.force === true);
       }
+      // 在取消 watcher 或改动任务前完成只读交接预检，预检失败时保持原 watcher 与排队消息完好无损。
+      if (handoffTarget && preTask?.boardRoot) {
+        const targetAssignee = handoffTarget.kind === 'director' ? 'director' : handoffTarget.id;
+        withBoard(preTask.boardRoot, store => store.validateHandoffWorker(id, targetAssignee, name), false);
+      }
       // 先占位再查询，防止查询期间另一条关闭或发送路径越过屏障。
       if (!options?.force && !pending.length) {
         const live = await readLiveWorkerInfo(id, tasks.get(id)?.provider, signal);
         if (live?.status === 'running') throw new Error(`Worker ${id} is still running (liveStatus: running); inspect it with op=history or op=wait, or pass force=true to close it.`);
+      }
+      // 进入实际关闭前同步锁定交接目标，阻止并发 close 提前关闭目标 worker。
+      if (handoffTarget?.kind === 'worker') {
+        const targetKey = workerKey(handoffTarget.id);
+        if (!tasks.has(handoffTarget.id) || [...closingWorkers].some(target => workerKey(target) === targetKey)) {
+          throw new Error(`Invalid boardHandoff target "${options?.boardHandoff}": target worker is closing or no longer live.`);
+        }
+        pendingHandoffTargets.add(handoffTarget.id);
+        lockedHandoffTarget = handoffTarget.id;
       }
       for (const operation of pending) operation.closed = true;
       cancelWatcher(id);
@@ -2167,6 +2407,11 @@ export default function (pi: ExtensionAPI) {
       await boardBridge.drain();
       if (stopping || epoch !== sessionEpoch) throw new Error('Perch session changed during close.');
       const task = tasks.get(id);
+      // 1b. 排空在途 board 写入后复核只读预检，绝不提前提交写入。
+      if (handoffTarget && task?.boardRoot) {
+        const targetAssignee = handoffTarget.kind === 'director' ? 'director' : handoffTarget.id;
+        withBoard(task.boardRoot, store => store.validateHandoffWorker(id, targetAssignee, name), false);
+      }
       const pane = pending.find(operation => operation.pane)?.pane ?? task?.pane;
       let paneClosed: boolean | undefined;
       if (pane) {
@@ -2187,11 +2432,63 @@ export default function (pi: ExtensionAPI) {
           throw new Error(`Close outcome for ${id} is unknown; inspect the worker before retrying. ${cliErrorMessage(result, 'Close was not confirmed')}`);
         }
       }
+      // 底层关闭已确认成功，后续仅做交接提交与本地清理，不再误标 uncertainCloses。
+      attempted = false;
       if (stopping || epoch !== sessionEpoch) throw new Error('Perch session changed during close.');
-      // 2. 只有确认关闭并排空在途 board 写入后才释放账本、名额和 board 绑定，避免已 submit 的 item 被误重置。
+      // 2. 只有确认关闭并排空在途 board 写入后才提交 boardHandoff、撤销旧授权并释放账本/名额。
       await boardBridge.drain();
+      let handoffReceipt: { item: string; role: 'execute' | 'review'; state: string; assignee: string } | undefined;
+      let handoffError: Error | undefined;
+      const primaryTask = tasks.get(id);
+      if (handoffTarget && primaryTask?.boardRoot) {
+        const targetAssignee = handoffTarget.kind === 'director' ? 'director' : handoffTarget.id;
+        if (handoffTarget.kind === 'worker' && !tasks.has(handoffTarget.id)) {
+          handoffError = new Error(`Worker ${id} closed, but boardHandoff to "${handoffTarget.id}" failed because target worker is no longer live; board ownership was preserved.`);
+        } else {
+          try {
+            handoffReceipt = withBoard(
+              primaryTask.boardRoot,
+              store => store.handoffWorker(id, targetAssignee, `Worker ${id} closed with boardHandoff=${targetAssignee}.`, name),
+              false,
+            );
+          } catch (err) {
+            handoffError = new Error(`Worker ${id} closed, but boardHandoff to "${targetAssignee}" failed: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        }
+        if (handoffReceipt) {
+          boardBridge.revokeWorker(id);
+          if (handoffTarget.kind === 'worker') {
+            const destTask = tasks.get(handoffTarget.id);
+            const refreshedGuide = await refreshBoardAccessForWorker(
+              primaryTask.boardRoot,
+              handoffTarget.id,
+              handoffReceipt.item,
+              handoffReceipt.role,
+              true,
+            );
+            if (destTask) {
+              destTask.boardItem = handoffReceipt.item;
+              destTask.boardRoot = primaryTask.boardRoot;
+              if (refreshedGuide) {
+                if (destTask.pendingRolePrompt) {
+                  destTask.pendingRolePrompt.boardContext = refreshedGuide;
+                  destTask.pendingRolePrompt.boardRole = handoffReceipt.role;
+                } else {
+                  destTask.pendingBoardGuide = refreshedGuide;
+                }
+              }
+            }
+          }
+          primaryTask.boardItem = undefined;
+        }
+      }
+      let droppedQueued = 0;
       for (const target of new Set([id, ...pending.flatMap(op => op.id ? [op.id] : [])])) {
         const closedTask = tasks.get(target);
+        if (closedTask?.queuedMessage) {
+          droppedQueued += 1;
+          closedTask.queuedMessage = undefined;
+        }
         cancelWatcher(target);
         ownedSessions.delete(target);
         pendingEvents.delete(target);
@@ -2206,7 +2503,8 @@ export default function (pi: ExtensionAPI) {
         missingGenerationCloseAttempts.delete(workerKey(target));
         removePaneFromStack(target);
         if (closedTask) retireTask(closedTask);
-        if (closedTask?.boardRoot) {
+        // 交接失败时严禁静默退化为普通 releaseWorker，保留原看板归属并显式抛错。
+        if (closedTask?.boardRoot && !handoffError) {
           try { withBoard(closedTask.boardRoot, store => store.releaseWorker(target, 'Perch worker closed.', name), false); } catch {}
         }
         // 未识别任务无法恢复原生身份；显式关闭后同时撤销其临时授权。
@@ -2219,7 +2517,14 @@ export default function (pi: ExtensionAPI) {
         notificationTimer = undefined;
       }
       updatePerchUi();
-      return { id, closed: true, ...(paneClosed !== undefined ? { paneClosed } : {}) };
+      if (handoffError) throw handoffError;
+      return {
+        id,
+        closed: true,
+        ...(paneClosed !== undefined ? { paneClosed } : {}),
+        ...(handoffReceipt ? { boardHandoff: handoffReceipt } : {}),
+        ...(droppedQueued > 0 ? { queuedNotDelivered: droppedQueued, note: `${droppedQueued} queued follow-up(s) cleared and not delivered because the worker was closed.` } : {}),
+      };
     } catch (error) {
       if (attempted) {
         uncertainCloses.add(id);
@@ -2227,6 +2532,7 @@ export default function (pi: ExtensionAPI) {
       }
       throw error;
     } finally {
+      if (lockedHandoffTarget) pendingHandoffTargets.delete(lockedHandoffTarget);
       closingWorkers.delete(id);
     }
   }
@@ -2335,7 +2641,15 @@ export default function (pi: ExtensionAPI) {
       if (!id || !sent || sent.code !== 0) {
         const args = ['start', role.provider, '--cwd', ctx.cwd, '--json'];
         if (role.model) args.push('--model', role.model);
-        const started = await runPerchCli(args, { signal: controller.signal, timeoutMs: 45000, env: { ...process.env, PERCH_RETURN_IDENTITY: '1' } });
+        const started = await runPerchCli(args, {
+          signal: controller.signal,
+          timeoutMs: 45000,
+          env: {
+            ...process.env,
+            PERCH_RETURN_IDENTITY: '1',
+            ...(role.provider === 'omp' ? { PERCH_WORKER_ROLE: role.name, PERCH_ALLOW_NESTED_TASK: '0' } : {}),
+          },
+        });
         if (started.code !== 0) throw new Error(cliErrorMessage(started, 'review session start failed'));
         const parsed = parseJson(started.stdout) as { id?: string; _identity?: { id?: string; generation?: string } } | undefined;
         if (!parsed?.id) throw new Error('review session start did not return an ID');
@@ -2697,6 +3011,11 @@ export default function (pi: ExtensionAPI) {
         'skills?': 'string[] | null',
         'text?': 'string | null',
         'steer?': 'boolean | null',
+        'queue?': 'boolean | null',
+        'allowNestedTask?': 'boolean | null',
+        'allowSharedWorktree?': 'boolean | null',
+        'reason?': 'string | null',
+        'boardHandoff?': 'string | null',
         'item?': 'string | null',
         'boardRole?': "'execute' | 'review' | null",
         'boardAutoCreate?': 'boolean | null',
@@ -2714,6 +3033,38 @@ export default function (pi: ExtensionAPI) {
           throw new Error('steer is only supported for perch send');
         }
         if (params.steer !== undefined && typeof params.steer !== 'boolean') throw new Error('steer must be a boolean');
+        if (params.op !== 'send' && params.queue !== undefined) {
+          throw new Error('queue is only supported for perch send');
+        }
+        if (params.queue !== undefined && typeof params.queue !== 'boolean') throw new Error('queue must be a boolean');
+        if (params.steer === true && params.queue === true) {
+          throw new Error('steer=true and queue=true are mutually exclusive; choose one.');
+        }
+        if (params.op !== 'start' && params.allowNestedTask !== undefined) {
+          throw new Error('allowNestedTask is only supported for perch start');
+        }
+        if (params.allowNestedTask !== undefined && typeof params.allowNestedTask !== 'boolean') {
+          throw new Error('allowNestedTask must be a boolean');
+        }
+        if (!['start', 'send', 'resume'].includes(params.op) && params.allowSharedWorktree !== undefined) {
+          throw new Error('allowSharedWorktree is only supported for perch start, send, or resume');
+        }
+        if (params.allowSharedWorktree !== undefined && typeof params.allowSharedWorktree !== 'boolean') {
+          throw new Error('allowSharedWorktree must be a boolean');
+        }
+        if (params.reason !== undefined) {
+          if (typeof params.reason !== 'string') throw new Error('reason must be a string');
+          if (params.allowSharedWorktree !== true) throw new Error('reason is only supported alongside allowSharedWorktree=true');
+        }
+        const sharedWorktreeMeta = params.allowSharedWorktree === true
+          ? { allowSharedWorktree: true, ...(params.reason?.trim() ? { sharedWorktreeReason: params.reason.trim() } : {}) }
+          : {};
+        if (params.op !== 'close' && params.boardHandoff !== undefined) {
+          throw new Error('boardHandoff is only supported for perch close');
+        }
+        if (params.boardHandoff !== undefined && (typeof params.boardHandoff !== 'string' || !params.boardHandoff.trim())) {
+          throw new Error('boardHandoff must be "director" or a live worker ID/name.');
+        }
         if (params.op !== 'close' && params.force !== undefined) {
           throw new Error('force is only supported for perch close');
         }
@@ -2901,6 +3252,11 @@ export default function (pi: ExtensionAPI) {
           const heartbeatMs = resolveHeartbeatMs(params.heartbeatSeconds, config, perchModeEnabled);
           const taskName = sanitizeName(params.name);
           const cwd = params.cwd || ctx.cwd;
+          const repoRoot = await resolveWorktreeRoot(cwd);
+          const writeRole = isWriteRole(roleCfg?.name ?? params.role, roleCfg);
+          if (writeRole && params.allowSharedWorktree !== true) {
+            claimWriteWorktree(operation, repoRoot, undefined, taskName ?? roleCfg?.name);
+          }
           const defaultNative = ctx.mode === 'tui' && NATIVE_DEFAULT_PROVIDERS.has(provider);
           const useNative = params.native !== undefined
             ? params.native
@@ -3063,7 +3419,13 @@ export default function (pi: ExtensionAPI) {
                 if (params.tab) nativeArgs.push('--tab', params.tab);
                 const launchId = provider === 'omp' ? randomBytes(16).toString('hex') : undefined;
                 const childEnv = provider === 'omp'
-                  ? { ...process.env, PERCH_MANAGED_WORKER: '1', PERCH_LAUNCH_ID: launchId! }
+                  ? {
+                      ...process.env,
+                      PERCH_MANAGED_WORKER: '1',
+                      PERCH_LAUNCH_ID: launchId!,
+                      PERCH_WORKER_ROLE: roleCfg?.name ?? 'worker',
+                      PERCH_ALLOW_NESTED_TASK: params.allowNestedTask === true ? '1' : '0',
+                    }
                   : process.env;
                 checkOperation(operation);
                 const startedResult = await runPerchCli(nativeArgs, { signal, timeoutMs: 45000, env: childEnv });
@@ -3110,6 +3472,9 @@ export default function (pi: ExtensionAPI) {
                 ensureTask(discoveredId, {
                   ...(taskName ? { name: taskName } : {}),
                   ...(roleCfg ? { role: roleCfg.name } : {}),
+                  ...(params.allowNestedTask === true ? { allowNestedTask: true } : {}),
+                  repoRoot,
+                  isWriteRole: writeRole,
                   ...(pendingRolePrompt ? { pendingRolePrompt } : {}),
                   ...(pendingAgyHint ? { pendingAgyHint } : {}),
                   provider,
@@ -3166,6 +3531,7 @@ export default function (pi: ExtensionAPI) {
                     ...startSkillMeta,
                     ...nativeModelMeta,
                     ...(boardItem ? { boardItem } : {}),
+                    ...sharedWorktreeMeta,
                     accepted: true,
                     notify: shouldNotify,
                   });
@@ -3188,6 +3554,7 @@ export default function (pi: ExtensionAPI) {
                     ...startSkillMeta,
                     ...nativeModelMeta,
                     ...(boardItem ? { boardItem } : {}),
+                    ...sharedWorktreeMeta,
                     ...delivered,
                   });
                 }
@@ -3201,6 +3568,7 @@ export default function (pi: ExtensionAPI) {
                   ...startSkillMeta,
                   ...nativeModelMeta,
                   ...(boardItem ? { boardItem } : {}),
+                  ...sharedWorktreeMeta,
                 });
               }
             }
@@ -3214,7 +3582,17 @@ export default function (pi: ExtensionAPI) {
             }
             if (params.workspace) args.push('--workspace', params.workspace);
             if (params.tab) args.push('--tab', params.tab);
-            const startedResult = await runPerchCli(args, { signal, timeoutMs: 45000, env: { ...process.env, PERCH_RETURN_IDENTITY: '1' } });
+            const managedStartEnv: NodeJS.ProcessEnv = {
+              ...process.env,
+              PERCH_RETURN_IDENTITY: '1',
+              ...(provider === 'omp'
+                ? {
+                    PERCH_WORKER_ROLE: roleCfg?.name ?? 'worker',
+                    PERCH_ALLOW_NESTED_TASK: params.allowNestedTask === true ? '1' : '0',
+                  }
+                : {}),
+            };
+            const startedResult = await runPerchCli(args, { signal, timeoutMs: 45000, env: managedStartEnv });
             if (startedResult.code !== 0) throw new Error(cliErrorMessage(startedResult, 'perch start failed'));
             const started = parseJson(startedResult.stdout) as { id?: string; provider?: string; pane?: unknown; thinkingLevel?: string; _identity?: { id?: string; generation?: string } };
             if (!started?.id) throw new Error('perch start did not return a session ID');
@@ -3249,6 +3627,9 @@ export default function (pi: ExtensionAPI) {
             ensureTask(started.id, {
               ...(taskName ? { name: taskName } : {}),
               ...(roleCfg ? { role: roleCfg.name } : {}),
+              ...(params.allowNestedTask === true ? { allowNestedTask: true } : {}),
+              repoRoot,
+              isWriteRole: writeRole,
               ...(pendingRolePrompt ? { pendingRolePrompt } : {}),
               ...(pendingAgyHint ? { pendingAgyHint } : {}),
               provider,
@@ -3282,6 +3663,7 @@ export default function (pi: ExtensionAPI) {
                 ...startSkillMeta,
                 ...managedModelMeta,
                 ...(boundItem ? { boardItem: boundItem } : {}),
+                ...sharedWorktreeMeta,
                 ...delivered,
               });
             }
@@ -3292,6 +3674,7 @@ export default function (pi: ExtensionAPI) {
               ...startSkillMeta,
               ...managedModelMeta,
               ...(boundItem ? { boardItem: boundItem } : {}),
+              ...sharedWorktreeMeta,
             });
           } catch (error) {
             failBoardReservation(error instanceof Error ? error.message : String(error));
@@ -3336,8 +3719,54 @@ export default function (pi: ExtensionAPI) {
             steer: params.steer,
             ...(rebindRequest ? { rebindRequest } : {}),
           };
+          const reactivatingIdleWriter = (resolved.retired && !resolved.task)
+            || (resolved.task !== undefined && resolved.task.state !== 'running');
+          if (reactivatingIdleWriter && params.allowSharedWorktree !== true) {
+            const sendRole = resolved.task?.role ?? resolved.retired?.role;
+            const sendRoleCfg = sendRole ? config.roles[sendRole] : undefined;
+            const sendIsWrite = resolved.task?.isWriteRole ?? resolved.retired?.isWriteRole ?? isWriteRole(sendRole, sendRoleCfg);
+            if (sendIsWrite) {
+              const sendCwd = resolved.task?.cwd ?? resolved.retired?.cwd ?? ctx.cwd;
+              const sendRoot = resolved.task?.repoRoot ?? resolved.retired?.repoRoot ?? await resolveWorktreeRoot(sendCwd);
+              if (resolved.task) {
+                resolved.task.repoRoot = sendRoot;
+                resolved.task.isWriteRole = true;
+              }
+              claimWriteWorktree(operation, sendRoot, targetId, sendOpts.name ?? targetId);
+            }
+          }
+          if (params.queue === true && resolved.task?.state === 'running') {
+            // 运行中排队前先拒绝看板改绑与满队列，避免失败路径提前污染看板状态。
+            if (rebindRequest) {
+              throw new Error('Cannot combine queue=true with board item/boardRole rebinding while the worker is still running. Wait for the current turn to complete before rebinding a board item.');
+            }
+            if (resolved.task.queuedMessage) {
+              throw new Error(`QUEUE_FULL: worker ${taskLabel(targetId, resolved.task)} already has 1 queued follow-up message (turn #${resolved.task.turnSeq}). Wait for it to finish or pass steer=true.`);
+            }
+            resolved.task.queuedMessage = {
+              text: rawMessage,
+              notify: params.notify !== false,
+              heartbeatMs,
+              name: sendOpts.name,
+              ...(params.allowSharedWorktree === true ? { allowSharedWorktree: true } : {}),
+            };
+            if (!watchers.has(targetId)) {
+              startWatcher(targetId, heartbeatMs, false);
+            }
+            updatePerchUi(ctx);
+            return emit({
+              id: targetId,
+              ...(sendOpts.name ? { name: sendOpts.name } : {}),
+              accepted: true,
+              queued: true,
+              queueLength: 1,
+              turnSeq: resolved.task.turnSeq,
+              notify: params.notify !== false,
+              ...sharedWorktreeMeta,
+            });
+          }
           if (resolved.retired && !resolved.task) {
-            return emit(await reviveWorkerAndDeliver(resolved.retired, rawMessage, ctx, config, sendOpts));
+            return emit({ ...(await reviveWorkerAndDeliver(resolved.retired, rawMessage, ctx, config, sendOpts)), ...sharedWorktreeMeta });
           }
           // 热复用已有 live worker 时支持直接改绑新 board item，或同步外部 board op=assign 后的最新绑定并刷新 token。
           let message = rawMessage;
@@ -3389,6 +3818,7 @@ export default function (pi: ExtensionAPI) {
               id: targetId,
               ...(sendOpts.name ? { name: sendOpts.name } : {}),
               ...(reboundBoardItem ? { boardItem: reboundBoardItem } : {}),
+              ...sharedWorktreeMeta,
               ...delivered,
             });
           } catch (error) {
@@ -3400,7 +3830,7 @@ export default function (pi: ExtensionAPI) {
               mode: (targetId.startsWith('agy:native-') ? 'native' : 'managed') as 'native' | 'managed',
             };
             if (error instanceof Error && 'deliveryRejected' in error && error.deliveryRejected === true && CLOSED_SESSION_RE.test(errMsg) && isResumableWorker(fallbackRef)) {
-              return emit(await reviveWorkerAndDeliver(fallbackRef, rawMessage, ctx, config, sendOpts));
+              return emit({ ...(await reviveWorkerAndDeliver(fallbackRef, rawMessage, ctx, config, sendOpts)), ...sharedWorktreeMeta });
             }
             throw error;
           }
@@ -3414,6 +3844,10 @@ export default function (pi: ExtensionAPI) {
           const prevWaitPolls = waitPollKey ? (turnPollCounts.get(waitPollKey) ?? 0) : 0;
           // 原生 AGY 尚未拿到 hook（launchTokenOnly）时不退化为 30s 同步阻塞；其他运行中 worker 同轮第 2 次起切有界阻塞退避。
           const isAgyMonitorInitializing = observedTask?.provider === 'agy' && observedTask?.mode === 'native' && observedTask?.launchTokenOnly === true;
+          if (!isAgyMonitorInitializing) {
+            const waitCooldownError = checkNonBlockingWaitCooldown(observedTask, { watcherAttached: watchers.get(targetId)?.notify === true });
+            if (waitCooldownError) throw new Error(waitCooldownError);
+          }
           const repeatRunningPoll = perchModeEnabled && prevWaitPolls >= 1 && observedTask?.state === 'running' && !isAgyMonitorInitializing;
           const forceNonBlocking = perchModeEnabled && !repeatRunningPoll && (params.timeout === undefined || params.timeout > 0);
           const effectiveTimeout = forceNonBlocking
@@ -3440,6 +3874,10 @@ export default function (pi: ExtensionAPI) {
                 startWatcher(targetId, resolveHeartbeatMs(params.heartbeatSeconds, config, perchModeEnabled), true);
               }
               const hasWatcher = watchers.get(targetId)?.notify === true;
+              if (observedTask && hasWatcher && !isMonitorNotReady) {
+                observedTask.lastNonBlockingWaitAt = Date.now();
+                observedTask.lastNonBlockingWaitTurnSeq = observedTask.turnSeq;
+              }
               const details = {
                 id: targetId,
                 ...(resolved.task?.name ? { name: resolved.task.name } : {}),
@@ -3457,6 +3895,10 @@ export default function (pi: ExtensionAPI) {
               };
               const version = workerReadVersion(targetId);
               return version ? emitRead(['wait', epoch, ctx.sessionManager.getSessionId(), targetId, effectiveTimeout ?? null], details, [version, details], params.full === true, `Worker ${targetId}: running.`) : emit(details);
+            }
+            if (!forceNonBlocking && perchModeEnabled && effectiveTimeout === 0 && parsed.status === 'timeout' && parsed.reason !== 'monitor_not_ready' && observedTask && watchers.get(targetId)?.notify === true) {
+              observedTask.lastNonBlockingWaitAt = Date.now();
+              observedTask.lastNonBlockingWaitTurnSeq = observedTask.turnSeq;
             }
             const task = tasks.get(targetId);
             if (!stopping && epoch === sessionEpoch && task && task === observedTask && task.turnSeq === observedTurn
@@ -3559,6 +4001,14 @@ export default function (pi: ExtensionAPI) {
         }
         if (params.op === 'resume') {
           const ref = resolved.retired ?? resolved.task;
+          const resumeRole = ref?.role;
+          const resumeRoleCfg = resumeRole ? config.roles[resumeRole] : undefined;
+          const resumeIsWrite = ref?.isWriteRole ?? isWriteRole(resumeRole, resumeRoleCfg);
+          const resumeCwd = ref?.cwd ?? ctx.cwd;
+          const resumeRoot = ref?.repoRoot ?? (resumeIsWrite ? await resolveWorktreeRoot(resumeCwd) : undefined);
+          if (resumeIsWrite && resumeRoot && params.allowSharedWorktree !== true) {
+            claimWriteWorktree(operation, resumeRoot, targetId, sanitizeName(params.name) ?? ref?.name ?? targetId);
+          }
           if (ref?.mode === 'native') {
             if (!ref.resumeId && ref.launchTokenOnly === true) {
               throw new Error(`Cannot auto-resume native ${ref.provider ?? 'worker'} session ${targetId}: only a temporary launch token was recorded (real conversation ID is unavailable). Start a fresh worker with perch op=start and full handoff.`);
@@ -3566,13 +4016,16 @@ export default function (pi: ExtensionAPI) {
             const msg = params.text ?? params.prompt;
             if (msg && msg.trim()) {
               const heartbeatMs = resolveHeartbeatMs(params.heartbeatSeconds, config, perchModeEnabled);
-              return emit(await reviveWorkerAndDeliver(ref, msg, ctx, config, {
-                operation, monitor: maxConcurrent > 0,
-                signal,
-                notify: params.notify !== false,
-                heartbeatMs,
-                name: sanitizeName(params.name) ?? ref.name,
-              }));
+              return emit({
+                ...(await reviveWorkerAndDeliver(ref, msg, ctx, config, {
+                  operation, monitor: maxConcurrent > 0,
+                  signal,
+                  notify: params.notify !== false,
+                  heartbeatMs,
+                  name: sanitizeName(params.name) ?? ref.name,
+                })),
+                ...sharedWorktreeMeta,
+              });
             }
             throw new Error(`To resume native ${ref.provider ?? 'worker'} session ${targetId}, call perch op=send id="${ref.name ?? targetId}" with your next message — it will automatically reopen and resume the conversation.`);
           }
@@ -3590,6 +4043,9 @@ export default function (pi: ExtensionAPI) {
             if (!tasks.has(resumed.id)) ensureTask(resumed.id, {
               ...(ref?.name ? { name: ref.name } : {}),
               ...(ref?.role ? { role: ref.role } : {}),
+              ...(ref?.allowNestedTask ? { allowNestedTask: true } : {}),
+              ...(resumeRoot ? { repoRoot: resumeRoot } : {}),
+              isWriteRole: resumeIsWrite,
               ...(ref?.pendingRolePrompt ? { pendingRolePrompt: ref.pendingRolePrompt } : {}),
               provider: resumed.provider ?? resumed.id.split(':', 1)[0],
               mode: 'managed',
@@ -3613,12 +4069,15 @@ export default function (pi: ExtensionAPI) {
               heartbeatMs: resolveHeartbeatMs(params.heartbeatSeconds, config, perchModeEnabled),
               name: sanitizeName(params.name) ?? ref?.name,
             });
-            return emit({ ...resumed, ...delivered });
+            return emit({ ...resumed, ...sharedWorktreeMeta, ...delivered });
           }
-          return emit(resumed);
+          return emit({ ...resumed, ...sharedWorktreeMeta });
         }
         if (params.op === 'close') {
-          return emit(await closeTrackedWorker(targetId, signal, { force: params.force === true }));
+          return emit(await closeTrackedWorker(targetId, signal, {
+            force: params.force === true,
+            ...(params.boardHandoff !== undefined ? { boardHandoff: params.boardHandoff } : {}),
+          }));
         }
         throw new Error(`Unsupported perch operation: ${params.op}`);
         } finally {
@@ -3952,6 +4411,7 @@ export default function (pi: ExtensionAPI) {
     }
 
     await ensureToolActiveInVibe(ctx);
+    await syncManagedWorkerTools();
     if (isManagedWorker) return;
 
     if (typeof ev.prompt === 'string' && ev.reason !== 'revive' && !/^\s*\[Perch /.test(ev.prompt)) {
@@ -4023,8 +4483,23 @@ export default function (pi: ExtensionAPI) {
     };
   });
 
+  pi.on('tool_call', (event, ctx) => {
+    const ev = event as { toolName?: string; input?: Record<string, unknown> } | undefined;
+    if (ev?.toolName === 'task' && isNestedTaskDisabled(process.env)) {
+      return { block: true, reason: NESTED_TASK_BLOCK_REASON };
+    }
+    if (ev?.toolName === 'edit' || ev?.toolName === 'write') {
+      const targetPaths = extractToolTargetPaths(ev.toolName, ev.input);
+      if (targetPaths.some(targetPath => isInstalledSkillPath(targetPath, undefined, ctx?.cwd))) {
+        return { block: true, reason: INSTALLED_SKILL_WRITE_BLOCK_REASON };
+      }
+    }
+    return undefined;
+  });
+
   pi.on('session_start', async (_event, ctx) => {
     await ensureToolActiveInVibe(ctx);
+    await syncManagedWorkerTools();
 
     if (isSubAgent(ctx)) {
       const anyCtx = ctx as unknown as { setInterval?: (fn: () => void, ms: number) => void };
@@ -4320,6 +4795,7 @@ export default function (pi: ExtensionAPI) {
     for (const root of ownedBoardRoots) recoverBoard(root, 'Director session shut down.', 'all', ctx, preserveWorkers);
     ownedBoardRoots.clear();
     ownedSessions.clear();
+    pendingHandoffTargets.clear();
     roleReviewers.clear();
     reviewsInFlight.clear();
     lastReviewedHash.clear();
