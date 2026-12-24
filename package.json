@@ -1,7 +1,7 @@
 {
   "name": "perch",
-  "version": "0.5.6",
-  "perchReleaseChannel": "stable",
+  "version": "0.5.7",
+  "perchReleaseChannel": "beta",
   "private": true,
   "description": "Inspect and message live local coding-agent sessions",
   "license": "MIT",
