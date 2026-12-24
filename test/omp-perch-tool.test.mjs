@@ -1364,6 +1364,7 @@ test('OMP extension registers perch tool, tracks ledger with name/owned, pushes 
     PERCH_FIXTURE_RELEASE: process.env.PERCH_FIXTURE_RELEASE,
     PERCH_HEARTBEAT_MS: process.env.PERCH_HEARTBEAT_MS,
     PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR,
+    PERCH_CONFIG_DIR: process.env.PERCH_CONFIG_DIR,
   };
   await writeFile(bin, fakePerchScript);
   await chmod(bin, 0o700);
@@ -1372,6 +1373,7 @@ test('OMP extension registers perch tool, tracks ledger with name/owned, pushes 
   process.env.PERCH_FIXTURE_RELEASE = releasePath;
   process.env.PERCH_HEARTBEAT_MS = '0';
   process.env.PI_CODING_AGENT_DIR = join(dir, 'agent');
+  process.env.PERCH_CONFIG_DIR = join(dir, 'config');
 
   const h = createHarness(dir);
   await h.handlers.get('session_start')({}, h.ctx);
@@ -1446,6 +1448,7 @@ test('OMP extension registers perch tool, tracks ledger with name/owned, pushes 
     const closed = calls.find(c => c.args[0] === 'close' && c.args[1] === started.details.id);
     assert.deepEqual(closed?.guard, { id: started.details.id, generation: `start:${started.details.id}` });
   } finally {
+    await h.handlers.get('session_shutdown')?.({}, h.ctx).catch(() => {});
     for (const [key, value] of Object.entries(previous)) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
@@ -1462,12 +1465,14 @@ test('OMP perch extension refreshes the status bar without waking the director',
     PERCH_BIN: process.env.PERCH_BIN,
     PERCH_FIXTURE_RELEASE: process.env.PERCH_FIXTURE_RELEASE,
     PERCH_HEARTBEAT_MS: process.env.PERCH_HEARTBEAT_MS,
+    PERCH_CONFIG_DIR: process.env.PERCH_CONFIG_DIR,
   };
   await writeFile(bin, fakePerchScript);
   await chmod(bin, 0o700);
   process.env.PERCH_BIN = bin;
   process.env.PERCH_FIXTURE_RELEASE = releasePath;
   process.env.PERCH_HEARTBEAT_MS = '80';
+  process.env.PERCH_CONFIG_DIR = join(dir, 'config');
 
   const h = createHarness(dir);
   await h.handlers.get('session_start')({}, h.ctx);
@@ -1489,6 +1494,7 @@ test('OMP perch extension refreshes the status bar without waking the director',
     await until(() => h.sentMessages.some(m => m.message.customType === 'perch-worker-event'));
     await h.handlers.get('session_shutdown')({}, h.ctx);
   } finally {
+    await h.handlers.get('session_shutdown')?.({}, h.ctx).catch(() => {});
     for (const [key, value] of Object.entries(previous)) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
@@ -1505,12 +1511,14 @@ test('OMP perch extension cancels pending async watchers across session switch',
     PERCH_BIN: process.env.PERCH_BIN,
     PERCH_FIXTURE_RELEASE: process.env.PERCH_FIXTURE_RELEASE,
     PERCH_HEARTBEAT_MS: process.env.PERCH_HEARTBEAT_MS,
+    PERCH_CONFIG_DIR: process.env.PERCH_CONFIG_DIR,
   };
   await writeFile(bin, fakePerchScript);
   await chmod(bin, 0o700);
   process.env.PERCH_BIN = bin;
   process.env.PERCH_FIXTURE_RELEASE = releasePath;
   process.env.PERCH_HEARTBEAT_MS = '0';
+  process.env.PERCH_CONFIG_DIR = join(dir, 'config');
 
   const h = createHarness(dir);
   try {
@@ -1522,6 +1530,7 @@ test('OMP perch extension cancels pending async watchers across session switch',
     assert.equal(h.sentMessages.length, 0, 'cancelled watcher must not push into switched session');
     await h.handlers.get('session_shutdown')({}, h.ctx);
   } finally {
+    await h.handlers.get('session_shutdown')?.({}, h.ctx).catch(() => {});
     for (const [key, value] of Object.entries(previous)) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
@@ -1613,6 +1622,7 @@ process.stdin.on('end', () => {
     PERCH_HEARTBEAT_MS: process.env.PERCH_HEARTBEAT_MS,
     PERCH_NATIVE_DISCOVER_MS: process.env.PERCH_NATIVE_DISCOVER_MS,
     PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR,
+    PERCH_CONFIG_DIR: process.env.PERCH_CONFIG_DIR,
     PATH: process.env.PATH,
   };
   await writeFile(bin, nativeScript);
@@ -1627,6 +1637,7 @@ process.stdin.on('end', () => {
   process.env.PERCH_HEARTBEAT_MS = '0';
   process.env.PERCH_NATIVE_DISCOVER_MS = '3000';
   process.env.PI_CODING_AGENT_DIR = join(dir, 'agent');
+  process.env.PERCH_CONFIG_DIR = join(dir, 'config');
 
   const h = createHarness(dir);
   h.ctx.mode = 'tui';
@@ -1664,6 +1675,7 @@ process.stdin.on('end', () => {
     assert.ok(!calls.some(c => c.args[0] === 'send'), 'AGY native launch must not send duplicate prompt');
     assert.ok(!calls.some(c => c.args[0] === 'close'), 'native sessions must not be closed via perch close on shutdown');
   } finally {
+    await h.handlers.get('session_shutdown')?.({}, h.ctx).catch(() => {});
     for (const [key, value] of Object.entries(previous)) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
@@ -1712,12 +1724,14 @@ process.stdin.on('end', () => {
     PERCH_BIN: process.env.PERCH_BIN,
     PERCH_FIXTURE_RELEASE: process.env.PERCH_FIXTURE_RELEASE,
     PERCH_HEARTBEAT_MS: process.env.PERCH_HEARTBEAT_MS,
+    PERCH_CONFIG_DIR: process.env.PERCH_CONFIG_DIR,
   };
   await writeFile(bin, unknownScript);
   await chmod(bin, 0o700);
   process.env.PERCH_BIN = bin;
   process.env.PERCH_FIXTURE_RELEASE = releasePath;
   process.env.PERCH_HEARTBEAT_MS = '0';
+  process.env.PERCH_CONFIG_DIR = join(dir, 'config');
 
   const h = createHarness(dir);
   await h.handlers.get('session_start')({}, h.ctx);
@@ -1737,6 +1751,7 @@ process.stdin.on('end', () => {
     assert.match(h.sentMessages[0].message.content, /Recovered slow turn completed\./);
     await h.handlers.get('session_shutdown')({}, h.ctx);
   } finally {
+    await h.handlers.get('session_shutdown')?.({}, h.ctx).catch(() => {});
     for (const [key, value] of Object.entries(previous)) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
@@ -1815,6 +1830,7 @@ process.stdin.on('end', () => {
     PERCH_NATIVE_MARKER: process.env.PERCH_NATIVE_MARKER,
     PERCH_TEST_CWD: process.env.PERCH_TEST_CWD,
     PERCH_HEARTBEAT_MS: process.env.PERCH_HEARTBEAT_MS,
+    PERCH_CONFIG_DIR: process.env.PERCH_CONFIG_DIR,
   };
   await writeFile(bin, nativeScript);
   await chmod(bin, 0o700);
@@ -1824,6 +1840,7 @@ process.stdin.on('end', () => {
   process.env.PERCH_NATIVE_MARKER = join(dir, 'started');
   process.env.PERCH_TEST_CWD = dir;
   process.env.PERCH_HEARTBEAT_MS = '0';
+  process.env.PERCH_CONFIG_DIR = join(dir, 'config');
 
   const h = createHarness(dir);
   h.ctx.mode = 'tui';
@@ -1906,12 +1923,14 @@ test('OMP perch start rejects executable for non-claude providers before reservi
   const previous = {
     PERCH_BIN: process.env.PERCH_BIN,
     PERCH_FIXTURE_LOG: process.env.PERCH_FIXTURE_LOG,
+    PERCH_CONFIG_DIR: process.env.PERCH_CONFIG_DIR,
   };
   await writeFile(bin, fakePerchScript);
   await chmod(bin, 0o700);
   await writeFile(sessionFile, '');
   process.env.PERCH_BIN = bin;
   process.env.PERCH_FIXTURE_LOG = logPath;
+  process.env.PERCH_CONFIG_DIR = join(dir, 'config');
 
   const h = createHarness(dir);
   h.ctx.sessionManager.getSessionFile = () => sessionFile;
