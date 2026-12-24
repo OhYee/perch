@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter, once } from 'node:events';
 import { spawn } from 'node:child_process';
-import { canAutoReap, confirmedChildClose, managedCloseArgs, matchingNativeSessions, observeCloseState, pendingNativeRole, waitForChildExit } from '../worker-safety.mjs';
+import { canAutoReap, confirmedChildClose, isForceHeadless, managedCloseArgs, matchingNativeSessions, observeCloseState, pendingNativeRole, waitForChildExit } from '../worker-safety.mjs';
 
 const rows = [
   { id: 'omp:a', kind: 'session', send: true, cwd: '/same', pid: 11, launchId: 'first', model: 'medium' },
@@ -133,4 +133,13 @@ test('close receipt follows synthetic child exit and times out when TERM is igno
   assert.equal(ignored.signalCode, 'SIGKILL');
   const stuck = await start('() => {}');
   assert.deepEqual(await confirmedChildClose(stuck, () => stuck.kill('SIGTERM'), 10), { error: 'Claude close outcome is unknown', deliveryUnknown: true });
+});
+
+test('isForceHeadless recognizes 1 and true case-insensitively and ignores other values', () => {
+  assert.equal(isForceHeadless({ PERCH_FORCE_HEADLESS: '1' }), true);
+  assert.equal(isForceHeadless({ PERCH_FORCE_HEADLESS: 'true' }), true);
+  assert.equal(isForceHeadless({ PERCH_FORCE_HEADLESS: ' TRUE ' }), true);
+  assert.equal(isForceHeadless({ PERCH_FORCE_HEADLESS: '0' }), false);
+  assert.equal(isForceHeadless({ PERCH_FORCE_HEADLESS: 'false' }), false);
+  assert.equal(isForceHeadless({}), false);
 });

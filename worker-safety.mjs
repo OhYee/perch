@@ -254,3 +254,9 @@ export function extractToolTargetPaths(toolName, input) {
   visit(input, 0);
   return [...out];
 }
+
+// 当 PERCH_FORCE_HEADLESS=1 或 true 时，强制禁用 native 窗格模式，走 headless/managed 隔离。
+export function isForceHeadless(env = process.env) {
+  const raw = typeof env?.PERCH_FORCE_HEADLESS === 'string' ? env.PERCH_FORCE_HEADLESS.trim().toLowerCase() : '';
+  return raw === '1' || raw === 'true';
+}

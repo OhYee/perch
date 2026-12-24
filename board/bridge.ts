@@ -56,7 +56,7 @@ function pickCommand(grant: BoardGrant, request: Record<string, unknown>): Comma
   return command;
 }
 
-export function handleBoardRequest(grants: Map<string, BoardGrant>, request: unknown): { ok: true; result: unknown } | { ok: false; error: string } {
+export function handleBoardRequest(grants: Map<string, BoardGrant>, request: unknown): { ok: true; result: unknown } | { ok: false; error: string; allowed_actions?: string[] } {
   try {
     if (!request || typeof request !== 'object') throw new Error('invalid request');
     const req = request as Record<string, unknown>;
@@ -65,7 +65,10 @@ export function handleBoardRequest(grants: Map<string, BoardGrant>, request: unk
     if (!grant.worker) throw new Error('board token is not bound to a worker yet; retry in a few seconds');
     const op = typeof req.op === 'string' ? req.op : '';
     if (!WORKER_OPS.has(op)) {
-      throw new Error(`board op "${op}" is not available to workers (allowed: ${[...WORKER_OPS].join(', ')})`);
+      const allowed = [...WORKER_OPS];
+      const err = new Error(`board op "${op}" is not available to workers (allowed_actions: [${allowed.join(', ')}])`) as Error & { allowed_actions?: string[] };
+      err.allowed_actions = allowed;
+      throw err;
     }
     if (op === 'snapshot') {
       const binding = withBoard(grant.root, store => store.bindingForWorker(grant.worker!), false);
@@ -91,7 +94,10 @@ export function handleBoardRequest(grants: Map<string, BoardGrant>, request: unk
     if (!result) throw new Error('board is unavailable');
     return { ok: true, result };
   } catch (error) {
-    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    const allowed = error && typeof error === 'object' && Array.isArray((error as { allowed_actions?: unknown }).allowed_actions)
+      ? (error as { allowed_actions: string[] }).allowed_actions
+      : undefined;
+    return { ok: false, error: error instanceof Error ? error.message : String(error), ...(allowed ? { allowed_actions: allowed } : {}) };
   }
 }
 

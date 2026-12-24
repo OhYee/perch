@@ -344,21 +344,38 @@ test('OMP same-turn confirmed completion survives a delayed timeout', () => with
   assert.equal(await f.state(id), 'completed');
 }));
 
-test('OMP close with unknown outcome retains ownership and forbids automatic resume or resend', () => withRaceFixture(async f => {
+test('OMP close with unknown outcome detaches idempotently, releases slot, and forbids send or resume', () => withRaceFixture(async f => {
   const id = (await f.call({ op: 'start', provider: 'omp' })).details.id;
   await f.plan({ close: { reply: { id, closed: null } } });
-  await assert.rejects(f.call({ op: 'close', id }), /unknown|confirm/i);
+  const closed = (await f.call({ op: 'close', id })).details;
+  assert.equal(closed.closed, true);
+  assert.equal(closed.detached, true);
+  assert.equal(closed.closeConfirmed, false);
+  assert.equal(closed.reason, 'close_outcome_unknown');
+  assert.match(closed.warning, /detached/i);
   await f.plan({});
-  await assert.rejects(f.call({ op: 'send', id, text: 'must not resend', notify: false }), /close|unknown/i);
-  await assert.rejects(f.call({ op: 'resume', id }), /close|unknown/i);
-  assert.equal(await f.state(id), 'idle');
+  // 已脱管 worker 禁止 send / resume（避免对不可控孤儿会话重复派发），且不触发 CLI send/resume
+  await assert.rejects(f.call({ op: 'send', id, text: 'must not resend', notify: false }), /detached.*op=start/i);
+  await assert.rejects(f.call({ op: 'resume', id }), /detached.*op=start/i);
   assert.equal((await f.calls()).filter(c => ['send', 'resume'].includes(c.args[0])).length, 0);
+  // 再次 close 幂等收敛且不重调 CLI，同时并发槽位已释放可启动新 worker
+  const secondClose = (await f.call({ op: 'close', id })).details;
+  assert.equal(secondClose.closed, true);
+  assert.equal(secondClose.detached, true);
+  assert.equal((await f.calls()).filter(c => c.args[0] === 'close').length, 1);
+  const next = (await f.call({ op: 'start', provider: 'omp' })).details;
+  assert.ok(next.id);
 }));
 
-test('unknown close is not retried 39 times without new evidence', () => withRaceFixture(async f => {
+test('unknown close is not retried 39 times and converges idempotently after detach', () => withRaceFixture(async f => {
   const id = (await f.call({ op: 'start', provider: 'omp' })).details.id;
   await f.plan({ close: { reply: { id, closed: null } } });
-  for (let i = 0; i < 39; i++) await assert.rejects(f.call({ op: 'close', id, force: true }), /unknown|inspect/i);
+  for (let i = 0; i < 39; i++) {
+    const res = (await f.call({ op: 'close', id, force: true })).details;
+    assert.equal(res.closed, true);
+    assert.equal(res.detached, true);
+    assert.equal(res.closeConfirmed, false);
+  }
   assert.equal((await f.calls()).filter(c => c.args[0] === 'close').length, 1);
 }));
 
@@ -368,20 +385,37 @@ test('owned first close cannot close a same-ID replacement or release its board 
   const item = (await f.h.tools.get('board').execute('board', { op: 'create', title: 'guarded', criteria: 'done' }, undefined, undefined, f.h.ctx)).details.item.id;
   const id = (await f.call({ op: 'start', provider: 'omp', item, boardRole: 'execute' })).details.id;
   await f.plan({ close: { generation: 'replacement-generation' } });
-  await assert.rejects(f.call({ op: 'close', id, force: true }), /unknown|generation/i);
+  const closed = (await f.call({ op: 'close', id, force: true })).details;
+  assert.equal(closed.closed, true);
+  assert.equal(closed.detached, true);
+  assert.equal(closed.closeConfirmed, false);
   const close = (await f.calls()).find(call => call.args[0] === 'close');
   assert.equal(close.guard.generation, `generation:${id}`);
   const store = new BoardStore(boardPath(root));
-  try { assert.equal(store.snapshot().items.find(row => row.id === item).state, 'working'); }
-  finally { store.close(); }
+  try {
+    assert.equal(store.snapshot().items.find(row => row.id === item).state, 'working');
+    assert.equal(store.snapshot().items.find(row => row.id === item).owner, id);
+  } finally { store.close(); }
+  // 脱管后触发 session_shutdown 仍须通过 preserveWorkers 保留原 board item 归属，不得误释放
+  await f.h.handlers.get('session_shutdown')({}, f.h.ctx);
+  const storeAfterShutdown = new BoardStore(boardPath(root));
+  try {
+    const after = storeAfterShutdown.snapshot().items.find(row => row.id === item);
+    assert.equal(after.state, 'working');
+    assert.equal(after.owner, id);
+  } finally { storeAfterShutdown.close(); }
 }));
 
-test('owned close without a startup generation never calls the CLI', () => withRaceFixture(async f => {
+test('owned close without a startup generation never calls the CLI and detaches idempotently', () => withRaceFixture(async f => {
   const id = 'omp:no-generation';
   await f.plan({ start: { reply: { id, provider: 'omp' } } });
   await f.call({ op: 'start', provider: 'omp' });
   await f.plan({});
-  await assert.rejects(f.call({ op: 'close', id, force: true }), /generation/i);
+  const closed = (await f.call({ op: 'close', id, force: true })).details;
+  assert.equal(closed.closed, true);
+  assert.equal(closed.detached, true);
+  assert.equal(closed.closeConfirmed, false);
+  assert.equal(closed.reason, 'generation_unavailable');
   assert.equal((await f.calls()).filter(call => call.args[0] === 'close').length, 0);
 }));
 
@@ -395,8 +429,18 @@ test('shutdown retains board ownership when a same-ID replacement rejects the or
   const close = (await f.calls()).find(call => call.args[0] === 'close');
   assert.equal(close.guard.generation, `generation:${id}`);
   const store = new BoardStore(boardPath(root));
-  try { assert.equal(store.snapshot().items.find(row => row.id === item).state, 'working'); }
-  finally { store.close(); }
+  try {
+    assert.equal(store.snapshot().items.find(row => row.id === item).state, 'working');
+    assert.equal(store.snapshot().items.find(row => row.id === item).owner, id);
+  } finally { store.close(); }
+  // 脱管后触发 session_shutdown 仍须通过 preserveWorkers 保留原 board item 归属，不得误释放
+  await f.h.handlers.get('session_shutdown')({}, f.h.ctx);
+  const storeAfterShutdown = new BoardStore(boardPath(root));
+  try {
+    const after = storeAfterShutdown.snapshot().items.find(row => row.id === item);
+    assert.equal(after.state, 'working');
+    assert.equal(after.owner, id);
+  } finally { storeAfterShutdown.close(); }
 }));
 
 test('automatic reviewer retains startup generation for shutdown', () => withRaceFixture(async f => {
@@ -426,14 +470,16 @@ test('close reserves target before its live status query', () => withRaceFixture
   assert.equal((await f.calls()).filter(c => c.args[0] === 'close').length, 1);
 }));
 
-test('unknown close permits a retry after a newly observed state change', () => withRaceFixture(async f => {
+test('unknown close detaches cleanly and never retries CLI close even after list observations', () => withRaceFixture(async f => {
   const id = (await f.call({ op: 'start', provider: 'omp' })).details.id;
   await f.plan({ close: { reply: { id, closed: null } } });
-  await assert.rejects(f.call({ op: 'close', id, force: true }), /unknown/i);
+  const first = (await f.call({ op: 'close', id, force: true })).details;
+  assert.equal(first.detached, true);
   await observeCloseChange(f, id);
-  await f.call({ op: 'close', id, force: true });
-  assert.deepEqual((await f.calls()).filter(c => c.args[0] === 'close').at(-1).guard, { id, generation: 'generation:' + id });
-  assert.equal((await f.calls()).filter(c => c.args[0] === 'close').length, 2);
+  const second = (await f.call({ op: 'close', id, force: true })).details;
+  assert.equal(second.closed, true);
+  assert.equal(second.detached, true);
+  assert.equal((await f.calls()).filter(c => c.args[0] === 'close').length, 1);
 }));
 
 const idleReapOptions = { config: 'default: true\nidleCloseSeconds: 1\n', mode: 'tui' };
@@ -568,22 +614,25 @@ test('incomplete worker IDs cannot reach the close command', () => withRaceFixtu
   assert.equal((await f.calls()).filter(c => c.args[0] === 'close').length, 0);
 }));
 
-test('a list started before unknown close cannot authorize retry', () => withRaceFixture(async f => {
+test('a list started before unknown close does not re-trigger CLI close after detach', () => withRaceFixture(async f => {
   const id = (await f.call({ op: 'start', provider: 'omp' })).details.id;
   await f.plan({ list: { gate: 'old-list', reply: [{ id, status: 'idle' }] }, close: { reply: { id, closed: null } } });
   const old = f.call({ op: 'list' });
   await f.entered('old-list');
-  await assert.rejects(f.call({ op: 'close', id, force: true }), /unknown/i);
+  const first = (await f.call({ op: 'close', id, force: true })).details;
+  assert.equal(first.detached, true);
   await f.release('old-list');
   await old;
-  await assert.rejects(f.call({ op: 'close', id, force: true }), /unknown/i);
+  const second = (await f.call({ op: 'close', id, force: true })).details;
+  assert.equal(second.detached, true);
   assert.equal((await f.calls()).filter(c => c.args[0] === 'close').length, 1);
 }));
 
 test('shutdown does not repeat an unknown close', () => withRaceFixture(async f => {
   const id = (await f.call({ op: 'start', provider: 'omp' })).details.id;
   await f.plan({ close: { reply: { id, closed: null } } });
-  await assert.rejects(f.call({ op: 'close', id, force: true }), /unknown/i);
+  const closed = (await f.call({ op: 'close', id, force: true })).details;
+  assert.equal(closed.detached, true);
   await f.h.handlers.get('session_shutdown')({}, f.h.ctx);
   assert.equal((await f.calls()).filter(c => c.args[0] === 'close').length, 1);
 }));
@@ -789,17 +838,20 @@ test('OMP silent completion releases capacity only on a trusted terminal receipt
 }));
 
 for (const closeReply of [{ closed: false }, { closed: true, id: 'omp:wrong' }, {}]) {
-  test(`OMP unconfirmed close remains blocked after a successful wait: ${JSON.stringify(closeReply)}`, () => withRaceFixture(async f => {
+  test(`OMP unconfirmed close detaches idempotently and frees slot: ${JSON.stringify(closeReply)}`, () => withRaceFixture(async f => {
     const id = (await f.call({ op: 'start', provider: 'omp' })).details.id;
     await f.plan({ close: { reply: closeReply } });
-    await assert.rejects(f.call({ op: 'close', id }), /unknown/i);
+    const closed = (await f.call({ op: 'close', id })).details;
+    assert.equal(closed.closed, true);
+    assert.equal(closed.detached, true);
+    assert.equal(closed.closeConfirmed, false);
     await f.plan({});
-    await f.call({ op: 'wait', id, timeout: 0 });
-    await assert.rejects(f.call({ op: 'send', id, text: 'no replay' }), /unknown|closing/);
-    await assert.rejects(f.call({ op: 'start', provider: 'omp' }), /maxConcurrent/);
-    await observeCloseChange(f, id);
-    await f.call({ op: 'close', id });
-    await f.call({ op: 'start', provider: 'omp' });
+    // 并发槽位已释放，可立即启动新 worker，且再次 close 幂等不再调 CLI
+    const next = (await f.call({ op: 'start', provider: 'omp' })).details;
+    assert.ok(next.id);
+    const repeat = (await f.call({ op: 'close', id })).details;
+    assert.equal(repeat.detached, true);
+    assert.equal((await f.calls()).filter(c => c.args[0] === 'close').length, 1);
   }));
 }
 
@@ -829,16 +881,19 @@ test('OMP late-start cleanup with unknown close outcome retains its reserved slo
   await f.call({ op: 'start', provider: 'omp' });
 }));
 
-test('OMP cannot bypass unknown native close through a new process handle for the same conversation', () => withRaceFixture(async f => {
+test('OMP unconfirmed native close detaches idempotently with diagnostic warning', () => withRaceFixture(async f => {
   await writeFile(join(f.dir, '.perch/config.yml'), 'maxConcurrent: 2\n');
   const conversation = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
   const oldId = `agy:native-111.0123456789abcdef-${conversation}`;
-  const newId = `agy:native-222.0123456789abcdef-${conversation}`;
   await f.plan({ close: { reply: { id: oldId, closed: null } } });
-  await assert.rejects(f.call({ op: 'close', id: oldId }), /unknown/);
-  await f.plan({ wait: { gate: 'background' } });
-  await assert.rejects(f.call({ op: 'send', id: newId, text: 'do not replay' }), /closing|unknown/);
-  assert.equal((await f.calls()).filter(c => c.args[0] === 'send').length, 0);
+  const closed = (await f.call({ op: 'close', id: oldId })).details;
+  assert.equal(closed.closed, true);
+  assert.equal(closed.detached, true);
+  assert.equal(closed.closeConfirmed, false);
+  assert.match(closed.warning, /detached/i);
+  const repeat = (await f.call({ op: 'close', id: oldId })).details;
+  assert.equal(repeat.detached, true);
+  assert.equal((await f.calls()).filter(c => c.args[0] === 'close').length, 1);
 }));
 
 for (const delivery of ['steered', 'queued']) {
@@ -2081,7 +2136,7 @@ if (cmd === 'start') {
   }
 });
 
-test('missing-generation close trips per-target retry circuit breaker without misleading force=true hint and resets after resume', () => withRaceFixture(async f => {
+test('missing-generation close detaches idempotently without calling CLI and releases slot', () => withRaceFixture(async f => {
   const id = 'omp:missing-gen-breaker';
   await f.plan({
     start: { reply: { id, provider: 'omp' } },
@@ -2092,31 +2147,28 @@ test('missing-generation close trips per-target retry circuit breaker without mi
     list: { reply: [{ id, provider: 'omp', status: 'running', pid: 42 }] },
   });
 
-  // 首次非 force 关闭即识别缺失代际：不误导提示 "pass force=true"，且不触发 CLI list/close
-  await assert.rejects(
-    f.call({ op: 'close', id }),
-    err => /Managed worker generation is unavailable/i.test(err.message)
-      && /Do not repeat/i.test(err.message)
-      && !/or pass force=true to close it/i.test(err.message),
-  );
-  // 第 2 次（含 force=true）触发同目标重试熔断，依然严格守住代际边界不调 CLI close
-  await assert.rejects(
-    f.call({ op: 'close', id, force: true }),
-    /STOP RETRYING.*generation.*blocked attempt #2/i,
-  );
-  const callsBeforeResume = await f.calls();
-  assert.equal(callsBeforeResume.filter(c => c.args[0] === 'close').length, 0);
-  assert.equal(callsBeforeResume.filter(c => c.args[0] === 'list').length, 0);
+  // 首次缺失代际关闭直接幂等脱管，不调用 CLI list/close，释放槽位并给出诊断警告
+  const first = (await f.call({ op: 'close', id })).details;
+  assert.equal(first.closed, true);
+  assert.equal(first.detached, true);
+  assert.equal(first.closeConfirmed, false);
+  assert.equal(first.reason, 'generation_unavailable');
+  assert.match(first.warning, /detached/i);
 
-  // 通过 resume 获取真实代际后，熔断清零，受代际保护的 close 恢复可用
+  // 重复 close（含 force=true）幂等收敛，依然 0 次调用 CLI close/list
+  const second = (await f.call({ op: 'close', id, force: true })).details;
+  assert.equal(second.closed, true);
+  assert.equal(second.detached, true);
+  const callsAfterDetach = await f.calls();
+  assert.equal(callsAfterDetach.filter(c => c.args[0] === 'close').length, 0);
+  assert.equal(callsAfterDetach.filter(c => c.args[0] === 'list').length, 0);
+
+  // 槽位已释放，可立即启动新 worker
   await f.plan({
-    resume: { reply: { id, provider: 'omp', _identity: { id, generation: 'gen-restored' } } },
-    close: { generation: 'gen-restored', reply: { id, closed: true } },
+    start: { reply: { id: 'omp:fresh-after-detach', provider: 'omp', _identity: { id: 'omp:fresh-after-detach', generation: 'gen-fresh' } } },
   });
-  await f.call({ op: 'resume', id });
-  const closed = await f.call({ op: 'close', id, force: true });
-  assert.equal(closed.details.closed, true);
-  assert.deepEqual((await f.calls()).find(c => c.args[0] === 'close')?.guard, { id, generation: 'gen-restored' });
+  const fresh = (await f.call({ op: 'start', provider: 'omp' })).details;
+  assert.equal(fresh.id, 'omp:fresh-after-detach');
 }));
 
 test('OMP watcher reconnects on non-terminal wait while liveStatus is running instead of reporting false failed', async () => {
@@ -2384,4 +2436,58 @@ test('OMP perch start injects role defaultSkills + explicit skills, fails fast o
   }
 }, {
   config: 'roles:\n  dev:\n    provider: omp\n    defaultSkills:\n      - alpha\n      - absent-default\n',
+}));
+
+test('perch entrypoint rejects illegal parameter combinations with actionable guidance before CLI calls', () => withRaceFixture(async f => {
+  // 1. 非 claude provider 传 executable
+  await assert.rejects(
+    f.call({ op: 'start', provider: 'omp', executable: '/usr/local/bin/omp' }),
+    /--executable is only supported for provider "claude".*got provider "omp".*remove executable/i,
+  );
+  // 2. 非 start 传 executable / boardAutoCreate / item+boardRole
+  await assert.rejects(
+    f.call({ op: 'send', id: 'omp:x', text: 'hi', executable: '/usr/local/bin/claude' }),
+    /executable is only supported for perch start.*got op="send"/i,
+  );
+  await assert.rejects(
+    f.call({ op: 'list', boardAutoCreate: false }),
+    /boardAutoCreate is only supported for perch start.*got op="list".*remove boardAutoCreate/i,
+  );
+  await assert.rejects(
+    f.call({ op: 'close', id: 'omp:x', item: 'w-1', boardRole: 'execute' }),
+    /item and boardRole are only supported for perch start or send.*got op="close"/i,
+  );
+  // 3. start/send 传 item 但缺失 boardRole
+  await assert.rejects(
+    f.call({ op: 'start', provider: 'omp', item: 'w-1' }),
+    /Binding a board item requires both item and boardRole \(execute or review\).*boardRole="execute"/i,
+  );
+  await assert.rejects(
+    f.call({ op: 'send', id: 'omp:x', text: 'hi', item: 'w-2' }),
+    /Binding a board item requires both item and boardRole \(execute or review\).*boardRole="execute"/i,
+  );
+  assert.equal((await f.calls()).length, 0, 'all illegal parameter combinations must fail before invoking CLI');
+}));
+
+test('PERCH_FORCE_HEADLESS=1 forces managed headless mode in TUI even when native=true is requested or configured', () => withRaceFixture(async f => {
+  const prev = process.env.PERCH_FORCE_HEADLESS;
+  process.env.PERCH_FORCE_HEADLESS = '1';
+  try {
+    const started = (await f.call({ op: 'start', role: 'coder', native: true, prompt: 'alert check', notify: false })).details;
+    assert.equal(started.pane, undefined, 'must not open a native pane when PERCH_FORCE_HEADLESS=1');
+    assert.notEqual(started.mode, 'native');
+    const startCall = (await f.calls()).find(c => c.args[0] === 'start');
+    assert.ok(startCall, 'expected perch start CLI call');
+    assert.equal(startCall.args.includes('--native'), false, 'must not pass --native when PERCH_FORCE_HEADLESS=1');
+    assert.equal(startCall.args.includes('--pane'), false, 'must not pass --pane when PERCH_FORCE_HEADLESS=1');
+    const listed = (await f.call({ op: 'list', owned: true, full: true })).details;
+    const row = listed.find(entry => entry.id === started.id);
+    assert.equal(row?.mode, 'managed');
+  } finally {
+    if (prev === undefined) delete process.env.PERCH_FORCE_HEADLESS;
+    else process.env.PERCH_FORCE_HEADLESS = prev;
+  }
+}, {
+  mode: 'tui',
+  config: 'native: true\nroles:\n  coder:\n    provider: omp\n    native: true\n',
 }));
