@@ -625,9 +625,11 @@ test('Guardrail C2: perch send busy error, single-slot queue FIFO auto-delivery,
 
   // Complete turn 1 -> watcher automatically delivers queued follow-up as turn 2!
   // Note: sendCalls[0] is initial turn 1, sendCalls[1] is the rejected busy send, sendCalls[2] is the auto-delivered queued follow-up.
+  // Wait for turn 2's watcher (`wait` #2) so deliverPrompt has finished marking task.state='running' before q-3 enqueues.
   await h.release(id, { status: 'completed', reply: 'reply 1' });
-  await until(async () => (await h.calls()).filter(c => c.args[0] === 'send' && c.args[1] === id).length === 3);
+  await until(async () => (await h.calls()).filter(c => c.args[0] === 'wait' && c.args[1] === id).length >= 2);
   const sendCalls = (await h.calls()).filter(c => c.args[0] === 'send' && c.args[1] === id);
+  assert.equal(sendCalls.length, 3);
   assert.equal(sendCalls[2].stdin, 'queued follow-up');
 
   // Enqueue another message while turn 2 is running, then fail turn 2 -> queued message cleared & reported
