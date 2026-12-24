@@ -413,3 +413,43 @@ test('board web UI displayError falls back to errorLabels prefix when store erro
     '工作项不处于待分配状态，请刷新看板。',
   );
 });
+
+test('board state-machine and role rejections include structured allowed_actions in both message and error property', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'perch-board-allowed-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new BoardStore(join(dir, 'board.sqlite'));
+  t.after(() => store.close());
+  const main = { kind: 'main', id: 'main' };
+  const item = store.apply(main, { op: 'create', title: 'Allowed actions test', criteria: 'done' }).items[0];
+
+  const captureError = fn => {
+    try { fn(); } catch (err) { return err; }
+    assert.fail('expected error');
+  };
+
+  // unassigned -> submit rejected with allowed_actions
+  const submitUnassigned = captureError(() => store.apply(main, { op: 'submit', item: item.id, text: 'x' }));
+  assert.match(submitUnassigned.message, /item is not working.*allowed_actions: \[assign\(role="execute"\), edit, cancel\]/);
+  assert.deepEqual(submitUnassigned.allowed_actions, ['assign(role="execute")', 'edit', 'cancel']);
+  assert.equal(submitUnassigned.current_state, 'unassigned');
+
+  // working -> review rejected, worker calling manager op rejected
+  store.apply(main, { op: 'assign', item: item.id, worker: 'omp:exec-1', role: 'execute' });
+  const approveWorking = captureError(() => store.apply(main, { op: 'approve', item: item.id, text: 'ok' }));
+  assert.match(approveWorking.message, /item is not being reviewed.*allowed_actions: \[progress, complete, release, edit, cancel\]/);
+  assert.deepEqual(approveWorking.allowed_actions, ['progress', 'complete', 'release', 'edit', 'cancel']);
+
+  const workerCreate = captureError(() => store.apply({ kind: 'worker', id: 'omp:exec-1', attempt: 1 }, { op: 'create', title: 'nope', criteria: 'c' }));
+  assert.match(workerCreate.message, /only main or user may perform this operation.*allowed_actions:/);
+  assert.ok(Array.isArray(workerCreate.allowed_actions) && workerCreate.allowed_actions.includes('submit'));
+
+  const wrongWorkerSubmit = captureError(() => store.apply({ kind: 'worker', id: 'omp:other', attempt: 1 }, { op: 'submit', item: item.id, text: 'x' }));
+  assert.match(wrongWorkerSubmit.message, /worker is not currently assigned.*allowed_actions: \[snapshot\]/);
+  assert.deepEqual(wrongWorkerSubmit.allowed_actions, ['snapshot']);
+
+  // awaiting_review -> self-review rejected with manager allowed_actions (not worker ['snapshot'])
+  store.apply({ kind: 'worker', id: 'omp:exec-1', attempt: 1 }, { op: 'submit', item: item.id, text: 'ready' });
+  const selfReview = captureError(() => store.apply(main, { op: 'assign', item: item.id, worker: 'omp:exec-1', role: 'review' }));
+  assert.match(selfReview.message, /an executor cannot review their own item.*allowed_actions:/);
+  assert.deepEqual(selfReview.allowed_actions, ['assign(role="review", worker="<other-worker>")', 'reopen', 'complete', 'cancel']);
+});

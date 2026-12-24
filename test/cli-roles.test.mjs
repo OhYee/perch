@@ -454,3 +454,45 @@ test('CLI native start without initial prompt rejects explicit --skill and only 
   assert.equal(codexDirect.status, 0, codexDirect.stderr);
   assert.equal(JSON.parse(codexDirect.stdout).injectedSkills, undefined);
 });
+
+test('CLI start rejects --executable for non-claude with guidance and PERCH_FORCE_HEADLESS=1 forces managed mode', async t => {
+  const f = await fixture(t);
+  await writeFile(join(f.project, '.perch', 'config.yml'), 'roles:\n  scout:\n    provider: omp\n');
+
+  // 1. 非 claude provider 传 --executable 给出清晰移除建议
+  const badExec = f.run('start', 'omp', '--executable', '/bin/true', '--cwd', f.project, '--json');
+  assert.notEqual(badExec.status, 0);
+  assert.match(badExec.stderr, /--executable is only for Claude.*got provider.*omp.*remove --executable/i);
+  assert.deepEqual(await f.panes(), []);
+
+  // 2. PERCH_FORCE_HEADLESS=1 强制禁用 --native / --pane，改走 managed 模式且不开窗格
+  const preload = join(f.root, 'force-headless-omp.mjs');
+  const id = 'omp:33333333-3333-4333-8333-333333333333';
+  await writeFile(preload, `
+    import cp from 'node:child_process';
+    import { EventEmitter } from 'node:events';
+    import { syncBuiltinESMExports } from 'node:module';
+    const original = cp.spawn;
+    cp.spawn = (cmd, args, opts) => {
+      if (!args.some(arg => String(arg).endsWith('omp-rpc-bridge.mjs'))) return original(cmd, args, opts);
+      const child = Object.assign(new EventEmitter(), { pid: 789, exitCode: null, signalCode: null, connected: true,
+        send(value, callback) { queueMicrotask(() => { callback?.(); child.emit('message', { accepted: value.accept }); }); },
+        disconnect() { this.connected = false; this.emit('disconnect'); }, unref() {} });
+      queueMicrotask(() => child.emit('message', { ready: true, startupToken: 'tok', session: { id: ${JSON.stringify(id)}, provider: 'omp', send: true, wait: true, close: true, _runtimeId: 'omp:789:cccc' } }));
+      return child;
+    };
+    syncBuiltinESMExports();
+  `);
+  const forced = spawnSync(
+    process.execPath,
+    [cli, 'start', 'omp', '--native', '--pane', 'right', '--cwd', f.project, '--json'],
+    { env: { ...f.env, PERCH_FORCE_HEADLESS: '1', NODE_OPTIONS: `--import=${preload}` }, encoding: 'utf8', timeout: 5000 },
+  );
+  assert.equal(forced.status, 0, forced.stderr);
+  const parsed = JSON.parse(forced.stdout);
+  assert.equal(parsed.id, id);
+  assert.equal(parsed.mode, 'managed');
+  assert.equal(parsed.forcedHeadless, true);
+  assert.equal(parsed.pane, undefined);
+  assert.deepEqual(await f.panes(), []);
+});

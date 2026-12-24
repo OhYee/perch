@@ -109,13 +109,67 @@ function priority(value: unknown): number {
   return value;
 }
 
-// 按当前状态构造合法跃迁提示，保留原有英文报错前缀以兼容既有断言。
-function stateError(prefix: string, item: Pick<ItemRow, 'state' | 'owner' | 'reviewer'>, next: string): Error {
-  return new Error(`${prefix} (current state: ${item.state}; ${next})`);
+export type StateMachineError = Error & { allowed_actions?: string[]; current_state?: ItemState };
+
+// 计算当前状态与调用者角色下合法的下一步看板操作列表。
+export function allowedActionsForItem(
+  item: Pick<ItemRow, 'state' | 'owner' | 'reviewer'>,
+  actor?: Pick<Actor, 'kind' | 'id'>,
+): string[] {
+  const kind = actor?.kind ?? 'main';
+  if (kind === 'worker') {
+    const id = actor?.id ?? '';
+    if (item.state === 'working' && sameWorkerIdentity(item.owner, id)) return ['progress', 'submit'];
+    if (item.state === 'reviewing' && sameWorkerIdentity(item.reviewer, id)) return ['progress', 'approve', 'reject'];
+    return ['snapshot'];
+  }
+  switch (item.state) {
+    case 'unassigned':
+      return ['assign(role="execute")', 'edit', 'cancel'];
+    case 'working':
+      return item.owner === actor?.id
+        ? ['progress', 'submit', 'complete', 'release', 'edit', 'cancel']
+        : ['progress', 'complete', 'release', 'edit', 'cancel'];
+    case 'awaiting_review':
+      return ['assign(role="review")', 'approve', 'accept', 'reopen', 'complete', 'edit', 'cancel'];
+    case 'reviewing':
+      return item.reviewer === actor?.id
+        ? ['progress', 'approve', 'accept', 'reject', 'reopen', 'release', 'edit', 'cancel']
+        : ['reopen', 'release', 'edit', 'cancel'];
+    case 'done':
+    case 'cancelled':
+      return ['archive'];
+    case 'archived':
+      return [];
+  }
 }
 
-// 为 execute/review 分配失败补充当前状态与合法下一步操作指引。
-function assignStateError(item: Pick<ItemRow, 'state' | 'owner' | 'reviewer'>, role: Role): Error {
+function attachAllowedActions(message: string, actions: string[], state?: ItemState): StateMachineError {
+  const err = new Error(message) as StateMachineError;
+  err.allowed_actions = actions;
+  if (state !== undefined) err.current_state = state;
+  return err;
+}
+
+// 按当前状态构造合法跃迁提示与 allowed_actions，保留原有英文报错前缀以兼容既有断言。
+function stateError(
+  prefix: string,
+  item: Pick<ItemRow, 'state' | 'owner' | 'reviewer'>,
+  next: string,
+  actor?: Pick<Actor, 'kind' | 'id'>,
+  actionsOverride?: string[],
+): StateMachineError {
+  const actions = actionsOverride ?? allowedActionsForItem(item, actor);
+  const actionsText = actions.length ? actions.join(', ') : 'none';
+  return attachAllowedActions(
+    `${prefix} (current state: ${item.state}; ${next}; allowed_actions: [${actionsText}])`,
+    actions,
+    item.state,
+  );
+}
+
+// 为 execute/review 分配失败补充当前状态、指引与 allowed_actions。
+function assignStateError(item: Pick<ItemRow, 'state' | 'owner' | 'reviewer'>, role: Role, actor?: Pick<Actor, 'kind' | 'id'>): StateMachineError {
   if (role === 'execute') {
     const next = item.state === 'working'
       ? `already assigned to ${item.owner ?? 'a worker'} — use perch op=send instead of re-assigning, or board op=release first`
@@ -124,7 +178,7 @@ function assignStateError(item: Pick<ItemRow, 'state' | 'owner' | 'reviewer'>, r
         : item.state === 'reviewing'
           ? 'approve, reject, reopen, or release first'
           : 'item is closed — create a new item instead';
-    return stateError('item is not unassigned', item, next);
+    return stateError('item is not unassigned', item, next, actor);
   }
   const next = item.state === 'unassigned'
     ? 'assign role="execute" and submit first'
@@ -133,7 +187,7 @@ function assignStateError(item: Pick<ItemRow, 'state' | 'owner' | 'reviewer'>, r
       : item.state === 'reviewing'
         ? `already being reviewed by ${item.reviewer ?? 'a reviewer'} — approve, reject, or release first`
         : 'item is closed';
-  return stateError('item is not awaiting review', item, next);
+  return stateError('item is not awaiting review', item, next, actor);
 }
 
 // 为 archive 校验失败生成对应当前状态的下一步操作提示。
@@ -572,7 +626,7 @@ export class BoardStore {
       throw new Error('boardHandoff target worker is already assigned to another active item');
     }
     if (activeReview) {
-      this.requireIndependentReviewer({ kind: 'worker', id: normalizedTo }, item);
+      this.requireIndependentReviewer({ kind: 'worker', id: normalizedTo }, item, { kind: 'main', id: 'main' });
     }
     return { row, item, activeExecute, activeReview, rawTarget, normalizedTo, existingDest };
   }
@@ -842,16 +896,22 @@ export class BoardStore {
   }
 
   private requireManager(actor: Actor): void {
-    if (actor.kind === 'worker') throw new Error('only main or user may perform this operation');
+    if (actor.kind === 'worker') {
+      const actions = ['progress', 'submit', 'approve', 'reject', 'decide', 'note_decision', 'replace'];
+      throw attachAllowedActions(`only main or user may perform this operation (allowed_actions: [${actions.join(', ')}])`, actions);
+    }
   }
 
   private requireCurrentWorker(actor: Actor, item: ItemRow, role?: Role): void {
     if (actor.kind !== 'worker') return;
-    if (actor.attempt !== item.attempt) throw new Error('worker turn attempt is missing or stale');
+    if (actor.attempt !== item.attempt) {
+      throw stateError('worker turn attempt is missing or stale', item, 'refresh board snapshot before retrying', actor, ['snapshot']);
+    }
     const executing = item.state === 'working' && sameWorkerIdentity(item.owner, actor.id);
     const reviewing = item.state === 'reviewing' && sameWorkerIdentity(item.reviewer, actor.id);
     if ((role === 'execute' && !executing) || (role === 'review' && !reviewing) || (!role && !executing && !reviewing)) {
-      throw new Error('worker is not currently assigned to this item and role');
+      const actions = allowedActionsForItem(item, actor);
+      throw stateError('worker is not currently assigned to this item and role', item, 'check your current board assignment', actor, actions);
     }
   }
 
@@ -863,12 +923,18 @@ export class BoardStore {
       || (binding.role === 'review' && item.state === 'reviewing' && sameWorkerIdentity(item.reviewer, worker));
   }
 
-  private requireIndependentReviewer(actor: Actor, item: ItemRow): void {
-    if (sameWorkerIdentity(item.owner, actor.id)) throw new Error('an executor cannot review their own item');
+  private requireIndependentReviewer(actor: Actor, item: ItemRow, callerActor: Actor = actor): void {
+    const rejectSelfReview = () => {
+      const actions = callerActor.kind === 'worker'
+        ? ['snapshot']
+        : ['assign(role="review", worker="<other-worker>")', 'reopen', 'complete', 'cancel'];
+      throw stateError('an executor cannot review their own item', item, 'assign a different independent reviewer', callerActor, actions);
+    };
+    if (sameWorkerIdentity(item.owner, actor.id)) rejectSelfReview();
     const previousBindings = this.db.query("SELECT worker FROM bindings WHERE item = ? AND role = 'execute'")
       .all(item.id) as { worker: string }[];
     if (previousBindings.some(row => sameWorkerIdentity(row.worker, actor.id))) {
-      throw new Error('an executor cannot review their own item');
+      rejectSelfReview();
     }
     // 即使执行者后续热复用、连续交接、改绑或切换 provider 前缀/原生代际，仍须通过历史记录禁止其回头审查自己执行过的项。
     const previousHistory = this.db.query(
@@ -876,18 +942,18 @@ export class BoardStore {
     ).all(item.id) as { actor: string; kind: string; text: string }[];
     for (const entry of previousHistory) {
       if (entry.kind === 'submit' && sameWorkerIdentity(entry.actor, actor.id)) {
-        throw new Error('an executor cannot review their own item');
+        rejectSelfReview();
       }
       if (entry.kind === 'assign') {
         const assigned = /^Assigned (.+) to execute$/.exec(entry.text);
         if (assigned && sameWorkerIdentity(assigned[1], actor.id)) {
-          throw new Error('an executor cannot review their own item');
+          rejectSelfReview();
         }
       }
       if (entry.kind === 'handoff') {
         const handed = /^Handoff execute from (.+?) to (.+?): /.exec(entry.text);
         if (handed && (sameWorkerIdentity(handed[1], actor.id) || sameWorkerIdentity(handed[2], actor.id))) {
-          throw new Error('an executor cannot review their own item');
+          rejectSelfReview();
         }
       }
     }
@@ -946,7 +1012,7 @@ export class BoardStore {
         if (cmd.parentId != null) throw new Error('parentId cannot be changed');
         const item = this.item(cmd.item);
         this.requireNoPendingSpawn(item.id);
-        if (item.state === 'done' || item.state === 'cancelled' || item.state === 'archived') throw stateError('cannot edit a closed item', item, 'create a new item instead');
+        if (item.state === 'done' || item.state === 'cancelled' || item.state === 'archived') throw stateError('cannot edit a closed item', item, 'create a new item instead', actor);
         if (cmd.title === undefined && cmd.description === undefined && cmd.criteria === undefined && cmd.priority === undefined) throw new Error('no item fields to edit');
         const title = cmd.title === undefined ? item.title : itemTitle(cmd.title);
         const details = cmd.description === undefined ? item.description : description(cmd.description);
@@ -962,8 +1028,8 @@ export class BoardStore {
         this.requireNoPendingSpawn(item.id, spawnToken);
         const worker = normalizeWorkerId(required(cmd.worker, 'worker'));
         if (cmd.role !== 'execute' && cmd.role !== 'review') throw new Error('role must be execute or review');
-        if (cmd.role === 'execute' && item.state !== 'unassigned') throw assignStateError(item, 'execute');
-        if (cmd.role === 'review' && item.state !== 'awaiting_review') throw assignStateError(item, 'review');
+        if (cmd.role === 'execute' && item.state !== 'unassigned') throw assignStateError(item, 'execute', actor);
+        if (cmd.role === 'review' && item.state !== 'awaiting_review') throw assignStateError(item, 'review', actor);
         if (worker !== 'main' && worker !== 'user') {
           const allBindings = this.db.query("SELECT worker, item, role, attempt FROM bindings WHERE worker NOT IN ('main', 'user')")
             .all() as (WorkerBinding & { worker: string })[];
@@ -973,7 +1039,7 @@ export class BoardStore {
             if (existing.worker !== worker) this.db.query('DELETE FROM bindings WHERE worker = ?').run(existing.worker);
           }
         }
-        if (cmd.role === 'review') this.requireIndependentReviewer({ kind: worker === 'main' ? 'main' : worker === 'user' ? 'user' : 'worker', id: worker }, item);
+        if (cmd.role === 'review') this.requireIndependentReviewer({ kind: worker === 'main' ? 'main' : worker === 'user' ? 'user' : 'worker', id: worker }, item, actor);
         const attempt = cmd.role === 'execute' ? item.attempt + 1 : item.attempt;
         // 复用已结束或已释放旧项的 worker 时覆盖绑定；若为同项重绑则保留更早的 initial_attempt 以便延迟回执归档。
         this.db.query(
@@ -990,7 +1056,7 @@ export class BoardStore {
       }
       case 'progress': {
         const item = this.item(cmd.item);
-        if (item.state === 'done' || item.state === 'cancelled' || item.state === 'archived') throw stateError('cannot update a closed item', item, 'no further progress updates are allowed');
+        if (item.state === 'done' || item.state === 'cancelled' || item.state === 'archived') throw stateError('cannot update a closed item', item, 'no further progress updates are allowed', actor);
         this.requireCurrentWorker(actor, item);
         const text = required(cmd.text, 'text');
         if (cmd.handoff !== undefined && typeof cmd.handoff !== 'boolean') throw new Error('handoff must be a boolean');
@@ -999,9 +1065,9 @@ export class BoardStore {
       }
       case 'submit': {
         const item = this.item(cmd.item);
-        if (item.state !== 'working') throw stateError('item is not working', item, submitNextHint(item.state));
+        if (item.state !== 'working') throw stateError('item is not working', item, submitNextHint(item.state), actor);
         this.requireCurrentWorker(actor, item, 'execute');
-        if (actor.kind === 'main' && item.owner !== actor.id) throw new Error('main must be the assigned executor to submit');
+        if (actor.kind === 'main' && item.owner !== actor.id) throw stateError('main must be the assigned executor to submit', item, 'use op=complete or wait for the assigned executor to submit', actor);
         const text = required(cmd.text, 'evidence');
         this.db.query("UPDATE items SET state = 'awaiting_review', reviewer = NULL WHERE id = ?").run(item.id);
         this.record('item', item.id, actor.id, `Submitted: ${text}`, 'submit', item.attempt);
@@ -1022,9 +1088,9 @@ export class BoardStore {
           this.record('item', item.id, actor.id, `Approved: ${text}`, 'approve', item.attempt);
           return;
         }
-        if (item.state !== 'reviewing') throw stateError('item is not being reviewed', item, reviewNextHint(item.state));
+        if (item.state !== 'reviewing') throw stateError('item is not being reviewed', item, reviewNextHint(item.state), actor);
         this.requireCurrentWorker(actor, item, 'review');
-        if (actor.kind === 'main' && item.reviewer !== actor.id) throw new Error('main must be the assigned reviewer');
+        if (actor.kind === 'main' && item.reviewer !== actor.id) throw stateError('main must be the assigned reviewer', item, 'wait for the assigned reviewer or use op=release/reopen first', actor);
         this.requireIndependentReviewer(actor, item);
         const text = required(cmd.text, cmd.op === 'reject' ? 'reason' : 'evidence');
         if (cmd.op === 'approve' || cmd.op === 'accept') {
@@ -1050,7 +1116,7 @@ export class BoardStore {
         const item = this.item(cmd.item);
         this.requireNoPendingSpawn(item.id);
         if (item.state !== 'awaiting_review' && item.state !== 'reviewing') {
-          throw stateError('item cannot be reopened', item, reopenNextHint(item.state));
+          throw stateError('item cannot be reopened', item, reopenNextHint(item.state), actor);
         }
         const target = cmd.target ?? 'same';
         if (target !== 'same' && target !== 'pool') throw new Error('reopen target must be same or pool');
@@ -1087,7 +1153,7 @@ export class BoardStore {
         const item = this.item(cmd.item);
         this.requireNoPendingSpawn(item.id);
         if (item.state !== 'working' && item.state !== 'awaiting_review') {
-          throw stateError('item cannot be completed directly', item, completeNextHint(item.state));
+          throw stateError('item cannot be completed directly', item, completeNextHint(item.state), actor);
         }
         const text = required(cmd.text, 'evidence');
         this.db.query("UPDATE items SET state = 'done', reviewer = NULL WHERE id = ?").run(item.id);
@@ -1102,7 +1168,7 @@ export class BoardStore {
           this.db.query("UPDATE items SET state = 'unassigned', owner = NULL WHERE id = ?").run(item.id);
         } else if (item.state === 'reviewing') {
           this.db.query("UPDATE items SET state = 'awaiting_review', reviewer = NULL WHERE id = ?").run(item.id);
-        } else throw stateError('item has no active assignment to release', item, 'only working or reviewing items can be released');
+        } else throw stateError('item has no active assignment to release', item, 'only working or reviewing items can be released', actor);
         this.record('item', item.id, actor.id, `Released: ${text}`, 'release', item.attempt);
         return;
       }
@@ -1111,7 +1177,7 @@ export class BoardStore {
         const item = this.item(cmd.item);
         this.requireNoPendingSpawn(item.id);
         if (item.state === 'done' || item.state === 'cancelled' || item.state === 'archived') {
-          throw stateError('item is already closed', item, item.state === 'archived' ? 'no further transitions are allowed' : 'use op=archive to archive it');
+          throw stateError('item is already closed', item, item.state === 'archived' ? 'no further transitions are allowed' : 'use op=archive to archive it', actor);
         }
         const text = required(cmd.text, 'reason');
         this.db.query("UPDATE items SET state = 'cancelled', owner = NULL, reviewer = NULL WHERE id = ?").run(item.id);
@@ -1123,8 +1189,8 @@ export class BoardStore {
         this.requireManager(actor);
         const item = this.item(cmd.item);
         this.requireNoPendingSpawn(item.id);
-        if (item.state === 'archived') throw new Error('item is already archived');
-        if (item.state !== 'done' && item.state !== 'cancelled') throw stateError('only done or cancelled items can be archived', item, archiveNextHint(item.state));
+        if (item.state === 'archived') throw stateError('item is already archived', item, 'no further transitions are allowed', actor);
+        if (item.state !== 'done' && item.state !== 'cancelled') throw stateError('only done or cancelled items can be archived', item, archiveNextHint(item.state), actor);
         const note = cmd.text === undefined ? '' : required(cmd.text, 'reason');
         this.db.query("UPDATE items SET state = 'archived' WHERE id = ?").run(item.id);
         this.db.query("DELETE FROM bindings WHERE item = ? AND worker NOT IN ('main', 'user')").run(item.id);

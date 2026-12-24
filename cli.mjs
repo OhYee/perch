@@ -15,6 +15,7 @@ import { followConversation } from './view.mjs';
 import { sendTerminalInput, supportedTerminalKeys } from './terminal-input.mjs';
 import { cliInvocation, embeddedAgySkill, embeddedOmpExtension, getVersion, repository, kind, entry } from './portable-runtime.mjs';
 import { buildWorkerPrompt, loadPerchConfig, renderPerchSystemPromptWithWarnings, resolveWorkerSkills, skillReceiptMeta } from './perch-config.mjs';
+import { isForceHeadless } from './worker-safety.mjs';
 import { parseAgyModel } from './adapters/agy-model.mjs';
 
 const providers = ['omp', 'codex', 'claude', 'agy'];
@@ -766,7 +767,21 @@ async function run([command, ...args]) {
   }
   let [id, argument] = positionals;
   if (command === 'start') {
-    if (positionals.length > (values.native ? 2 : 1)) throw Error(help);
+    const forceHeadless = isForceHeadless(process.env);
+    const hadNativeOption = Boolean(values.native);
+    const forcedHeadless = forceHeadless && (
+      hadNativeOption || values.pane !== undefined || values.split !== undefined
+      || values.target !== undefined || values.workspace !== undefined || values.tab !== undefined
+    );
+    if (forcedHeadless) {
+      values.native = false;
+      delete values.pane;
+      delete values.split;
+      delete values.target;
+      delete values.workspace;
+      delete values.tab;
+    }
+    if (positionals.length > (values.native || (forcedHeadless && hadNativeOption) ? 2 : 1)) throw Error(help);
     const explicitSkills = parseSkillFlags(values.skill);
     const providerArgs = boundary === -1 ? [] : args.slice(boundary + 1);
     let cwd;
@@ -785,7 +800,7 @@ async function run([command, ...args]) {
           `提供方 ${quote(id)} 与角色 ${quote(roleCfg.name)} 配置的提供方 ${quote(roleCfg.provider)} 冲突`,
         ));
       } else {
-        if (id !== undefined && (!values.native || argument !== undefined)) throw Error(help);
+        if (id !== undefined && ((!values.native && !(forcedHeadless && hadNativeOption)) || argument !== undefined)) throw Error(help);
         argument = id;
         id = roleCfg.provider;
       }
@@ -795,11 +810,16 @@ async function run([command, ...args]) {
     }
     if (!id) throw Error(help);
     if (values.prompt !== undefined) {
-      if (!values.native || argument !== undefined) throw Error(tr('--prompt requires --native and cannot be combined with a positional prompt', '--prompt 需要 --native，且不能与位置提示词同时使用'));
+      if ((!values.native && !(forcedHeadless && hadNativeOption)) || argument !== undefined) throw Error(tr('--prompt requires --native and cannot be combined with a positional prompt', '--prompt 需要 --native，且不能与位置提示词同时使用'));
       argument = values.prompt;
     }
     if (argument !== undefined && !argument.trim()) throw Error(tr('Message must not be empty', '消息不能为空'));
-    if (values.executable !== undefined && id !== 'claude') throw Error(tr('--executable is only for Claude', '--executable 仅用于 Claude'));
+    if (values.executable !== undefined && id !== 'claude') {
+      throw Error(tr(
+        `--executable is only for Claude (got provider ${quote(id)}); remove --executable to use the default ${quote(id)} binary.`,
+        `--executable 仅用于 Claude（当前提供方为 ${quote(id)}）；请移除 --executable 以使用默认的 ${quote(id)} 可执行文件。`,
+      ));
+    }
     if (id === 'agy' && providerArgs.length) throw Error('Raw arguments are not supported for agy');
     if (id === 'agy' && argument?.includes('\0')) throw Error(tr('AGY native startup prompts must not contain NUL', 'AGY 原生启动提示词不能包含空字符'));
     if (!values.native && providerArgs.length && id !== 'omp') throw Error(tr('Raw arguments for this provider require --native', '此提供方仅在 --native 模式下支持原始参数'));
@@ -873,9 +893,16 @@ async function run([command, ...args]) {
       else process.env.PERCH_PENDING_ROLE_PREFIX = previousRolePrefix;
     }
     const thinking = typeof session.thinkingLevel === 'string' && session.thinkingLevel ? { thinkingLevel: session.thinkingLevel } : {};
-    if (heldIdentity === null) return json({ id: session.id, provider: id, ...(roleCfg ? { role: roleCfg.name } : {}), ...thinking, _identity: managedIdentity(session) });
+    const forcedHeadlessMeta = forcedHeadless ? { mode: 'managed', forcedHeadless: true } : {};
+    if (forcedHeadless && argument !== undefined && heldIdentity === undefined) {
+      const managedPrompt = (roleCfg || resolvedSkills?.items.length)
+        ? buildWorkerPrompt(argument, roleConfig, roleCfg, undefined, { resolvedSkills })
+        : argument;
+      await api.send(session, managedPrompt, { lang });
+    }
+    if (heldIdentity === null) return json({ id: session.id, provider: id, ...(roleCfg ? { role: roleCfg.name } : {}), ...thinking, ...forcedHeadlessMeta, _identity: managedIdentity(session) });
     const privateIdentity = process.env.PERCH_RETURN_IDENTITY === '1' && values.json ? optionalManagedIdentity(session) : undefined;
-    if (values.pane === undefined) return values.json ? json({ id: session.id, provider: id, ...(roleCfg ? { role: roleCfg.name } : {}), ...skillMeta, ...thinking, ...(privateIdentity ? { _identity: privateIdentity } : {}) }) : console.log(`${style(tr('Started', '已启动'), 32)}: ${style(quote(session.id), 36)}`);
+    if (values.pane === undefined) return values.json ? json({ id: session.id, provider: id, ...(roleCfg ? { role: roleCfg.name } : {}), ...skillMeta, ...thinking, ...forcedHeadlessMeta, ...(privateIdentity ? { _identity: privateIdentity } : {}) }) : console.log(`${style(tr('Started', '已启动'), 32)}: ${style(quote(session.id), 36)}`);
     try {
       const pane = await launchPane(values, session, id, cwd);
       return values.json ? json({ id: session.id, provider: id, ...(roleCfg ? { role: roleCfg.name } : {}), ...skillMeta, ...thinking, ...(privateIdentity ? { _identity: privateIdentity } : {}), pane }) : console.log(`${style(tr('Started', '已启动'), 32)}: ${style(quote(session.id), 36)}\n${tr('Pane', '窗格')}: ${quote(pane.backend)} ${quote(pane.id)}`);

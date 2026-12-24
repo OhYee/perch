@@ -20,6 +20,7 @@ import {
   formatBusySendError,
   formatWorktreeWriteConflict,
   INSTALLED_SKILL_WRITE_BLOCK_REASON,
+  isForceHeadless,
   isInstalledSkillPath,
   isNestedTaskDisabled,
   managedCloseArgs,
@@ -181,6 +182,8 @@ type RetiredWorker = {
   boardRoot?: string;
   lastReplyText?: string;
   lastHistory?: Array<{ role: string; text: string }>;
+  detached?: boolean;
+  detachReason?: string;
   retiredAt: number;
 };
 
@@ -367,7 +370,8 @@ function extractNativeResumeId(provider: string | undefined, id: string): string
   return undefined;
 }
 
-function isResumableWorker(info: { id: string; provider?: string; mode?: 'native' | 'managed'; launchTokenOnly?: boolean; resumeId?: string }): boolean {
+function isResumableWorker(info: { id: string; provider?: string; mode?: 'native' | 'managed'; launchTokenOnly?: boolean; resumeId?: string; detached?: boolean }): boolean {
+  if (info.detached === true) return false;
   const provider = info.provider ?? (info.id.includes(':') ? info.id.split(':', 1)[0] : undefined);
   if (!provider || !NATIVE_DEFAULT_PROVIDERS.has(provider)) return false;
   if (typeof info.resumeId === 'string' && info.resumeId.trim()) return true;
@@ -707,7 +711,6 @@ export default function (pi: ExtensionAPI) {
   const uncertainCloses = new Set<string>();
   const managedIdentities = new Map<string, { id: string; generation: string }>();
   const closeObservations = new Map<string, { status?: string; pid?: number; generation?: string; retry: boolean }>();
-  const missingGenerationCloseAttempts = new Map<string, number>();
   const nativeLaunchChains = new Map<string, Promise<void>>();
   const rightPaneStack: Array<{ id: string; sessionId: string }> = [];
   let idleReaperTimer: ReturnType<typeof setInterval> | undefined;
@@ -1092,7 +1095,6 @@ export default function (pi: ExtensionAPI) {
       }
       if (generation) {
         managedIdentities.set(id, { id, generation });
-        missingGenerationCloseAttempts.delete(workerKey(id));
       } else managedIdentities.delete(id);
       // 1. 身份确认后先承担归属责任，不能因代际已变而遗失实际恢复的进程。
       confirmed = true;
@@ -1845,7 +1847,7 @@ export default function (pi: ExtensionAPI) {
     })();
   }
 
-  function retireTask(task: TrackedTask) {
+  function retireTask(task: TrackedTask, options?: { detached?: boolean; detachReason?: string }) {
     if (task.name) {
       for (const [oldId, old] of retiredWorkers) {
         if (old.name === task.name && oldId !== task.id) retiredWorkers.delete(oldId);
@@ -1874,6 +1876,7 @@ export default function (pi: ExtensionAPI) {
       boardRoot: task.boardRoot,
       ...(task.lastReplyText ?? task.replyText ? { lastReplyText: task.lastReplyText ?? task.replyText } : {}),
       ...(task.lastHistory ?? task.replyHistory ? { lastHistory: task.lastHistory ?? task.replyHistory } : {}),
+      ...(options?.detached ? { detached: true, ...(options.detachReason ? { detachReason: options.detachReason } : {}) } : {}),
       retiredAt: Date.now(),
     });
     while (retiredWorkers.size > MAX_RETIRED_WORKERS) {
@@ -1989,6 +1992,7 @@ export default function (pi: ExtensionAPI) {
       cwd?: string;
       boardItem?: string;
       boardRoot?: string;
+      detached?: boolean;
     },
     message: string,
     ctx: ExtensionContext,
@@ -2005,6 +2009,9 @@ export default function (pi: ExtensionAPI) {
     },
   ): Promise<Record<string, unknown>> {
     checkOperation(options.operation);
+    if (ref.detached) {
+      throw new Error(`Worker ${ref.id} was detached after an unconfirmed close and cannot be resumed or messaged. Start a fresh worker with perch op=start instead.`);
+    }
     const provider = ref.provider ?? (ref.id.includes(':') ? ref.id.split(':', 1)[0] : undefined);
     const effectiveName = options.name ?? ref.name;
     const effectiveBoardRoot = options.rebindRequest?.boardRoot ?? ref.boardRoot;
@@ -2013,6 +2020,9 @@ export default function (pi: ExtensionAPI) {
     }
 
     if (ref.mode === 'native') {
+      if (isForceHeadless(process.env)) {
+        throw new Error(`PERCH_FORCE_HEADLESS is enabled; refusing to reopen native pane for ${ref.id}. Start a new headless managed worker with perch op=start instead.`);
+      }
       if (!ref.resumeId && ref.launchTokenOnly === true) {
         throw new Error(`Cannot auto-resume native ${provider ?? 'worker'} session ${ref.id}: only a temporary launch token was recorded (real conversation ID is unavailable). Start a fresh worker with perch op=start and full handoff.`);
       }
@@ -2327,29 +2337,110 @@ export default function (pi: ExtensionAPI) {
     return !!identity && identity.id === id && typeof identity.generation === 'string' && identity.generation.length > 0;
   }
 
-  // 记录并检测缺失代际的重复 close：首次交由 managedCloseArgs 返回自解释指引，第 2 次起触发同目标熔断止损。
-  function rejectMissingGenerationClose(id: string, key: string, force: boolean): never {
-    const attempts = (missingGenerationCloseAttempts.get(key) ?? 0) + 1;
-    missingGenerationCloseAttempts.set(key, attempts);
-    if (attempts >= 2) {
-      throw new Error(`STOP RETRYING close for ${id}: managed worker generation is still unavailable (blocked attempt #${attempts}). Repeating perch op=close (even with force=true) cannot bypass a missing startup generation — this guard prevents terminating a reused PID or same-ID replacement. Use perch op=send id="${id}" steer=true to halt a running worker, inspect with perch op=list/history, or verify the process externally and restart the parent session.`);
+  type CloseWorkerResult = {
+    id: string;
+    closed: boolean;
+    detached?: boolean;
+    closeConfirmed?: boolean;
+    reason?: 'generation_unavailable' | 'close_outcome_unknown';
+    pane?: PaneRef;
+    paneClosed?: boolean;
+    boardHandoff?: { item: string; role: 'execute' | 'review'; state: string; assignee: string };
+    queuedNotDelivered?: number;
+    warning?: string;
+    note?: string;
+  };
+
+  // 遇到不可恢复的关闭态（代际缺失或关闭结果未知）时执行幂等脱管：安全释放本地追踪与并发槽位，保留看板归属不误释放，并提示人工核查孤儿进程/窗格。
+  function detachTrackedWorker(
+    id: string,
+    targets: Iterable<string>,
+    reason: 'generation_unavailable' | 'close_outcome_unknown',
+    detail: string,
+    pane?: PaneRef,
+  ): CloseWorkerResult {
+    let droppedQueued = 0;
+    let retiredPrimary = false;
+    for (const target of new Set([id, ...targets])) {
+      const task = tasks.get(target);
+      if (task?.queuedMessage) {
+        droppedQueued += 1;
+        task.queuedMessage = undefined;
+      }
+      cancelWatcher(target);
+      ownedSessions.delete(target);
+      pendingEvents.delete(target);
+      for (const pollKey of turnPollCounts.keys()) {
+        if (pollKey.startsWith(`wait:${target}:`) || pollKey.startsWith(`history:${target}:`)) turnPollCounts.delete(pollKey);
+      }
+      tasks.delete(target);
+      uncertainWorkers.delete(target);
+      uncertainCloses.delete(target);
+      managedIdentities.delete(target);
+      closeObservations.delete(workerKey(target));
+      removePaneFromStack(target);
+      if (task) {
+        retireTask(task, { detached: true, detachReason: reason });
+        if (target === id) retiredPrimary = true;
+      }
+      const grant = unidentifiedBoardGrants.get(target);
+      if (grant) boardBridge.revoke(grant);
+      unidentifiedBoardGrants.delete(target);
     }
-    managedCloseArgs(id, managedIdentities.get(id), force, true);
-    throw new Error('Managed worker generation is unavailable; inspect the worker before closing.');
+    if (!retiredPrimary) {
+      retiredWorkers.set(id, {
+        id,
+        provider: id.includes(':') ? id.split(':', 1)[0] : undefined,
+        mode: pane || id.startsWith('agy:native-') ? 'native' : 'managed',
+        detached: true,
+        detachReason: reason,
+        retiredAt: Date.now(),
+      });
+    }
+    if (pendingEvents.size === 0 && notificationTimer !== undefined) {
+      clearTimeout(notificationTimer);
+      notificationTimer = undefined;
+    }
+    updatePerchUi();
+    const paneHint = pane ? ` Orphan pane ${pane.backend}:${pane.id} may still be open — close it manually if needed.` : ' If an orphan process or pane remains, inspect and close it manually.';
+    return {
+      id,
+      closed: true,
+      detached: true,
+      closeConfirmed: false,
+      reason,
+      ...(pane ? { pane, paneClosed: false } : {}),
+      ...(droppedQueued > 0 ? { queuedNotDelivered: droppedQueued } : {}),
+      warning: `Worker ${id} was detached from perch tracking and its concurrency slot was released (${detail}). Do not retry perch op=close.${paneHint}`,
+      ...(droppedQueued > 0 ? { note: `${droppedQueued} queued follow-up(s) cleared and not delivered because the worker was detached.` } : {}),
+    };
   }
 
   async function closeTrackedWorker(
     id: string,
     signal?: AbortSignal,
     options?: { force?: boolean; boardHandoff?: string },
-  ): Promise<{ id: string; closed: boolean; paneClosed?: boolean; boardHandoff?: { item: string; role: 'execute' | 'review'; state: string; assignee: string }; queuedNotDelivered?: number; note?: string }> {
+  ): Promise<CloseWorkerResult> {
     const key = workerKey(id);
     if ([...closingWorkers].some(target => workerKey(target) === key)) throw new Error(`Worker ${id} is already closing.`);
     if ([...pendingHandoffTargets].some(target => workerKey(target) === key)) {
       throw new Error(`Cannot close worker ${id} while it is an active boardHandoff target.`);
     }
+    const existingRetired = retiredWorkers.get(id);
+    const pending = [...workerOperations].filter(op => workerKey(op.id ?? '') === key || workerKey(op.originId ?? '') === key);
+    if (pending.some(op => op.originId && op.originId !== id)) throw new Error('Native worker identity changed; inspect the current handle before closing.');
     if ([...uncertainCloses].some(target => workerKey(target) === key) && !closeObservations.get(key)?.retry) {
-      throw new Error(`Close outcome for ${id} is unknown; inspect new worker state before retrying.`);
+      if (options?.boardHandoff !== undefined) {
+        throw new Error(`Close outcome for ${id} is unknown; inspect new worker state before retrying.`);
+      }
+      const uncertainTask = tasks.get(id);
+      return detachTrackedWorker(
+        id,
+        pending.flatMap(op => op.id ? [op.id] : []),
+        'close_outcome_unknown',
+        `Close outcome for ${id} is unknown`,
+        uncertainTask?.pane,
+      );
     }
     let handoffTarget: { kind: 'director' } | { kind: 'worker'; id: string } | undefined;
     if (options?.boardHandoff !== undefined) {
@@ -2366,20 +2457,32 @@ export default function (pi: ExtensionAPI) {
         handoffTarget = { kind: 'worker', id: resolvedHandoff.id };
       }
     }
-    const pending = [...workerOperations].filter(op => workerKey(op.id ?? '') === key || workerKey(op.originId ?? '') === key);
-    if (pending.some(op => op.originId && op.originId !== id)) throw new Error('Native worker identity changed; inspect the current handle before closing.');
-    if (!tasks.has(id) && retiredWorkers.has(id) && !pending.length && !uncertainWorkers.has(id) && !uncertainCloses.has(id)) {
-      return { id, closed: true };
+    if (!tasks.has(id) && existingRetired && !pending.length && !uncertainWorkers.has(id) && !uncertainCloses.has(id)) {
+      return existingRetired.detached
+        ? {
+            id,
+            closed: true,
+            detached: true,
+            closeConfirmed: false,
+            ...(existingRetired.detachReason === 'generation_unavailable' || existingRetired.detachReason === 'close_outcome_unknown'
+              ? { reason: existingRetired.detachReason }
+              : {}),
+            note: `Worker ${id} is already detached from perch tracking.`,
+          }
+        : { id, closed: true };
     }
     const epoch = sessionEpoch;
     closingWorkers.add(id);
     let attempted = false;
     let lockedHandoffTarget: string | undefined;
     try {
-      // 缺失启动代际且无在途启动/恢复时立即拦截，既避免运行态分支误导“传 force=true”，也避免重试循环反复查询 list。
+      // 缺失启动代际且无在途启动/恢复时直接幂等脱管，既守住不误杀复用 PID 的边界，也避免主控死循环重试 close。
       const preTask = tasks.get(id);
       if (!pending.length && !preTask?.pane && (ownedSessions.has(id) || preTask?.mode === 'managed') && !hasManagedGeneration(id)) {
-        rejectMissingGenerationClose(id, key, options?.force === true);
+        if (handoffTarget) {
+          throw new Error(`Managed worker generation is unavailable for ${id}; cannot perform boardHandoff safely.`);
+        }
+        return detachTrackedWorker(id, [], 'generation_unavailable', 'Managed worker generation is unavailable');
       }
       // 在取消 watcher 或改动任务前完成只读交接预检，预检失败时保持原 watcher 与排队消息完好无损。
       if (handoffTarget && preTask?.boardRoot) {
@@ -2417,11 +2520,29 @@ export default function (pi: ExtensionAPI) {
       if (pane) {
         attempted = true;
         paneClosed = await closePaneRef(pane);
-        if (!paneClosed) throw new Error(`Close outcome for ${id} is unknown; inspect the pane before retrying.`);
+        if (!paneClosed) {
+          if (handoffTarget) throw new Error(`Close outcome for ${id} is unknown; inspect the pane before retrying.`);
+          attempted = false;
+          return detachTrackedWorker(
+            id,
+            pending.flatMap(op => op.id ? [op.id] : []),
+            'close_outcome_unknown',
+            `Close outcome for ${id} is unknown`,
+            pane,
+          );
+        }
       } else {
         const isOwnedManaged = ownedSessions.has(id) || task?.mode === 'managed';
         if (isOwnedManaged && !hasManagedGeneration(id)) {
-          rejectMissingGenerationClose(id, key, options?.force === true);
+          if (handoffTarget) {
+            throw new Error(`Managed worker generation is unavailable for ${id}; cannot perform boardHandoff safely.`);
+          }
+          return detachTrackedWorker(
+            id,
+            pending.flatMap(op => op.id ? [op.id] : []),
+            'generation_unavailable',
+            'Managed worker generation is unavailable',
+          );
         }
         const args = managedCloseArgs(id, managedIdentities.get(id), options?.force === true, isOwnedManaged);
         attempted = true;
@@ -2429,7 +2550,17 @@ export default function (pi: ExtensionAPI) {
         let receipt: { id?: string; closed?: boolean } | undefined;
         try { receipt = parseJson(result.stdout) as typeof receipt; } catch {}
         if (result.code !== 0 || receipt?.id !== id || receipt?.closed !== true) {
-          throw new Error(`Close outcome for ${id} is unknown; inspect the worker before retrying. ${cliErrorMessage(result, 'Close was not confirmed')}`);
+          const detail = cliErrorMessage(result, 'Close was not confirmed');
+          if (handoffTarget) {
+            throw new Error(`Close outcome for ${id} is unknown; inspect the worker before retrying. ${detail}`);
+          }
+          attempted = false;
+          return detachTrackedWorker(
+            id,
+            pending.flatMap(op => op.id ? [op.id] : []),
+            'close_outcome_unknown',
+            `Close outcome for ${id} is unknown: ${detail}`,
+          );
         }
       }
       // 底层关闭已确认成功，后续仅做交接提交与本地清理，不再误标 uncertainCloses。
@@ -2500,7 +2631,6 @@ export default function (pi: ExtensionAPI) {
         uncertainCloses.delete(target);
         managedIdentities.delete(target);
         closeObservations.delete(workerKey(target));
-        missingGenerationCloseAttempts.delete(workerKey(target));
         removePaneFromStack(target);
         if (closedTask) retireTask(closedTask);
         // 交接失败时严禁静默退化为普通 releaseWorker，保留原看板归属并显式抛错。
@@ -2590,7 +2720,6 @@ export default function (pi: ExtensionAPI) {
     sessionEpoch++;
     readFingerprints.clear();
     turnPollCounts.clear();
-    missingGenerationCloseAttempts.clear();
     clearTimeout(notificationTimer);
     notificationTimer = undefined;
     pendingEvents.clear();
@@ -2656,7 +2785,6 @@ export default function (pi: ExtensionAPI) {
         id = parsed.id;
         if (parsed._identity?.id === id && typeof parsed._identity.generation === 'string' && parsed._identity.generation) {
           managedIdentities.set(id, { id, generation: parsed._identity.generation });
-          missingGenerationCloseAttempts.delete(workerKey(id));
         } else managedIdentities.delete(id);
         roleReviewers.set(role.name, id);
         ownedSessions.add(id);
@@ -3069,14 +3197,27 @@ export default function (pi: ExtensionAPI) {
           throw new Error('force is only supported for perch close');
         }
         if (params.force !== undefined && typeof params.force !== 'boolean') throw new Error('force must be a boolean');
+        if (params.op !== 'start' && params.executable !== undefined) {
+          throw new Error(`executable is only supported for perch start with provider "claude" (got op="${params.op}"); remove executable from this call.`);
+        }
         if (params.op !== 'start' && params.skills !== undefined) {
           throw new Error('skills is only supported for perch start');
         }
         if (params.op !== 'start' && params.boardAutoCreate !== undefined) {
-          throw new Error('boardAutoCreate is only supported for perch start');
+          throw new Error(`boardAutoCreate is only supported for perch start (got op="${params.op}"); remove boardAutoCreate from this call.`);
         }
         if (params.boardAutoCreate !== undefined && typeof params.boardAutoCreate !== 'boolean') {
           throw new Error('boardAutoCreate must be a boolean');
+        }
+        if (!['start', 'send'].includes(params.op) && (params.item !== undefined || params.boardRole !== undefined)) {
+          throw new Error(`item and boardRole are only supported for perch start or send (got op="${params.op}"); remove them from this call.`);
+        }
+        if ((params.op === 'start' || params.op === 'send') && (params.item !== undefined) !== (params.boardRole !== undefined)) {
+          const targetHint = params.op === 'send' ? `, id: "${params.id ?? params.name ?? '<worker-id>'}", text: "..."` : ', ...';
+          const example = params.item !== undefined
+            ? `Pass boardRole="execute" (or "review") alongside item="${params.item}", e.g. { op: "${params.op}"${targetHint}, item: "${params.item}", boardRole: "execute" }.${params.op === 'start' ? ' Do not pre-call board op=assign before perch op=start.' : ''}`
+            : `Pass item="<board-item-id>" alongside boardRole="${params.boardRole}", e.g. { op: "${params.op}"${targetHint}, item: "i-...", boardRole: "${params.boardRole}" }.`;
+          throw new Error(`Binding a board item requires both item and boardRole (execute or review). ${example}`);
         }
         if (isSubAgent(ctx)) {
           throw new Error('perch tool is only available in the main orchestrator session, not inside subagents.');
@@ -3238,7 +3379,7 @@ export default function (pi: ExtensionAPI) {
             throw new Error('perch start requires provider (agy, omp, codex, or claude) or a configured role');
           }
           if (params.executable !== undefined && provider !== 'claude') {
-            throw new Error('--executable is only supported for provider "claude"');
+            throw new Error(`--executable is only supported for provider "claude" (got provider "${provider}"); remove executable to use the default "${provider}" binary.`);
           }
           const model = params.model ?? roleCfg?.model;
           if (params.prompt !== undefined && !params.prompt.trim()) throw new Error('prompt must not be empty');
@@ -3257,14 +3398,17 @@ export default function (pi: ExtensionAPI) {
           if (writeRole && params.allowSharedWorktree !== true) {
             claimWriteWorktree(operation, repoRoot, undefined, taskName ?? roleCfg?.name);
           }
-          const defaultNative = ctx.mode === 'tui' && NATIVE_DEFAULT_PROVIDERS.has(provider);
-          const useNative = params.native !== undefined
-            ? params.native
-            : roleCfg?.native !== undefined
-              ? (ctx.mode === 'tui' ? roleCfg.native : false)
-              : config.native !== undefined
-                ? (ctx.mode === 'tui' ? config.native : false)
-                : defaultNative;
+          const forceHeadless = isForceHeadless(process.env);
+          const defaultNative = !forceHeadless && ctx.mode === 'tui' && NATIVE_DEFAULT_PROVIDERS.has(provider);
+          const useNative = forceHeadless
+            ? false
+            : params.native !== undefined
+              ? params.native
+              : roleCfg?.native !== undefined
+                ? (ctx.mode === 'tui' ? roleCfg.native : false)
+                : config.native !== undefined
+                  ? (ctx.mode === 'tui' ? config.native : false)
+                  : defaultNative;
           // 启动任何 worker 或预留看板之前先校验显式 skills，失败时不留空进程。
           const resolvedSkills = resolveWorkerSkills({
             config,
@@ -3600,7 +3744,6 @@ export default function (pi: ExtensionAPI) {
             const managedIdentity = _identity?.id === started.id && typeof _identity.generation === 'string' && _identity.generation ? { id: started.id, generation: _identity.generation } : undefined;
             if (managedIdentity) {
               managedIdentities.set(started.id, managedIdentity);
-              missingGenerationCloseAttempts.delete(workerKey(started.id));
             } else managedIdentities.delete(started.id);
             if (operation) operation.id = started.id;
             if (stopping || epoch !== sessionEpoch) {
@@ -3693,6 +3836,9 @@ export default function (pi: ExtensionAPI) {
         const targetId = resolved.id;
 
         if (params.op === 'send') {
+          if (!resolved.task && resolved.retired?.detached) {
+            throw new Error(`Worker ${targetId} was detached after an unconfirmed close and cannot receive messages. Start a fresh worker with perch op=start instead.`);
+          }
           const rawMessage = params.text ?? params.prompt;
           if (!rawMessage || !rawMessage.trim()) throw new Error('perch send requires non-empty text');
           if ((params.item !== undefined) !== (params.boardRole !== undefined)) {
@@ -4000,6 +4146,9 @@ export default function (pi: ExtensionAPI) {
           return emitRead(['history', epoch, ctx.sessionManager.getSessionId(), targetId, params.all === true, params.limit ?? null], details, [version, details], params.full === true, summary);
         }
         if (params.op === 'resume') {
+          if (!resolved.task && resolved.retired?.detached) {
+            throw new Error(`Worker ${targetId} was detached after an unconfirmed close and cannot be resumed. Start a fresh worker with perch op=start instead.`);
+          }
           const ref = resolved.retired ?? resolved.task;
           const resumeRole = ref?.role;
           const resumeRoleCfg = resumeRole ? config.roles[resumeRole] : undefined;
@@ -4790,7 +4939,8 @@ export default function (pi: ExtensionAPI) {
       } catch { /* 未确认关闭不能释放看板绑定。 */ }
     }));
     await boardBridge.drain();
-    const preserveWorkers = [...new Set([...tasks.keys(), ...ownedSessions, ...uncertainWorkers, ...uncertainCloses, ...closingWorkers])]
+    const detachedWorkers = [...retiredWorkers.values()].filter(r => r.detached).map(r => r.id);
+    const preserveWorkers = [...new Set([...tasks.keys(), ...ownedSessions, ...uncertainWorkers, ...uncertainCloses, ...closingWorkers, ...detachedWorkers])]
       .filter(id => !confirmedClosed.has(workerKey(id)));
     for (const root of ownedBoardRoots) recoverBoard(root, 'Director session shut down.', 'all', ctx, preserveWorkers);
     ownedBoardRoots.clear();
@@ -4801,7 +4951,6 @@ export default function (pi: ExtensionAPI) {
     lastReviewedHash.clear();
     tasks.clear();
     retiredWorkers.clear();
-    missingGenerationCloseAttempts.clear();
     warnedPromptMessages.clear();
     rightPaneStack.length = 0;
     boardBridge.close();
