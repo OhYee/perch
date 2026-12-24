@@ -210,6 +210,17 @@ export function createBoardBridge(uid: number) {
     revoke(token: string): void {
       grants.delete(token);
     },
+    // 撤销指定 worker 名下的全部看板桥接 token，防止关闭或交接后继续持牌写入。
+    revokeWorker(worker: string): number {
+      let removed = 0;
+      for (const [token, grant] of grants.entries()) {
+        if (sameWorkerIdentity(grant.worker, worker)) {
+          grants.delete(token);
+          removed += 1;
+        }
+      }
+      return removed;
+    },
     close(): void {
       closed = true;
       grants.clear();
