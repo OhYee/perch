@@ -595,3 +595,71 @@ process.stdin.on('end', () => {
   assert.ok(agySend?.stdin.includes('AGY read_file 必须传绝对路径（含工作目录前缀）'), 'agy worker first turn must include read_file absolute path hint');
   assert.ok(agySend?.stdin.startsWith('check src/index.ts'));
 });
+
+test('AGY managed start/list/close/resume persist and return native conversationId across active and retired states', async t => {
+  const nativeConvId = 'dddddddd-eeee-4fff-8aaa-111111111111';
+  const script = `#!${process.execPath}
+const { appendFileSync, readFileSync, writeFileSync } = require('node:fs');
+const rawArgs = process.argv.slice(2);
+const guard = rawArgs[0] === '--perch-internal-managed' ? JSON.parse(rawArgs[1]) : undefined;
+const args = guard ? rawArgs.slice(2) : rawArgs;
+appendFileSync(process.env.MOCK_PERCH_LOG, JSON.stringify({ args }) + '\\n');
+const state = JSON.parse(readFileSync(process.env.MOCK_PERCH_STATE, 'utf8'));
+const cmd = args[0];
+const id = 'agy:11111111-2222-4333-8444-555555555555';
+if (cmd === 'start') {
+  state.sessions = [{ id, provider: 'agy', kind: 'session', cwd: process.cwd(), status: 'idle', conversationId: ${JSON.stringify(nativeConvId)}, send: true, history: true, wait: true, close: true }];
+  writeFileSync(process.env.MOCK_PERCH_STATE, JSON.stringify(state));
+  console.log(JSON.stringify({ id, provider: 'agy', conversationId: ${JSON.stringify(nativeConvId)}, _identity: { id, generation: 'gen-1' } }));
+  process.exit(0);
+}
+if (cmd === 'resume') {
+  state.sessions = [{ id, provider: 'agy', kind: 'session', cwd: process.cwd(), status: 'idle', conversationId: ${JSON.stringify(nativeConvId)}, send: true, history: true, wait: true, close: true }];
+  writeFileSync(process.env.MOCK_PERCH_STATE, JSON.stringify(state));
+  console.log(JSON.stringify({ id, provider: 'agy', conversationId: ${JSON.stringify(nativeConvId)}, _identity: { id, generation: 'gen-2' } }));
+  process.exit(0);
+}
+if (cmd === 'list') {
+  console.log(JSON.stringify(state.sessions));
+  process.exit(0);
+}
+if (cmd === 'send') {
+  console.log(JSON.stringify({ accepted: true }));
+  process.exit(0);
+}
+if (cmd === 'wait') {
+  console.log(JSON.stringify({ id: args[1], status: 'completed' }));
+  process.exit(0);
+}
+if (cmd === 'history') {
+  console.log(JSON.stringify([{ role: 'user', text: 'hi' }, { role: 'assistant', text: 'ok' }]));
+  process.exit(0);
+}
+if (cmd === 'close') {
+  state.sessions = [];
+  writeFileSync(process.env.MOCK_PERCH_STATE, JSON.stringify(state));
+  console.log(JSON.stringify({ id: args[1], closed: true }));
+  process.exit(0);
+}
+process.exit(0);
+`;
+  const h = await createExtensionHarness(t, { fakePerchScript: script });
+  const perch = h.tools.get('perch');
+
+  const started = await perch.execute('agym-start', {
+    op: 'start', provider: 'agy', native: false, name: 'agy-mgr', boardAutoCreate: false, prompt: 'hello', notify: false,
+  }, undefined, undefined, h.ctx);
+  assert.equal(started.details.conversationId, nativeConvId);
+
+  const activeList = await perch.execute('agym-list-1', { op: 'list', owned: true, full: true }, undefined, undefined, h.ctx);
+  assert.equal(activeList.details[0].conversationId, nativeConvId);
+
+  await perch.execute('agym-close', { op: 'close', id: 'agy-mgr', force: true }, undefined, undefined, h.ctx);
+
+  const retiredList = await perch.execute('agym-list-2', { op: 'list', owned: true, full: true }, undefined, undefined, h.ctx);
+  assert.equal(retiredList.details[0].state, 'stopped');
+  assert.equal(retiredList.details[0].conversationId, nativeConvId, 'retired AGY worker retains conversationId in op=list');
+
+  const resumed = await perch.execute('agym-resume', { op: 'resume', id: 'agy-mgr' }, undefined, undefined, h.ctx);
+  assert.equal(resumed.details.conversationId, nativeConvId);
+});

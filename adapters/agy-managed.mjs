@@ -256,7 +256,9 @@ async function request(id, method, params, expectedGeneration) {
       if (row?.id !== id || row._agy !== 'managed' || row.provider !== 'agy' || row._socket !== path ||
           row._protocolVersion !== protocolVersion || row._generation !== generation || !statuses.has(row.status) ||
           !Number.isSafeInteger(row.pid) || row.pid <= 0 || typeof row.cwd !== 'string' || !isAbsolute(row.cwd) ||
-          !(row.title === null || typeof row.title === 'string') || row.historyMode !== 'live' ||
+          !(row.title === null || typeof row.title === 'string') ||
+          !(row.conversationId === undefined || opaqueId(row.conversationId)) ||
+          row.historyMode !== 'live' ||
           row.send !== true || row.history !== true || row.wait !== true || row.close !== true) return finish('identity');
       if (method === 'info') return finish(null, row, false);
       clearTimeout(timer);
@@ -346,6 +348,7 @@ export async function savedSession(id) {
   const saved = await descriptor(id);
   if (!saved) return;
   return { id, provider: 'agy', cwd: saved.cwd, title: null, status: 'stopped', _agy: 'managed',
+    ...(opaqueId(saved.sessionId) ? { conversationId: saved.sessionId } : {}),
     send: false, history: false, wait: false, close: false, sendReason: problems.closed, historyReason: problems.closed };
 }
 

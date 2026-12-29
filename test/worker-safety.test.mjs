@@ -2,7 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter, once } from 'node:events';
 import { spawn } from 'node:child_process';
-import { canAutoReap, confirmedChildClose, isForceHeadless, managedCloseArgs, matchingNativeSessions, observeCloseState, pendingNativeRole, waitForChildExit } from '../worker-safety.mjs';
+import { mkdtemp, rm, utimes, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { canAutoReap, confirmedChildClose, createExtensionDriftDetector, findWorktreeWriteConflict, formatWorktreeWriteConflict, isForceHeadless, managedCloseArgs, matchingNativeSessions, observeCloseState, pendingNativeRole, waitForChildExit } from '../worker-safety.mjs';
 
 const rows = [
   { id: 'omp:a', kind: 'session', send: true, cwd: '/same', pid: 11, launchId: 'first', model: 'medium' },
@@ -142,4 +145,57 @@ test('isForceHeadless recognizes 1 and true case-insensitively and ignores other
   assert.equal(isForceHeadless({ PERCH_FORCE_HEADLESS: '0' }), false);
   assert.equal(isForceHeadless({ PERCH_FORCE_HEADLESS: 'false' }), false);
   assert.equal(isForceHeadless({}), false);
+});
+
+test('createExtensionDriftDetector throttles stat checks and emits [STALE_EXTENSION] on version or content drift', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'perch-drift-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const pkgPath = join(dir, 'package.json');
+  await writeFile(pkgPath, JSON.stringify({ name: 'perch', version: '0.5.7' }));
+
+  let clock = 100_000;
+  const detector = createExtensionDriftDetector({ packageJsonPath: pkgPath, intervalMs: 60_000, now: () => clock });
+  assert.equal(detector.loadedVersion, '0.5.7');
+  assert.equal(detector.check(), undefined);
+
+  // Update package.json on disk with new version and bumped mtime
+  await writeFile(pkgPath, JSON.stringify({ name: 'perch', version: '0.5.8' }));
+  await utimes(pkgPath, new Date(clock / 1000 + 5), new Date(clock / 1000 + 5));
+
+  // Within throttle window (<60s): returns cached undefined without re-statting
+  clock += 30_000;
+  assert.equal(detector.check(), undefined);
+
+  // After throttle window (>=60s): detects drift and emits single-line [STALE_EXTENSION] warning
+  clock += 30_001;
+  assert.equal(
+    detector.check(),
+    '[STALE_EXTENSION] Loaded perch extension v0.5.7 differs from installed v0.5.8; start a new session or reload to pick up fixes.',
+  );
+
+  // Within next throttle window: keeps returning cached notice
+  clock += 10_000;
+  assert.match(detector.check() ?? '', /\[STALE_EXTENSION\] Loaded perch extension v0\.5\.7 differs from installed v0\.5\.8/);
+
+  // Revert back to original content & advance past throttle -> clears notice
+  await writeFile(pkgPath, JSON.stringify({ name: 'perch', version: '0.5.7' }));
+  await utimes(pkgPath, new Date(clock / 1000 + 20), new Date(clock / 1000 + 20));
+  clock += 60_001;
+  assert.equal(detector.check(), undefined);
+
+  // Same version string but different content hash -> still flags drift
+  await writeFile(pkgPath, JSON.stringify({ name: 'perch', version: '0.5.7', description: 'hotfixed' }));
+  await utimes(pkgPath, new Date(clock / 1000 + 40), new Date(clock / 1000 + 40));
+  clock += 60_001;
+  assert.match(detector.check() ?? '', /^\[STALE_EXTENSION\] Loaded perch extension v0\.5\.7 differs from installed package\.json;/);
+});
+
+test('findWorktreeWriteConflict respects decoupled writeRoot and null lock release', () => {
+  const tasks = [
+    { id: 'omp:1', name: 'doc-w', role: 'writer', state: 'running', repoRoot: '/repo/ai-codex', writeRoot: '/tmp/outside-docs' },
+    { id: 'omp:2', name: 'ro-w', role: 'coder', state: 'running', repoRoot: '/repo/ai-codex', writeRoot: null },
+  ];
+  assert.equal(findWorktreeWriteConflict(tasks, '/repo/ai-codex', 'coder'), null);
+  assert.equal(findWorktreeWriteConflict(tasks, '/tmp/outside-docs', 'writer')?.id, 'omp:1');
+  assert.match(formatWorktreeWriteConflict(tasks[0], '/tmp/outside-docs'), /writeCwd=/);
 });

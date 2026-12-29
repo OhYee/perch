@@ -914,9 +914,12 @@ function truncateUtf8Safe(text, maxBytes) {
   return { text: text.slice(0, end), truncated: true };
 }
 
-/** @param {string} name @param {string} filePath @returns {string} */
-function formatSkillHeader(name, filePath) {
-  return `[Skill: ${name} | ${filePath}]\n以下为预加载的 \`${name}\` 技能主入口（路径：\`${filePath}\`），请严格遵循其中规则；如需查阅同目录 \`references/\` 或 \`scripts/\`，请直接基于该路径所在目录按需读取。`;
+/** @param {string} name @param {string} filePath @param {boolean} [truncated] @returns {string} */
+function formatSkillHeader(name, filePath, truncated = false) {
+  if (truncated) {
+    return `[Skill: ${name} | ${filePath}]\n以下为预加载的 \`${name}\` 技能主入口（路径：\`${filePath}\`），因长度限制已截断；如需未展示部分或同目录 \`references/\` / \`scripts/\`，请按需读取。`;
+  }
+  return `[Skill: ${name} | ${filePath}]\n以下已内联本轮必需 skill 规则（\`${name}\`，来源：\`${filePath}\`），直接遵循无需重复读取 \`SKILL.md\`（即使系统提示要求先读 \`SKILL.md\` 也无需重读；仅需按需读取同目录 \`references/\` 或 \`scripts/\` 下子文档）。`;
 }
 
 /** @param {string} name @param {string} filePath @param {string} notice @returns {string} */
@@ -1053,29 +1056,32 @@ export function resolveWorkerSkills(params = {}) {
     let reservedForRest = 0;
     for (let j = i + 1; j < loaded.length; j++) reservedForRest += 2 + compactSizes[j];
 
-    const header = formatSkillHeader(entry.name, entry.filePath);
-    const headerBytes = Buffer.byteLength(header, 'utf8');
+    const fullHeader = formatSkillHeader(entry.name, entry.filePath, false);
+    const fullHeaderBytes = Buffer.byteLength(fullHeader, 'utf8');
+    const truncatedHeader = formatSkillHeader(entry.name, entry.filePath, true);
+    const truncatedHeaderBytes = Buffer.byteLength(truncatedHeader, 'utf8');
     const noticeBytes = Buffer.byteLength(entry.notice, 'utf8');
     const noticeInline = `\n\n${entry.notice}`;
     const noticeInlineBytes = Buffer.byteLength(noticeInline, 'utf8');
     const availBlockBytes = MAX_SKILLS_TOTAL_BYTES - usedBytes - sepBytes - reservedForRest;
-    const contentBudget = Math.min(MAX_SKILL_FILE_BYTES, availBlockBytes - headerBytes - 2);
+    const fullContentBudget = Math.min(MAX_SKILL_FILE_BYTES, availBlockBytes - fullHeaderBytes - 2);
+    const truncatedContentBudget = Math.min(MAX_SKILL_FILE_BYTES, availBlockBytes - truncatedHeaderBytes - 2);
 
     let content;
     let truncated = entry.fileTruncated;
     let block;
-    if (!entry.fileTruncated && Buffer.byteLength(entry.cleaned, 'utf8') <= contentBudget) {
+    if (!entry.fileTruncated && Buffer.byteLength(entry.cleaned, 'utf8') <= fullContentBudget) {
       content = entry.cleaned;
-      block = content ? `${header}\n\n${content}` : header;
-    } else if (contentBudget >= noticeBytes) {
+      block = content ? `${fullHeader}\n\n${content}` : fullHeader;
+    } else if (truncatedContentBudget >= noticeBytes) {
       truncated = true;
-      if (contentBudget > noticeInlineBytes) {
-        const sliced = truncateUtf8Safe(entry.cleaned, contentBudget - noticeInlineBytes).text.trimEnd();
+      if (truncatedContentBudget > noticeInlineBytes) {
+        const sliced = truncateUtf8Safe(entry.cleaned, truncatedContentBudget - noticeInlineBytes).text.trimEnd();
         content = sliced ? `${sliced}${noticeInline}` : entry.notice;
       } else {
         content = entry.notice;
       }
-      block = `${header}\n\n${content}`;
+      block = `${truncatedHeader}\n\n${content}`;
     } else {
       truncated = true;
       content = entry.notice;

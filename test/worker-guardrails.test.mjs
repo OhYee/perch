@@ -114,6 +114,13 @@ process.stdin.on('end', () => {
     const finishSend = () => {
       const latest = JSON.parse(readFileSync(stateFile, 'utf8'));
       const session = latest.sessions.find(s => s.id === id);
+      if (session && session.status === 'running' && latest.queuedSendIds && latest.queuedSendIds.includes(id)) {
+        latest.histories[id] = latest.histories[id] || [];
+        latest.histories[id].push({ role: 'user', text: stdin });
+        writeFileSync(stateFile, JSON.stringify(latest));
+        console.log(JSON.stringify({ accepted: true, queued: true, queueLength: 1 }));
+        process.exit(0);
+      }
       if (session && session.status === 'running' && !args.includes('--steer')) {
         console.log(JSON.stringify({ accepted: false }));
         process.stderr.write('OMP session is busy\\n');
@@ -625,9 +632,13 @@ test('Guardrail C2: perch send busy error, single-slot queue FIFO auto-delivery,
 
   // Complete turn 1 -> watcher automatically delivers queued follow-up as turn 2!
   // Note: sendCalls[0] is initial turn 1, sendCalls[1] is the rejected busy send, sendCalls[2] is the auto-delivered queued follow-up.
-  // Wait for turn 2's watcher (`wait` #2) so deliverPrompt has finished marking task.state='running' before q-3 enqueues.
+  // The first watcher can retry. Only a wait after the follow-up send belongs to turn 2.
   await h.release(id, { status: 'completed', reply: 'reply 1' });
-  await until(async () => (await h.calls()).filter(c => c.args[0] === 'wait' && c.args[1] === id).length >= 2);
+  await until(async () => {
+    const calls = (await h.calls()).filter(c => c.args[1] === id);
+    const followUp = calls.findIndex(c => c.args[0] === 'send' && c.stdin === 'queued follow-up');
+    return followUp >= 0 && calls.slice(followUp + 1).some(c => c.args[0] === 'wait');
+  });
   const sendCalls = (await h.calls()).filter(c => c.args[0] === 'send' && c.args[1] === id);
   assert.equal(sendCalls.length, 3);
   assert.equal(sendCalls[2].stdin, 'queued follow-up');
@@ -1107,4 +1118,316 @@ test('P1-3 (alreadyObserved): watcher still delivers queuedNotDelivered notice a
   await until(() => h.messages.some(m => m.content.includes('cleared and not delivered')));
   const notice = h.messages.find(m => m.content.includes('cleared and not delivered'));
   assert.equal(notice.details.workers[0].queuedNotDelivered, 1);
+});
+
+test('op=close accepts optional reason audit note while start/send/resume still require allowSharedWorktree=true', async t => {
+  const h = await createGuardrailHarness(t);
+  const perch = h.tools.get('perch');
+
+  // start / send without allowSharedWorktree=true still reject reason
+  await assert.rejects(
+    perch.execute('r-start-bad', { op: 'start', role: 'scout', prompt: 'hi', reason: 'not allowed here' }, undefined, undefined, h.ctx),
+    /reason is only supported alongside allowSharedWorktree=true/,
+  );
+
+  const w1 = await perch.execute('r-start-1', { op: 'start', role: 'scout', name: 'close-reason-w', prompt: 'work' }, undefined, undefined, h.ctx);
+  const itemId = w1.details.boardItem;
+  assert.ok(itemId);
+
+  // close with non-string reason still rejected
+  await assert.rejects(
+    perch.execute('r-close-bad', { op: 'close', id: 'close-reason-w', force: true, reason: 123 }, undefined, undefined, h.ctx),
+    /reason must be a string/,
+  );
+
+  // close with harmless reason succeeds and records closeReason in receipt + board release note
+  const closed = await perch.execute('r-close-ok', {
+    op: 'close', id: 'close-reason-w', force: true, reason: 'task completed and merged',
+  }, undefined, undefined, h.ctx);
+  assert.equal(closed.details.closed, true);
+  assert.equal(closed.details.closeReason, 'task completed and merged');
+
+  const store = new BoardStore(boardPath(h.sessionFile));
+  t.after(() => store.close());
+  const item = store.snapshot().items.find(i => i.id === itemId);
+  assert.ok(item.history.some(entry => String(entry.text ?? '').includes('task completed and merged')));
+});
+
+test('writeCwd and readOnly decouple worktree write lock from initial cwd while preserving conflict protection', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'perch-write-cwd-'));
+  const mainRepo = join(root, 'ai-codex');
+  const outsideDir = join(root, 'external-docs');
+  const outsideSub = join(outsideDir, 'nested');
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  await mkdir(mainRepo, { recursive: true });
+  await mkdir(outsideSub, { recursive: true });
+  execFileSync('git', ['init', '-b', 'main', mainRepo]);
+  execFileSync('git', ['-C', mainRepo, 'config', 'user.email', 'test@example.com']);
+  execFileSync('git', ['-C', mainRepo, 'config', 'user.name', 'Test']);
+  await writeFile(join(mainRepo, 'README.md'), 'init\n');
+  execFileSync('git', ['-C', mainRepo, 'add', '.']);
+  execFileSync('git', ['-C', mainRepo, 'commit', '-m', 'init']);
+
+  const h = await createGuardrailHarness(t, { cwd: mainRepo });
+  const perch = h.tools.get('perch');
+
+  // Validation: writeCwd/readOnly rejected on unsupported ops and when combined
+  await assert.rejects(
+    perch.execute('wc-bad-op', { op: 'list', writeCwd: outsideDir }, undefined, undefined, h.ctx),
+    /writeCwd is only supported for perch start, send, or resume/,
+  );
+  await assert.rejects(
+    perch.execute('wc-both', { op: 'start', role: 'writer', cwd: mainRepo, writeCwd: outsideDir, readOnly: true, prompt: 'x' }, undefined, undefined, h.ctx),
+    /readOnly=true and writeCwd cannot be combined/,
+  );
+
+  // 1. Writer starts with cwd=ai-codex but writeCwd=outsideDir -> locks outsideDir, NOT ai-codex!
+  const wDoc = await perch.execute('wc-1', {
+    op: 'start', role: 'writer', name: 'gpu-design-doc', cwd: mainRepo, writeCwd: outsideDir, prompt: 'write external doc',
+  }, undefined, undefined, h.ctx);
+  assert.equal(wDoc.details.writeCwd, outsideDir);
+
+  // Another writer in ai-codex succeeds without conflict!
+  const wCode = await perch.execute('wc-2', {
+    op: 'start', role: 'coder', name: 'codex-editor', cwd: mainRepo, prompt: 'edit repo',
+  }, undefined, undefined, h.ctx);
+  assert.ok(wCode.details.id);
+
+  // A third writer targeting the SAME outsideDir IS still blocked by WORKTREE_WRITE_CONFLICT!
+  await assert.rejects(
+    perch.execute('wc-3', {
+      op: 'start', role: 'writer', name: 'dup-doc', cwd: mainRepo, writeCwd: outsideDir, prompt: 'edit same external doc',
+    }, undefined, undefined, h.ctx),
+    /WORKTREE_WRITE_CONFLICT: worker gpu-design-doc/,
+  );
+
+  // Anti-bypass: pointing writeCwd to a nonexistent subdir inside ai-codex still resolves to ai-codex and conflicts with codex-editor!
+  await assert.rejects(
+    perch.execute('wc-4', {
+      op: 'start', role: 'writer', name: 'bypass-attempt', cwd: outsideDir, writeCwd: join(mainRepo, 'brand-new-dir', 'deep'), prompt: 'try bypass',
+    }, undefined, undefined, h.ctx),
+    /WORKTREE_WRITE_CONFLICT: worker codex-editor/,
+  );
+
+  // 2. Switching codex-editor via steer+readOnly=true immediately releases the ai-codex write lock!
+  await perch.execute('wc-5', {
+    op: 'send', id: 'codex-editor', text: 'just review read-only now', steer: true, readOnly: true,
+  }, undefined, undefined, h.ctx);
+  const wCode2 = await perch.execute('wc-6', {
+    op: 'start', role: 'coder', name: 'codex-editor-2', cwd: mainRepo, prompt: 'now I can edit ai-codex',
+  }, undefined, undefined, h.ctx);
+  assert.ok(wCode2.details.id);
+
+  // 3. Switching codex-editor-2 to writeCwd=outsideSub (still different from outsideDir non-git dir) releases ai-codex lock!
+  await perch.execute('wc-7', {
+    op: 'send', id: 'codex-editor-2', text: 'redirect to outsideSub', steer: true, writeCwd: outsideSub,
+  }, undefined, undefined, h.ctx);
+  const wCode3 = await perch.execute('wc-8', {
+    op: 'start', role: 'coder', name: 'codex-editor-3', cwd: mainRepo, prompt: 'ai-codex free again',
+  }, undefined, undefined, h.ctx);
+  assert.ok(wCode3.details.id);
+});
+
+test('P1-2: running AGY queued send, backend queued send, and running op=resume cannot prematurely release active write lock', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'perch-p12-lock-'));
+  const mainRepo = join(root, 'repo');
+  const outsideDir = join(root, 'outside');
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  await mkdir(mainRepo, { recursive: true });
+  await mkdir(outsideDir, { recursive: true });
+  execFileSync('git', ['init', '-b', 'main', mainRepo]);
+  execFileSync('git', ['-C', mainRepo, 'config', 'user.email', 'test@example.com']);
+  execFileSync('git', ['-C', mainRepo, 'config', 'user.name', 'Test']);
+  await writeFile(join(mainRepo, 'README.md'), 'init\n');
+  execFileSync('git', ['-C', mainRepo, 'add', '.']);
+  execFileSync('git', ['-C', mainRepo, 'commit', '-m', 'init']);
+
+  await mkdir(join(mainRepo, '.perch'), { recursive: true });
+  await writeFile(join(mainRepo, '.perch', 'config.yml'), `
+roles:
+  agy_writer:
+    provider: agy
+    writeCapability: true
+`);
+
+  const h = await createGuardrailHarness(t, { cwd: mainRepo });
+  const perch = h.tools.get('perch');
+
+  // 1. Start running managed AGY writer in mainRepo
+  const agyW = await perch.execute('p12-agy-1', {
+    op: 'start', role: 'agy_writer', name: 'agy-w', cwd: mainRepo, prompt: 'editing repo',
+  }, undefined, undefined, h.ctx);
+  assert.ok(agyW.details.id.startsWith('agy:'));
+
+  // Attempting to downgrade/re-scope running AGY via send (with or without steer) MUST fail and keep mainRepo locked!
+  await assert.rejects(
+    perch.execute('p12-agy-send-ro', { op: 'send', id: 'agy-w', text: 'be read only', readOnly: true }, undefined, undefined, h.ctx),
+    /Cannot change writeCwd or readOnly while managed AGY worker/,
+  );
+  await assert.rejects(
+    perch.execute('p12-agy-steer-wc', { op: 'send', id: 'agy-w', text: 'move lock', steer: true, writeCwd: outsideDir }, undefined, undefined, h.ctx),
+    /Cannot change writeCwd or readOnly while managed AGY worker/,
+  );
+  // mainRepo write lock MUST still be held by agy-w!
+  await assert.rejects(
+    perch.execute('p12-agy-conflict', { op: 'start', role: 'coder', name: 'other-1', cwd: mainRepo, prompt: 'conflict' }, undefined, undefined, h.ctx),
+    /WORKTREE_WRITE_CONFLICT: worker agy-w/,
+  );
+
+  // 2. Attempting to change write scope via op=resume on a running worker MUST fail and keep mainRepo locked!
+  await assert.rejects(
+    perch.execute('p12-resume-ro', { op: 'resume', id: 'agy-w', readOnly: true }, undefined, undefined, h.ctx),
+    /Cannot change writeCwd or readOnly via perch op=resume while worker .* is still running/,
+  );
+  await assert.rejects(
+    perch.execute('p12-resume-wc', { op: 'resume', id: 'agy-w', writeCwd: outsideDir }, undefined, undefined, h.ctx),
+    /Cannot change writeCwd or readOnly via perch op=resume while worker .* is still running/,
+  );
+  await assert.rejects(
+    perch.execute('p12-resume-still-locked', { op: 'start', role: 'coder', name: 'other-2', cwd: mainRepo, prompt: 'still locked' }, undefined, undefined, h.ctx),
+    /WORKTREE_WRITE_CONFLICT: worker agy-w/,
+  );
+
+  // Close agy-w to free mainRepo for backend-queued non-AGY test
+  await perch.execute('p12-close-agy', { op: 'close', id: 'agy-w', force: true }, undefined, undefined, h.ctx);
+
+  // 3. Non-AGY running writer whose backend returns { accepted: true, queued: true } MUST NOT release mainRepo lock!
+  const ompW = await perch.execute('p12-omp-1', {
+    op: 'start', role: 'coder', name: 'omp-q', cwd: mainRepo, prompt: 'editing repo',
+  }, undefined, undefined, h.ctx);
+  const state = JSON.parse(await readFile(h.stateFile, 'utf8'));
+  state.queuedSendIds = [ompW.details.id];
+  await writeFile(h.stateFile, JSON.stringify(state));
+
+  await assert.rejects(
+    perch.execute('p12-omp-qsend', { op: 'send', id: 'omp-q', text: 'queued follow-up', steer: true, readOnly: true }, undefined, undefined, h.ctx),
+    /queued behind the active turn.*original write lock remains held/i,
+  );
+  await assert.rejects(
+    perch.execute('p12-omp-conflict', { op: 'start', role: 'coder', name: 'other-3', cwd: mainRepo, prompt: 'still blocked' }, undefined, undefined, h.ctx),
+    /WORKTREE_WRITE_CONFLICT: worker omp-q/,
+  );
+});
+
+for (const provider of ['claude', 'codex']) {
+  test(`${provider} rejects a scoped steer before the bridge can enqueue it`, async t => {
+    const h = await createGuardrailHarness(t);
+    const perch = h.tools.get('perch');
+    await mkdir(join(h.cwd, '.perch'), { recursive: true });
+    await writeFile(join(h.cwd, '.perch', 'config.yml'), `roles:\n  scoped_writer:\n    provider: ${provider}\n    writeCapability: true\n`);
+    const { details: { id } } = await perch.execute('start', {
+      op: 'start', role: 'scoped_writer', name: 'active', prompt: 'edit here',
+    }, undefined, undefined, h.ctx);
+    assert.ok(id.startsWith(`${provider}:`));
+    await h.updateState(state => { state.queuedSendIds = [id]; });
+    await assert.rejects(perch.execute('redirect', {
+      op: 'send', id, text: 'edit elsewhere', steer: true, writeCwd: h.home,
+    }, undefined, undefined, h.ctx), /queue=true/);
+    assert.equal((await h.calls()).some(call => call.args[0] === 'send' && call.stdin.includes('edit elsewhere')), false);
+    await assert.rejects(perch.execute('conflict', {
+      op: 'start', role: 'writer', prompt: 'edit here too',
+    }, undefined, undefined, h.ctx), /WORKTREE_WRITE_CONFLICT: worker active/);
+  });
+}
+
+test('ordinary OMP admission moves the lock when the local running state lags behind', async t => {
+  const h = await createGuardrailHarness(t);
+  const perch = h.tools.get('perch');
+  const { details: { id } } = await perch.execute('start', {
+    op: 'start', role: 'writer', name: 'moving', prompt: 'edit here',
+  }, undefined, undefined, h.ctx);
+  await h.updateState(state => { state.sessions.find(s => s.id === id).status = 'idle'; });
+  await perch.execute('redirect', { op: 'send', id, text: 'edit elsewhere', writeCwd: h.home }, undefined, undefined, h.ctx);
+  await assert.rejects(perch.execute('conflict', {
+    op: 'start', role: 'writer', writeCwd: h.home, prompt: 'same target',
+  }, undefined, undefined, h.ctx), /WORKTREE_WRITE_CONFLICT: worker moving/);
+  await perch.execute('free', { op: 'start', role: 'writer', prompt: 'original directory' }, undefined, undefined, h.ctx);
+});
+
+test('failed rebinding and rejected sends leave the previous write target intact', async t => {
+  const h = await createGuardrailHarness(t);
+  const perch = h.tools.get('perch');
+  const { details: { id } } = await perch.execute('start', {
+    op: 'start', role: 'writer', name: 'original', writeCwd: h.home, prompt: 'edit elsewhere',
+  }, undefined, undefined, h.ctx);
+  await h.updateState(state => { state.sessions.find(s => s.id === id).status = 'idle'; });
+  await perch.execute('wait', { op: 'wait', id, timeout: 0 }, undefined, undefined, h.ctx);
+  await assert.rejects(perch.execute('rebind', {
+    op: 'send', id, text: 'review', item: 'missing-item', boardRole: 'execute', readOnly: true,
+  }, undefined, undefined, h.ctx), /item/i);
+  await h.updateState(state => { state.sessions.find(s => s.id === id).status = 'running'; });
+  await assert.rejects(perch.execute('rejected', {
+    op: 'send', id, text: 'redirect', writeCwd: h.cwd,
+  }, undefined, undefined, h.ctx), /busy/i);
+  await perch.execute('owner', { op: 'start', name: 'other', role: 'writer', writeCwd: h.home, prompt: 'edit' }, undefined, undefined, h.ctx);
+  await assert.rejects(perch.execute('retry', { op: 'send', id, text: 'continue' }, undefined, undefined, h.ctx), /WORKTREE_WRITE_CONFLICT: worker other/);
+});
+
+test('a read-only turn does not disable write protection on the next ordinary send', async t => {
+  const h = await createGuardrailHarness(t);
+  const perch = h.tools.get('perch');
+  const { details: { id } } = await perch.execute('start', {
+    op: 'start', role: 'writer', name: 'reader', writeCwd: h.home, prompt: 'edit',
+  }, undefined, undefined, h.ctx);
+  await perch.execute('review', { op: 'send', id, steer: true, readOnly: true, text: 'review' }, undefined, undefined, h.ctx);
+  await h.updateState(state => { state.sessions.find(s => s.id === id).status = 'idle'; });
+  await perch.execute('wait', { op: 'wait', id, timeout: 0 }, undefined, undefined, h.ctx);
+  await perch.execute('owner', { op: 'start', name: 'other', role: 'writer', writeCwd: h.home, prompt: 'edit' }, undefined, undefined, h.ctx);
+  await assert.rejects(perch.execute('write', { op: 'send', id, text: 'edit again' }, undefined, undefined, h.ctx), /WORKTREE_WRITE_CONFLICT: worker other/);
+});
+
+test('P1-3: writeCwd expands ~/ to HOME and resolves file paths (<repo>/README.md and <repo>/README.md/sub) to repo root', async t => {
+  const h = await createGuardrailHarness(t);
+  const perch = h.tools.get('perch');
+  const tildeRepo = join(h.home, 'tilde-repo');
+  const outsideDir = join(h.root, 'outside-cwd');
+
+  await mkdir(tildeRepo, { recursive: true });
+  await mkdir(outsideDir, { recursive: true });
+  execFileSync('git', ['init', '-b', 'main', tildeRepo]);
+  execFileSync('git', ['-C', tildeRepo, 'config', 'user.email', 'test@example.com']);
+  execFileSync('git', ['-C', tildeRepo, 'config', 'user.name', 'Test']);
+  await writeFile(join(tildeRepo, 'README.md'), 'hello\n');
+  execFileSync('git', ['-C', tildeRepo, 'add', '.']);
+  execFileSync('git', ['-C', tildeRepo, 'commit', '-m', 'init']);
+
+  // Start writer 1 directly in tildeRepo
+  const w1 = await perch.execute('p13-w1', {
+    op: 'start', role: 'coder', name: 'tilde-owner', cwd: tildeRepo, prompt: 'edit tilde-repo',
+  }, undefined, undefined, h.ctx);
+  assert.ok(w1.details.id);
+
+  // 1. writeCwd with ~/ MUST expand to HOME and collide with tilde-owner
+  await assert.rejects(
+    perch.execute('p13-tilde', {
+      op: 'start', role: 'writer', name: 'tilde-dup', cwd: outsideDir, writeCwd: '~/tilde-repo', prompt: 'dup via ~/',
+    }, undefined, undefined, h.ctx),
+    /WORKTREE_WRITE_CONFLICT: worker tilde-owner/,
+  );
+
+  // 2. writeCwd pointing at a file inside repo (<repo>/README.md) MUST resolve to repo root and collide!
+  await assert.rejects(
+    perch.execute('p13-file', {
+      op: 'start', role: 'writer', name: 'file-bypass', cwd: outsideDir, writeCwd: join(tildeRepo, 'README.md'), prompt: 'bypass via file',
+    }, undefined, undefined, h.ctx),
+    /WORKTREE_WRITE_CONFLICT: worker tilde-owner/,
+  );
+
+  // 3. writeCwd pointing at a child under a file (<repo>/README.md/sub) MUST resolve to repo root and collide!
+  await assert.rejects(
+    perch.execute('p13-file-sub', {
+      op: 'start', role: 'writer', name: 'file-sub-bypass', cwd: outsideDir, writeCwd: join(tildeRepo, 'README.md', 'sub'), prompt: 'bypass via file/sub',
+    }, undefined, undefined, h.ctx),
+    /WORKTREE_WRITE_CONFLICT: worker tilde-owner/,
+  );
+
+  // 4. Combined ~/ + file/sub path MUST also expand and resolve to repo root!
+  await assert.rejects(
+    perch.execute('p13-tilde-file-sub', {
+      op: 'start', role: 'writer', name: 'tilde-file-sub', cwd: outsideDir, writeCwd: '~/tilde-repo/README.md/deep', prompt: 'bypass via ~/file/sub',
+    }, undefined, undefined, h.ctx),
+    /WORKTREE_WRITE_CONFLICT: worker tilde-owner/,
+  );
 });

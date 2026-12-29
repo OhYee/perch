@@ -68,15 +68,60 @@ test('native initial prompts cross the launcher as one unchanged provider positi
   await assert.rejects(readFile(marker), { code: 'ENOENT' });
 });
 
-test('Claude native launch uses the same provider option boundary', async t => {
+test('named Tern launch separates linked titles, reuses tabs and preserves Claude arguments', async t => {
   const f = await fixture(t);
-  f.env.SKIP_PROVIDER = '1';
-  const result = f.run('start', 'claude', 'hello', '--native', '--pane', 'tern', '--workspace', 'work', '--tab', 'agents', '--executable', process.execPath, '--model', 'model');
-  assert.equal(result.status, 0, result.stderr);
+  await writeFile(join(f.dir, 'tern'), `#!${process.execPath}
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+const file = process.env.HOME + '/sessions';
+const sessions = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file)) : [];
+const [session] = sessions;
+const [op, kind, target, name] = args;
+let result;
+if (op === 'ls') result = { sessions };
+else if (op === 'new' && kind === 'session') {
+  sessions.push({ id: 7, name: target, linked: true, tabs: [{ name: target, blocks: [{id: 11, focused: true}] }] });
+  result = { session: 7, block: 11 };
+} else if (op === 'rename' && kind === 'session' && target === '7') {
+  if (process.env.FAIL_RENAME) process.exit(1);
+  session.name = name;
+  session.linked = false;
+  result = { session: 7 };
+} else if (op === 'rename' && kind === 'tab') {
+  const tab = session.tabs.find(t => String(t.blocks[0].id) === target);
+  tab.name = name;
+  if (session.linked && session.tabs.length === 1) session.name = name;
+  result = { block: Number(target) };
+} else if (op === 'split' && kind === '11' && target === 'right') result = { block: 12 };
+else if (op === 'new' && kind === 'tab' && target === '7') {
+  session.tabs.push({ blocks: [{id: 13}] });
+  result = { block: 13 };
+} else process.exit(1);
+if (op === 'new' || op === 'split') fs.appendFileSync(process.env.PANE_LOG, JSON.stringify(args) + '\\n');
+fs.writeFileSync(file, JSON.stringify(sessions));
+console.log(JSON.stringify(result));
+`, { mode: 0o755 });
+  const start = tab => {
+    const result = f.run('start', 'claude', 'hello', '--native', '--pane', 'tern', '--workspace', 'work', '--tab', tab, '--executable', process.execPath, '--model', 'model', '--json');
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout).pane;
+  };
+  assert.deepEqual(start('agents'), { backend: 'tern', id: 11 });
+  assert.equal(start('agents').id, 12);
+  assert.equal(start('review').id, 13);
+  const sessions = JSON.parse(await readFile(join(f.dir, 'sessions'), 'utf8'));
+  assert.deepEqual(sessions.map(s => [s.name, ...s.tabs.map(tab => tab.name)]), [['work', 'agents', 'review']]);
   const [args] = await f.panes();
-  assert.deepEqual(args.slice(0, 8), ['--mode', 'right', '--backend', 'tern', '--session', 'work', '--tab', 'agents']);
+  assert.deepEqual(args.slice(0, 5), ['new', 'session', 'work', '--cwd', process.cwd()]);
   assert.deepEqual(args.slice(-7), ['--permission-mode', 'bypassPermissions', '--dangerously-skip-permissions', '--model', 'model', '--', 'hello']);
   assert.deepEqual(await f.providers(), []);
+  await rm(join(f.dir, 'sessions'));
+  f.env.FAIL_RENAME = '1';
+  const partial = f.run('start', 'omp', '--native', '--pane', 'tern', '--workspace', 'work', '--tab', 'agents', '--json');
+  assert.equal(partial.status, 0, partial.stderr);
+  assert.equal(JSON.parse(partial.stdout).pane.id, 11);
+  assert.match(partial.stderr, /pane 11 opened but naming failed/);
+  assert.equal(JSON.parse(await readFile(join(f.dir, 'sessions'), 'utf8'))[0].name, 'work');
 });
 
 test('named Herdr and tmux starts address the requested workspace and tab', async t => {

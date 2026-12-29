@@ -8,7 +8,7 @@
 
 按需选择以下一种安装方式。源码、npm 包和 `perch.mjs` 需要 Node.js 22.13 或更高版本；npm 包和源码还需要 npm。独立二进制运行时不需要 Node.js 或 Bun。Bun 1.4.4 仅用于从源码构建独立产物。
 
-所有方式都需要另行安装并配置所用的 OMP、Codex CLI、Claude Code 或 Antigravity CLI；pane 功能另需 `terminal-pane`，部分示例使用 `jq`。Perch 支持 macOS 和 Linux（Linux 二进制需要 glibc），不支持 Windows 原生运行。会话能力取决于提供方和终端，见下表；Claude 的托管路径尚未实机验证。
+所有方式都需要另行安装并配置所用的 OMP、Codex CLI、Claude Code 或 Antigravity CLI。`--pane tern` 直接使用 `tern`，其他 pane 模式通常需要 `terminal-pane`。部分示例使用 `jq`。Perch 支持 macOS 和 Linux（Linux 二进制需要 glibc），不支持 Windows 原生运行。会话能力取决于提供方和终端，见下表。Claude 的托管路径尚未实机验证。
 
 ### 一键安装
 
@@ -295,7 +295,7 @@ perch start omp --pane herdr --workspace work --tab agents
 perch start omp --pane tmux --workspace work --tab agents
 ```
 
-显示位置只在指定 `--pane` 时生效，需要在 `PATH` 中安装 `terminal-pane`。`tern`、`herdr` 和 `tmux` 均须指定 `--workspace` 和 `--tab`：前两者是工作区和标签页名称，tmux 则是会话和窗口名称。目标不存在就创建；标签页或窗口已存在则在其中新增分屏，不覆盖已有内容。pane 展示同一个会话最近 20 条用户和助手消息，并持续刷新。关掉观察 pane 不等于 `perch close`。
+显示位置只在指定 `--pane` 时生效。`tern`、`herdr` 和 `tmux` 均须指定 `--workspace` 和 `--tab`。前两者使用工作区和标签页名称，tmux 使用会话和窗口名称。目标不存在就创建，标签页或窗口已存在则在其中新增分屏，不覆盖已有内容。`--pane tern` 要求 `PATH` 中有 `tern`，新建工作区与首个标签页可分别命名。pane 展示同一个会话最近 20 条用户和助手消息，并持续刷新。关掉观察 pane 不等于 `perch close`。
 
 总管仍使用返回的会话 `id` 发送消息；`pane` 是展示位置，不是发送目标。如果会话已启动但 pane 打开失败，请保留返回的 `id`，不要重新 `start`。可以在想用的终端执行 `perch view "$id"` 查看已有会话。
 
@@ -361,6 +361,8 @@ rm "<安装结果中的 path>"
 ```
 
 OMP 的 `perch` 工具对未变化的 `history`、`list`、`wait`，以及 `board` 工具对未变化的 `snapshot`，会在重复读取时返回简短提示；指定 `full: true` 可再次读取完整结果。缺少可核对代际的外部会话仍返回完整内容。
+
+写入型 worker 在其他工作树改文件时，可在 OMP 的 `perch` 工具 `start`、`send` 或 `resume` 中传 `writeCwd`，让并发写入检查使用实际目标目录。只读任务可以传 `readOnly: true`。这两项用于协调写入，不限制文件系统权限。
 
 `perch` 工具的 `send` 可传入 `steer: true`：托管 OMP 会尝试中途纠偏，托管 Codex、Claude 和 AGY 会在忙碌时排队。原生 AGY 不支持此选项；投递结果未知时请先检查会话，不要自动重发。
 

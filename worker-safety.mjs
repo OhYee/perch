@@ -1,4 +1,5 @@
-import { realpathSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { isWriteRole } from './perch-config.mjs';
@@ -106,7 +107,7 @@ export function findWorktreeWriteConflict(tasks, targetRoot, targetRole, exclude
   for (const task of list) {
     if (!task || task.state !== 'running') continue;
     if (excludeId && task.id === excludeId) continue;
-    const root = task.repoRoot ?? task.worktreeRoot;
+    const root = task.writeRoot !== undefined ? task.writeRoot : (task.repoRoot ?? task.worktreeRoot);
     if (!root || root !== targetRoot) continue;
     const taskIsWrite = typeof task.isWriteRole === 'boolean'
       ? task.isWriteRole
@@ -120,7 +121,7 @@ export function findWorktreeWriteConflict(tasks, targetRoot, targetRole, exclude
 export function formatWorktreeWriteConflict(conflict, repoRoot) {
   const name = conflict?.name || conflict?.id || 'unknown';
   const id = conflict?.id || 'unknown';
-  return `WORKTREE_WRITE_CONFLICT: worker ${name} (${id}) is currently writing in ${repoRoot}. Wait for it to finish, serialize via perch send, or use an isolated git worktree (pass allowSharedWorktree=true only if directories are strictly disjoint).`;
+  return `WORKTREE_WRITE_CONFLICT: worker ${name} (${id}) is currently writing in ${repoRoot}. Wait for it to finish, serialize via perch send, pass writeCwd="<target-dir>" (or readOnly=true) if not writing to this worktree, or use an isolated git worktree (pass allowSharedWorktree=true only if directories are strictly disjoint).`;
 }
 
 // 防止主控在已有异步 watcher 的同一轮次内短时间忙轮询非阻塞 wait。
@@ -259,4 +260,65 @@ export function extractToolTargetPaths(toolName, input) {
 export function isForceHeadless(env = process.env) {
   const raw = typeof env?.PERCH_FORCE_HEADLESS === 'string' ? env.PERCH_FORCE_HEADLESS.trim().toLowerCase() : '';
   return raw === '1' || raw === 'true';
+}
+
+export const EXTENSION_DRIFT_CHECK_INTERVAL_MS = 60_000;
+
+// 读取并解析 package.json 快照（版本号、mtime、字节大小与内容摘要），读取失败时返回 null。
+function readPackageManifestSnapshot(packageJsonPath) {
+  try {
+    const info = statSync(packageJsonPath);
+    if (!info.isFile()) return null;
+    const raw = readFileSync(packageJsonPath, 'utf8');
+    const parsed = JSON.parse(raw);
+    const version = typeof parsed?.version === 'string' && parsed.version.trim() ? parsed.version.trim() : undefined;
+    if (!version) return null;
+    const hash = createHash('sha256').update(raw).digest('hex');
+    return { version, mtimeMs: info.mtimeMs, size: info.size, hash };
+  } catch {
+    return null;
+  }
+}
+
+// 1. 启动时记录加载时的 package.json 版本、mtime 与内容哈希；
+// 2. 后续调用按节流周期（默认 60s）最多 stat 一次磁盘；
+// 3. 发现版本或内容漂移时返回单行 [STALE_EXTENSION] 提示，读取失败静默降级不破坏主流程。
+export function createExtensionDriftDetector(options = {}) {
+  const packageJsonPath = typeof options?.packageJsonPath === 'string' ? options.packageJsonPath : '';
+  const intervalMs = Number.isFinite(options?.intervalMs) && options.intervalMs >= 0 ? options.intervalMs : EXTENSION_DRIFT_CHECK_INTERVAL_MS;
+  const now = typeof options?.now === 'function' ? options.now : Date.now;
+  const baseline = packageJsonPath ? readPackageManifestSnapshot(packageJsonPath) : null;
+  let lastCheckedAt = baseline ? now() : -Infinity;
+  let lastStatMtimeMs = baseline?.mtimeMs;
+  let lastStatSize = baseline?.size;
+  let lastNotice;
+
+  return {
+    loadedVersion: baseline?.version,
+    check() {
+      if (!baseline || !packageJsonPath) return undefined;
+      const currentTime = now();
+      if (currentTime - lastCheckedAt < intervalMs) return lastNotice;
+      lastCheckedAt = currentTime;
+      try {
+        const info = statSync(packageJsonPath);
+        if (!info.isFile()) return lastNotice;
+        if (info.mtimeMs === lastStatMtimeMs && info.size === lastStatSize) return lastNotice;
+        const latest = readPackageManifestSnapshot(packageJsonPath);
+        if (!latest) return lastNotice;
+        lastStatMtimeMs = latest.mtimeMs;
+        lastStatSize = latest.size;
+        if (latest.version !== baseline.version) {
+          lastNotice = `[STALE_EXTENSION] Loaded perch extension v${baseline.version} differs from installed v${latest.version}; start a new session or reload to pick up fixes.`;
+        } else if (latest.hash !== baseline.hash) {
+          lastNotice = `[STALE_EXTENSION] Loaded perch extension v${baseline.version} differs from installed package.json; start a new session or reload to pick up fixes.`;
+        } else {
+          lastNotice = undefined;
+        }
+      } catch {
+        // 磁盘瞬态异常不破坏正常 tool 调用，沿用上次结果。
+      }
+      return lastNotice;
+    },
+  };
 }

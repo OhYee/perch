@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { close, historyManaged, listManaged, lookupBridge, managedDir, send, start, waitIdle } from '../adapters/agy-managed.mjs';
+import { close, historyManaged, listManaged, lookupBridge, managedDir, savedSession, send, start, waitIdle } from '../adapters/agy-managed.mjs';
 import { createNativeAdapter, listNative, nativeReceiptDirectory } from '../adapters/agy-native.mjs';
 import { list, send as sendAgy } from '../adapters/agy.mjs';
 
@@ -110,6 +110,28 @@ async function expectPending(promise) {
   const pending = Symbol('pending');
   assert.equal(await Promise.race([promise, sleep(100, pending)]), pending);
 }
+
+test('managed Tern viewer waits for readiness in the selected workspace', async t => {
+  const f = await fixture(t);
+  await writeFile(join(process.env.PATH, 'tern'), `#!${process.execPath}
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+const marker = process.env.HOME + '/capture';
+if (args[0] === 'ls') console.log(JSON.stringify({ sessions: [{ id: 7, name: 'work', tabs: [] }] }));
+else if (args.slice(0, 3).join(' ') === 'new tab 7' && args.includes('view')) console.log('{"block":11}');
+else if (args.join(' ') === 'rename tab 11 review --json') console.log('{"block":11}');
+else if (args[0] === 'capture' && args[1] === '11') {
+  fs.appendFileSync(marker, 'x');
+  console.log(fs.readFileSync(marker, 'utf8') === 'x' ? 'starting' : '[as-ready]');
+} else process.exit(1);
+`, { mode: 0o755 });
+  const result = await f.run(['start', 'agy', '--pane', 'tern', '--workspace', 'work', '--tab', 'review', '--json']);
+  const row = json(result);
+  f.own(await lookupBridge(row.id));
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(row.pane, { backend: 'tern', id: 11 });
+  assert.equal(await readFile(join(f.home, 'capture'), 'utf8'), 'xx');
+});
 
 test('managed AGY starts only an empty owned ACP session and preserves provider prompts', async t => {
   const f = await fixture(t);
@@ -1164,4 +1186,47 @@ test('AGY list suppresses ACP hook observations for managed processes but keeps 
   assert.ok(sessions.some(row => row.id === first.id));
   assert.ok(sessions.some(row => row.id === second.id));
   assert.deepEqual(sessions.filter(row => row._nativeSource === 'acp').map(row => row.pid), [externalAgy]);
+});
+
+test('managed AGY exposes native ACP conversationId in start, list, lookupBridge, and savedSession', async t => {
+  const f = await fixture(t);
+  const started = await f.run(['start', 'agy', '--cwd', f.cwd, '--json']);
+  assert.equal(started.status, 0, started.stderr);
+  const receipt = json(started);
+  const id = receipt.id;
+  assert.ok(id.startsWith('agy:'));
+
+  const saved = JSON.parse(await readFile(descriptorPath(f, { id }), 'utf8'));
+  assert.ok(saved.sessionId && saved.sessionId !== id.slice(4), 'ACP sessionId is distinct from perch handle');
+  assert.equal(receipt.conversationId, saved.sessionId, 'start --json exposes AGY native conversationId');
+
+  const listed = json(await f.run(['list', '--provider', 'agy', '--json']));
+  const liveRow = listed.find(row => row.id === id);
+  assert.equal(liveRow?.conversationId, saved.sessionId, 'list --json exposes AGY native conversationId');
+
+  const bridged = f.own(await lookupBridge(id));
+  assert.equal(bridged?.conversationId, saved.sessionId, 'lookupBridge exposes AGY native conversationId');
+
+  await close(bridged);
+  const archived = await savedSession(id);
+  assert.equal(archived?.conversationId, saved.sessionId, 'savedSession exposes AGY native conversationId');
+
+  // P2-3: public CLI `resume --json` preserves strict { id, provider } schema without PERCH_RETURN_IDENTITY=1,
+  // while PERCH_RETURN_IDENTITY=1 (used by omp-extension.ts) exposes conversationId, _pid, and _identity.
+  const resumedPublic = await f.run(['resume', id, '--json']);
+  assert.equal(resumedPublic.status, 0, resumedPublic.stderr);
+  assert.deepEqual(json(resumedPublic), { id, provider: 'agy' });
+  const resumedLive = f.own(await lookupBridge(id));
+  await close(resumedLive);
+
+  const resumedInternal = await f.run(['resume', id, '--json'], undefined, { PERCH_RETURN_IDENTITY: '1' });
+  assert.equal(resumedInternal.status, 0, resumedInternal.stderr);
+  const internalJson = json(resumedInternal);
+  assert.equal(internalJson.id, id);
+  assert.equal(internalJson.provider, 'agy');
+  assert.equal(internalJson.conversationId, saved.sessionId);
+  assert.equal(Number.isSafeInteger(internalJson._pid) && internalJson._pid > 0, true);
+  assert.equal(internalJson._identity?.id, id);
+  const internalLive = f.own(await lookupBridge(id));
+  await close(internalLive);
 });

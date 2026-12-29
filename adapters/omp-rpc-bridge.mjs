@@ -21,14 +21,15 @@ const savedId = resuming ? startupArgs.pop() : undefined;
 let child, server, socketPath, identity, sessionId, sessionFile;
 let pendingRolePrefix = process.env.PERCH_PENDING_ROLE_PREFIX;
 delete process.env.PERCH_PENDING_ROLE_PREFIX;
-let ready = false, stopped = false, invalid = false, active = null, latest = null;
+let ready = false, stopped = false, closing = false, invalid = false, active = null, latest = null;
 let startupGroupOwned = false, startupFailed = false, serverBound = false, serverListening = false, serverClosed = false;
 let chunked = null;
 const pending = new Map();
 const pendingSteers = new Set();
 const unclaimedConnections = new Set();
 const activeConnections = new Set();
-let closeRequester = null;
+const closeRequesters = new Set();
+let closePromise = null;
 let socketCleanup = null;
 let steerGeneration = 0;
 
@@ -39,7 +40,7 @@ function cleanupSocket() {
 
 function destroyOtherConnections(except = null) {
   for (const conn of activeConnections) {
-    if (conn !== except) conn.destroy();
+    if (conn !== except && !closeRequesters.has(conn)) conn.destroy();
   }
 }
 const decoder = new TextDecoder('utf-8', { fatal: true });
@@ -433,12 +434,15 @@ async function handleRequest(req, socket) {
   if (!req || typeof req !== 'object' || typeof req.op !== 'string') throw new Error('Invalid request');
   if (!handoff.claimed) throw new Error('OMP session is starting');
   if (req.op !== 'info' && req.id !== identity) throw new Error('OMP session identity changed');
+  // 关闭屏障生效后拒绝一切新请求，防止并发 send/外部事件在 close 期间唤醒 worker。
+  if (closing && req.op !== 'close') throw new Error('OMP session is closing');
   if (req.op === 'send') {
     if (typeof req.text !== 'string' || !req.text || Buffer.byteLength(req.text) > 512 * 1024) throw new Error('Invalid message');
     if (req.steer !== undefined && typeof req.steer !== 'boolean') throw new Error('Invalid steer option');
     if (req.steer === true && pendingRolePrefix) throw new Error('The first role prompt cannot be steered.');
     if (req.steer === true) {
       const state = await checkedState();
+      if (closing) throw new Error('OMP session is closing');
       // 首轮尚未获准入回执时不可纠偏，避免消息先于首轮送达或重复投递。
       if (active && !active.admitted) throw new Error('OMP prompt admission is pending; steer was not delivered');
       if (active || !isStateSettled(state)) {
@@ -453,6 +457,7 @@ async function handleRequest(req, socket) {
     pendingRolePrefix = undefined;
     try {
       const state = await checkedState();
+      if (closing) throw new Error('OMP session is closing');
       if (!isStateSettled(state)) {
         if (req.steer === true) {
           if (active === turn) active = null;
@@ -473,37 +478,56 @@ async function handleRequest(req, socket) {
   }
   if (req.op === 'close') {
     if (invalid) throw new Error('OMP session identity changed');
-    let state = null;
-    if (!stopped && !active && child.exitCode === null && child.signalCode === null) {
-      try { state = await checkedState(800); }
-      catch (error) {
-        if (error?.message === 'OMP session identity changed') throw error;
+    // 1. 立即登记关闭屏障与请求连接，确保 checkedState 等待期间子进程退出不会误断回执连接；
+    // 2. 并发重复 close 复用同一 closePromise 幂等收敛。
+    closing = true;
+    closeRequesters.add(socket);
+    if (closePromise) {
+      await closePromise;
+      return {};
+    }
+    closePromise = (async () => {
+      let state = null;
+      if (!stopped && !active && child.exitCode === null && child.signalCode === null) {
+        try { state = await checkedState(800); }
+        catch (error) {
+          if (error?.message === 'OMP session identity changed') throw error;
+        }
       }
+      stopped = true;
+      if (server?.listening) server.close();
+      destroyOtherConnections(socket);
+      if (child.exitCode === null && child.signalCode === null) {
+        const exited = new Promise(resolve => child.once('exit', resolve));
+        if (isStateSettled(state)) child.stdin.end();
+        else child.kill('SIGTERM');
+        const force = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, 1000);
+        force.unref?.();
+        await exited;
+        clearTimeout(force);
+      }
+      child.stdin.destroy();
+      child.stdout.destroy();
+      child.unref?.();
+      // OMP lazily writes its journal after the first turn. Preserve an empty
+      // conversation on explicit close, never replace or truncate an existing journal.
+      if (state?.messageCount === 0 && isStateSettled(state)) {
+        const header = { type: 'session', version: 3, id: sessionId, cwd: process.cwd(), timestamp: new Date().toISOString() };
+        await writeFile(sessionFile, JSON.stringify(header) + '\n', { flag: 'wx', mode: 0o600 }).catch(error => { if (error.code !== 'EEXIST') throw error; });
+      }
+      await cleanupSocket();
+    })();
+    try {
+      await closePromise;
+      return {};
+    } catch (error) {
+      if (!stopped) {
+        closePromise = null;
+        closing = false;
+      }
+      closeRequesters.delete(socket);
+      throw error;
     }
-    stopped = true;
-    closeRequester = socket;
-    if (server?.listening) server.close();
-    destroyOtherConnections(socket);
-    if (child.exitCode === null && child.signalCode === null) {
-      const exited = new Promise(resolve => child.once('exit', resolve));
-      if (isStateSettled(state)) child.stdin.end();
-      else child.kill('SIGTERM');
-      const force = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, 1000);
-      force.unref?.();
-      await exited;
-      clearTimeout(force);
-    }
-    child.stdin.destroy();
-    child.stdout.destroy();
-    child.unref?.();
-    // OMP lazily writes its journal after the first turn. Preserve an empty
-    // conversation on explicit close, never replace or truncate an existing journal.
-    if (state?.messageCount === 0 && isStateSettled(state)) {
-      const header = { type: 'session', version: 3, id: sessionId, cwd: process.cwd(), timestamp: new Date().toISOString() };
-      await writeFile(sessionFile, JSON.stringify(header) + '\n', { flag: 'wx', mode: 0o600 }).catch(error => { if (error.code !== 'EEXIST') throw error; });
-    }
-    await cleanupSocket();
-    return {};
   }
   const state = await checkedState();
   if (req.op === 'info') return { id: identity, pid: child.pid, cwd: process.cwd(), sessionId, title: state.sessionName, status: liveStatus(state), ...runtimeMeta(state), managed: true };
@@ -538,7 +562,10 @@ async function handleRequest(req, socket) {
 function handleSocket(socket) {
   if (handoff.cancelled || (stopped && !handoff.claimed)) return socket.destroy();
   activeConnections.add(socket);
-  socket.once('close', () => activeConnections.delete(socket));
+  socket.once('close', () => {
+    activeConnections.delete(socket);
+    closeRequesters.delete(socket);
+  });
   if (!handoff.claimed) {
     unclaimedConnections.add(socket);
     socket.once('close', () => unclaimedConnections.delete(socket));
@@ -555,7 +582,7 @@ function handleSocket(socket) {
     Promise.resolve().then(() => handleRequest(JSON.parse(data.slice(0, end)), socket)).then(result => {
       if (result !== null && !socket.destroyed) {
         socket.end(JSON.stringify({ ok: true, ...result }) + '\n');
-        if (socket === closeRequester) {
+        if (closeRequesters.has(socket)) {
           const doneTimer = setTimeout(() => socket.destroy(), 1000);
           doneTimer.unref?.();
         }
@@ -606,7 +633,7 @@ try {
     pendingSteers.clear();
     if (active) endTurn(active, { turnId: active.id, status: 'interrupted' });
     if (server?.listening) server.close();
-    destroyOtherConnections(closeRequester);
+    destroyOtherConnections();
     void cleanupSocket();
     if (!ready) failStartup('OMP RPC process exited during startup');
   });
@@ -620,7 +647,7 @@ try {
     stopped = true;
     child?.kill('SIGTERM');
     if (server?.listening) server.close();
-    destroyOtherConnections(closeRequester);
+    destroyOtherConnections();
     void cleanupSocket();
   });
 } catch (error) { failStartup(error.message || 'OMP bridge startup failed'); }

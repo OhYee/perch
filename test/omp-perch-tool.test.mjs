@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { spawn } from 'node:child_process';
+import { chmod, mkdir, mkdtemp, readFile, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -94,7 +95,7 @@ process.stdin.on('end', () => {
 `;
 
 // 文件闸门只控制合成 CLI 的回执顺序，不连接提供方或本地会话。
-async function withRaceFixture(run, { config = '', mode = 'rpc' } = {}) {
+async function withRaceFixture(run, { config = '', mode = 'rpc', extOptions } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'perch-tool-race-'));
   const bin = join(dir, 'fake-perch');
   const previous = {};
@@ -121,6 +122,7 @@ process.stdin.on('end', () => {
   const spec = plan[historyKey] || plan[key] || {};
   fs.appendFileSync(path.join(dir, 'calls'), JSON.stringify({args, guard, gate: spec.gate, text: Buffer.concat(chunks).toString()}) + '\\n');
   if (cmd === 'close' && spec.generation && guard && guard.generation !== spec.generation) { console.error('generation changed'); process.exit(1); }
+  if (spec.stderr) { process.stderr.write(spec.stderr + '\\n'); }
   if (spec.overflow) { process.stdout.write('x'.repeat(17 * 1024 * 1024)); return; }
   let reply;
   if (cmd === 'start') {
@@ -143,7 +145,7 @@ process.stdin.on('end', () => {
 });
 `);
   await chmod(bin, 0o700);
-  const h = createHarness(dir);
+  const h = createHarness(dir, extOptions);
   h.ctx.mode = mode;
   await h.handlers.get('session_start')({}, h.ctx);
   const pending = [];
@@ -1376,7 +1378,7 @@ test('OMP keeps a worker running when AGY monitoring is not ready', () => withRa
   assert.equal(f.h.sentMessages.length, 0);
 }));
 
-function createHarness(dir) {
+function createHarness(dir, extOptions) {
   const handlers = new Map();
   const tools = new Map();
   const sentMessages = [];
@@ -1404,7 +1406,7 @@ function createHarness(dir) {
     sendMessage: (message, options) => { sentMessages.push({ message, options }); },
     sendUserMessage: async () => {},
   };
-  extension(pi);
+  extension(pi, extOptions);
   return { handlers, tools, sentMessages, statuses, ctx, getActiveTools: () => activeTools };
 }
 
@@ -2491,3 +2493,183 @@ test('PERCH_FORCE_HEADLESS=1 forces managed headless mode in TUI even when nativ
   mode: 'tui',
   config: 'native: true\nroles:\n  coder:\n    provider: omp\n    native: true\n',
 }));
+
+test('close rejected as still-running by external wakeup (e.g. irc:incoming) does not poison uncertainCloses or detach worker', () => withRaceFixture(async f => {
+  const id = (await f.call({ op: 'start', provider: 'omp' })).details.id;
+  // Pre-check list reports idle, but CLI close rejects because worker flipped to running in the race window
+  await f.plan({
+    list: { reply: [{ id, provider: 'omp', status: 'idle', pid: 42 }] },
+    close: { code: 1, reply: {}, stderr: 'Session is still running; inspect it or pass --force to close it' },
+  });
+  await assert.rejects(f.call({ op: 'close', id }), /still running.*force=true/i);
+
+  // Worker must still be tracked (NOT detached) and recoverable via force=true close!
+  await f.plan({ close: { reply: { id, closed: true } } });
+  const forced = (await f.call({ op: 'close', id, force: true })).details;
+  assert.equal(forced.closed, true);
+  assert.equal(forced.detached, undefined);
+}));
+
+async function getDeadPid() {
+  const child = spawn(process.execPath, ['-e', 'process.exit(0)'], { stdio: 'ignore' });
+  await new Promise(resolve => child.once('exit', resolve));
+  return child.pid;
+}
+
+test('close converges cleanly when worker already exited (Session no longer listed) or after uncertain boardHandoff close', () => withRaceFixture(async f => {
+  const root = join(f.dir, 'main.jsonl');
+  f.h.ctx.sessionManager.getSessionFile = () => root;
+  const item = (await f.h.tools.get('board').execute('board', { op: 'create', title: 'handoff recover', criteria: 'done' }, undefined, undefined, f.h.ctx)).details.item.id;
+  const deadPid1 = await getDeadPid();
+  const id1 = 'omp:dead-handoff-1';
+  const gen1 = `omp:${deadPid1}:${'a'.repeat(32)}`;
+  await f.plan({ start: { reply: { id: id1, provider: 'omp', _pid: deadPid1, _identity: { id: id1, generation: gen1 } } } });
+  const id = (await f.call({ op: 'start', provider: 'omp', item, boardRole: 'execute' })).details.id;
+
+  // 1. Transient close failure with boardHandoff puts id in uncertainCloses
+  await f.plan({ close: { reply: { id, closed: null } } });
+  await assert.rejects(f.call({ op: 'close', id, force: true, boardHandoff: 'director' }), /Close outcome for .* is unknown/);
+
+  // 2. If a DIFFERENT generation replacement appears, boardHandoff close MUST still refuse and keep board ownership!
+  await f.plan({ list: { reply: [{ id, provider: 'omp', status: 'idle', pid: 99, _identity: { id, generation: 'replacement-gen' } }] } });
+  await assert.rejects(f.call({ op: 'close', id, force: true, boardHandoff: 'director' }), /Close outcome for .* is unknown/);
+
+  // 3. Even if list returns [], a lingering managed socket file MUST block verifiedAlreadyExited!
+  const ompSocketDir = `/tmp/agent-session-${process.getuid()}`;
+  const staleSocket = join(ompSocketDir, `${deadPid1}-${'b'.repeat(32)}.sock`);
+  await mkdir(ompSocketDir, { recursive: true, mode: 0o700 });
+  await writeFile(staleSocket, '');
+  try {
+    await f.plan({ list: { reply: [] } });
+    await assert.rejects(f.call({ op: 'close', id, force: true, boardHandoff: 'director' }), /Close outcome for .* is unknown/);
+  } finally {
+    await unlink(staleSocket).catch(() => {});
+  }
+
+  // 4. Once PID is dead (ESRCH) AND managed socket is absent AND list is empty, retrying boardHandoff close converges and hands off!
+  await f.plan({ list: { reply: [] } });
+  const converged = (await f.call({ op: 'close', id, force: true, boardHandoff: 'director' })).details;
+  assert.equal(converged.closed, true);
+  assert.equal(converged.boardHandoff?.assignee, 'main');
+  assert.equal(converged.boardHandoff?.item, item);
+
+  // 5. Already-exited worker (dead PID + absent socket) reporting "Session no longer listed" during close converges as closed:true (not detached)
+  const deadPid2 = await getDeadPid();
+  const id2 = 'omp:dead-gone-2';
+  const gen2 = `omp:${deadPid2}:${'c'.repeat(32)}`;
+  await f.plan({ start: { reply: { id: id2, provider: 'omp', _pid: deadPid2, _identity: { id: id2, generation: gen2 } } } });
+  await f.call({ op: 'start', provider: 'omp' });
+  await f.plan({
+    list: { reply: [] },
+    close: { code: 1, reply: {}, stderr: `Session no longer listed: '${id2}'` },
+  });
+  const goneClose = (await f.call({ op: 'close', id: id2, force: true })).details;
+  assert.equal(goneClose.closed, true);
+  assert.equal(goneClose.detached, undefined);
+}));
+
+test('P1-1: uncertainCloses never trusts empty list without dead PID, locks closingWorkers across probeLiveCloseState, and op=list cleans fully while respecting external board bindings', () => withRaceFixture(async f => {
+  const root = join(f.dir, 'main.jsonl');
+  f.h.ctx.sessionManager.getSessionFile = () => root;
+
+  // Case A: live PID (current process.pid) or missing PID must NEVER be treated as exited when list returns []
+  const itemLive = (await f.h.tools.get('board').execute('board', { op: 'create', title: 'live pid guard', criteria: 'done' }, undefined, undefined, f.h.ctx)).details.item.id;
+  const liveId = 'omp:live-hung-bridge';
+  await f.plan({ start: { reply: { id: liveId, provider: 'omp', _pid: process.pid, _identity: { id: liveId, generation: `omp:${process.pid}:${'1'.repeat(32)}` } } } });
+  await f.call({ op: 'start', provider: 'omp', item: itemLive, boardRole: 'execute' });
+  await f.plan({ close: { reply: { id: liveId, closed: null } } });
+  await assert.rejects(f.call({ op: 'close', id: liveId, force: true, boardHandoff: 'director' }), /Close outcome for .* is unknown/);
+  // Hung bridge dropped from list -> list returns [], yet PID is alive -> MUST refuse boardHandoff close AND op=list MUST NOT converge it!
+  await f.plan({ list: { reply: [] } });
+  await assert.rejects(f.call({ op: 'close', id: liveId, force: true, boardHandoff: 'director' }), /Close outcome for .* is unknown/);
+  const listWithLive = (await f.call({ op: 'list', owned: true, full: true })).details;
+  assert.ok(listWithLive.some(r => r.id === liveId), 'live PID worker must remain tracked when list drops its row');
+  // Detach liveId so slot is freed for subsequent subcases
+  await f.call({ op: 'close', id: liveId, force: true });
+
+  // Case B: missing PID (no _pid and non-omp-pid generation) must NEVER be assumed exited on empty list
+  const itemNoPid = (await f.h.tools.get('board').execute('board', { op: 'create', title: 'no pid guard', criteria: 'done' }, undefined, undefined, f.h.ctx)).details.item.id;
+  const noPidId = 'omp:no-pid-worker';
+  await f.plan({ start: { reply: { id: noPidId, provider: 'omp', _identity: { id: noPidId, generation: 'opaque-gen-without-pid' } } } });
+  await f.call({ op: 'start', provider: 'omp', item: itemNoPid, boardRole: 'execute' });
+  await f.plan({ close: { reply: { id: noPidId, closed: null } } });
+  await assert.rejects(f.call({ op: 'close', id: noPidId, force: true, boardHandoff: 'director' }), /Close outcome for .* is unknown/);
+  await f.plan({ list: { reply: [] } });
+  await assert.rejects(f.call({ op: 'close', id: noPidId, force: true, boardHandoff: 'director' }), /Close outcome for .* is unknown/);
+  await f.call({ op: 'close', id: noPidId, force: true });
+
+  // Case C: closingWorkers barrier MUST be held BEFORE await probeLiveCloseState so concurrent op=close cannot detach & lose boardHandoff
+  const itemRace = (await f.h.tools.get('board').execute('board', { op: 'create', title: 'probe race handoff', criteria: 'done' }, undefined, undefined, f.h.ctx)).details.item.id;
+  const deadPidRace = await getDeadPid();
+  const raceId = 'omp:probe-barrier-worker';
+  await f.plan({ start: { reply: { id: raceId, provider: 'omp', _pid: deadPidRace, _identity: { id: raceId, generation: `omp:${deadPidRace}:${'2'.repeat(32)}` } } } });
+  await f.call({ op: 'start', provider: 'omp', item: itemRace, boardRole: 'execute' });
+  await f.plan({ close: { reply: { id: raceId, closed: null } } });
+  await assert.rejects(f.call({ op: 'close', id: raceId, force: true, boardHandoff: 'director' }), /Close outcome for .* is unknown/);
+
+  // Gate probeLiveCloseState (`list`) inside closeTrackedWorker
+  await f.plan({ list: { gate: 'probe-barrier', reply: [] } });
+  const closeWithHandoff = f.call({ op: 'close', id: raceId, force: true, boardHandoff: 'director' });
+  await f.entered('probe-barrier');
+  // Concurrent close without boardHandoff MUST be rejected by closingWorkers barrier instead of detaching!
+  await assert.rejects(f.call({ op: 'close', id: raceId, force: true }), /already closing/i);
+  // Concurrent op=list must also skip closingWorkers target instead of deleting it underneath closeWithHandoff!
+  await f.plan({ list: { reply: [] } });
+  const listDuringClose = (await f.call({ op: 'list', owned: true, full: true })).details;
+  assert.ok(listDuringClose.some(r => r.id === raceId), 'op=list must skip in-flight closingWorkers target');
+  await f.release('probe-barrier');
+  const raceRes = (await closeWithHandoff).details;
+  assert.equal(raceRes.closed, true);
+  assert.equal(raceRes.boardHandoff?.assignee, 'main');
+  assert.equal(raceRes.boardHandoff?.item, itemRace);
+
+  // Case D: op=list uncertainCloses respects EXTERNAL board binding (board op=assign without tracked.boardItem)
+  const itemExt = (await f.h.tools.get('board').execute('board', { op: 'create', title: 'external assign', criteria: 'done' }, undefined, undefined, f.h.ctx)).details.item.id;
+  const deadPidExt = await getDeadPid();
+  const extId = 'omp:external-board-worker';
+  await f.plan({ start: { reply: { id: extId, provider: 'omp', _pid: deadPidExt, _identity: { id: extId, generation: `omp:${deadPidExt}:${'3'.repeat(32)}` } } } });
+  await f.call({ op: 'start', provider: 'omp', boardAutoCreate: false });
+  // Externally bind worker to board item (task.boardItem stays undefined)
+  await f.h.tools.get('board').execute('board', { op: 'assign', item: itemExt, worker: extId, role: 'execute' }, undefined, undefined, f.h.ctx);
+  await f.plan({ close: { reply: { id: extId, closed: null } } });
+  await assert.rejects(f.call({ op: 'close', id: extId, force: true, boardHandoff: 'director' }), /Close outcome for .* is unknown/);
+  // op=list sees dead PID + empty list, MUST NOT delete extId because external board binding exists!
+  await f.plan({ list: { reply: [] } });
+  const listWithExt = (await f.call({ op: 'list', owned: true, full: true })).details;
+  assert.ok(listWithExt.some(r => r.id === extId), 'op=list must not drop uncertainClose worker with external board binding');
+  await f.call({ op: 'close', id: extId, force: true });
+
+  // Case E: op=list uncertainCloses converges cleanly when PID is dead, socket absent, and no board binding, calling updatePerchUi()
+  const deadPidClean = await getDeadPid();
+  const cleanId = 'omp:clean-converge-worker';
+  await f.plan({ start: { reply: { id: cleanId, provider: 'omp', _pid: deadPidClean, _identity: { id: cleanId, generation: `omp:${deadPidClean}:${'4'.repeat(32)}` } } } });
+  await f.call({ op: 'start', provider: 'omp', boardAutoCreate: false });
+  // Trigger uncertainCloses via boardHandoff failure (no board item, fails on CLI close)
+  await f.plan({ close: { reply: { id: cleanId, closed: null } } });
+  await assert.rejects(f.call({ op: 'close', id: cleanId, force: true, boardHandoff: 'director' }), /Close outcome for .* is unknown/);
+  let statusUpdated = false;
+  const origSetStatus = f.h.ctx.ui.setStatus;
+  f.h.ctx.ui.setStatus = (...args) => { statusUpdated = true; return origSetStatus?.(...args); };
+  await f.plan({ list: { reply: [] } });
+  const listAfterConverge = (await f.call({ op: 'list', owned: true, full: true })).details;
+  assert.equal(listAfterConverge.some(r => r.id === cleanId && r.state !== 'stopped'), false, 'dead unbound worker converges out of active owned list');
+  assert.equal(statusUpdated, true, 'op=list convergence must call updatePerchUi()');
+}, { config: 'maxConcurrent: 2\n' }));
+
+test('perch tool appends single-line [STALE_EXTENSION] notice to text content without mutating details', () => {
+  const notice = '[STALE_EXTENSION] Loaded perch extension v0.5.7 differs from installed v0.5.8; start a new session or reload to pick up fixes.';
+  let activeNotice = undefined;
+  return withRaceFixture(async f => {
+    const clean = await f.call({ op: 'start', provider: 'omp' });
+    assert.doesNotMatch(clean.content[0].text, /\[STALE_EXTENSION\]/);
+
+    activeNotice = notice;
+    const listed = await f.call({ op: 'list', owned: true, full: true });
+    assert.ok(Array.isArray(listed.details), 'details remains unmodified array');
+    assert.ok(listed.content[0].text.endsWith(`\n${notice}`), 'content appends single-line [STALE_EXTENSION] notice');
+
+    const closed = await f.call({ op: 'close', id: clean.details.id, force: true });
+    assert.equal(closed.details.closed, true);
+    assert.ok(closed.content[0].text.endsWith(`\n${notice}`));
+  }, { extOptions: { driftDetector: { check: () => activeNotice } } });
+});

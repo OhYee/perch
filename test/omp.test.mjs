@@ -1354,3 +1354,140 @@ createInterface({ input: process.stdin }).on('line', line => {
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('managed OMP bridge rejects concurrent send during close and keeps close idempotent when child exits early', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'agent-session-omp-close-race-'));
+  const before = { PATH: process.env.PATH, XDG_STATE_HOME: process.env.XDG_STATE_HOME };
+  const slowStateOmp = `#!${process.execPath}
+const path = require('node:path');
+const readline = require('node:readline');
+const sessionDir = process.argv[process.argv.indexOf('--session-dir') + 1];
+const sessionId = '33333333-3333-4333-8333-333333333333';
+const sessionFile = path.join(sessionDir, '2026-01-01_' + sessionId + '.jsonl');
+let stateCalls = 0;
+function emit(obj) { process.stdout.write(JSON.stringify(obj) + '\\n'); }
+emit({ type: 'ready', supportedProtocolVersions: [2] });
+readline.createInterface({ input: process.stdin }).on('line', line => {
+  const cmd = JSON.parse(line);
+  if (cmd.type === 'negotiate_protocol') return emit({ type: 'response', id: cmd.id, command: cmd.type, success: true, data: { protocolVersion: 2 } });
+  if (cmd.type === 'get_state') {
+    stateCalls += 1;
+    const reply = () => emit({ type: 'response', id: cmd.id, command: 'get_state', success: true, data: { sessionId, sessionFile, isStreaming: false, isRetrying: false, isSettled: true, pendingMessageCount: 0, messageCount: 0 } });
+    if (stateCalls >= 2) setTimeout(reply, 120);
+    else reply();
+    return;
+  }
+  if (cmd.type === 'prompt') {
+    emit({ type: 'response', id: cmd.id, command: 'prompt', success: true, data: { agentInvoked: true } });
+    return;
+  }
+});
+`;
+  let session;
+  try {
+    await writeFile(join(dir, 'omp'), slowStateOmp, { mode: 0o700 });
+    process.env.PATH = `${dir}:${before.PATH}`;
+    process.env.XDG_STATE_HOME = dir;
+    session = await start({ cwd: dir });
+
+    // Trigger close (which enters 120ms get_state wait) and concurrently race send + second close
+    const close1 = close(session);
+    await sleep(20);
+    const sendRace = send(session, 'late wakeup').then(() => 'accepted', err => err.message);
+    const close2 = close(session).then(() => 'closed', err => err.message);
+
+    await close1;
+    session = null;
+    const sendRaceResult = await sendRace;
+    const close2Result = await close2;
+    assert.match(sendRaceResult, /closing|unavailable|closed/i, 'concurrent send during close must be rejected');
+    assert.ok(close2Result === 'closed' || /closing|unavailable/i.test(close2Result), `unexpected concurrent close result: ${close2Result}`);
+    assert.equal((await list()).some(r => r.id === 'omp:33333333-3333-4333-8333-333333333333'), false);
+  } finally {
+    if (session) { try { await close(session); } catch { try { process.kill(session.pid, 'SIGKILL'); } catch {} } }
+    for (const [key, value] of Object.entries(before)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('P2-1: OMP bridge blocks in-flight send(steer:true) after checkedState when close enters, and keeps closing barrier when post-stopped close fails', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'agent-session-omp-p21-'));
+  const logFile = join(dir, 'rpc-log.jsonl');
+  const before = { PATH: process.env.PATH, XDG_STATE_HOME: process.env.XDG_STATE_HOME, P21_LOG: process.env.P21_LOG };
+  const raceOmp = `#!${process.execPath}
+const fs = require('node:fs');
+const path = require('node:path');
+const readline = require('node:readline');
+const sessionDir = process.argv[process.argv.indexOf('--session-dir') + 1];
+const sessionId = '44444444-4444-4444-8444-444444444444';
+const sessionFile = path.join(sessionDir, '2026-01-01_' + sessionId + '.jsonl');
+let stateCalls = 0;
+function emit(obj) { process.stdout.write(JSON.stringify(obj) + '\\n'); }
+emit({ type: 'ready', supportedProtocolVersions: [2] });
+readline.createInterface({ input: process.stdin }).on('line', line => {
+  const cmd = JSON.parse(line);
+  fs.appendFileSync(process.env.P21_LOG, JSON.stringify({ type: cmd.type, message: cmd.message }) + '\\n');
+  if (cmd.type === 'negotiate_protocol') return emit({ type: 'response', id: cmd.id, command: cmd.type, success: true, data: { protocolVersion: 2 } });
+  if (cmd.type === 'get_state') {
+    stateCalls += 1;
+    // Call 1: initialize (immediate, settled)
+    // Call 2: send(steer:true) checkedState -> returns after 60ms while child is STILL ALIVE and close's get_state (Call 3, 220ms) is still pending!
+    const reply = (settled) => emit({ type: 'response', id: cmd.id, command: 'get_state', success: true, data: { sessionId, sessionFile, isStreaming: !settled, isRetrying: false, isSettled: settled, pendingMessageCount: 0, messageCount: 0 } });
+    if (stateCalls === 1) return reply(true);
+    if (stateCalls === 2) return setTimeout(() => reply(false), 60);
+    return setTimeout(() => reply(true), 220);
+  }
+  if (cmd.type === 'prompt' || cmd.type === 'steer') {
+    emit({ type: 'response', id: cmd.id, command: cmd.type, success: true, data: {} });
+    return;
+  }
+});
+`;
+  let session;
+  try {
+    await writeFile(join(dir, 'omp'), raceOmp, { mode: 0o700 });
+    process.env.PATH = `${dir}:${before.PATH}`;
+    process.env.XDG_STATE_HOME = dir;
+    process.env.P21_LOG = logFile;
+    session = await start({ cwd: dir });
+
+    // Fire send(steer:true) (suspends 60ms in checkedState), then 15ms later fire close (sets closing=true, suspends 220ms in checkedState).
+    // At t=60ms, send(steer:true)'s checkedState resolves while child is still alive; post-checkedState `if (closing)` MUST reject it!
+    const steerPromise = send(session, 'should-not-pierce-close', { steer: true }).then(() => 'steered', err => err.message);
+    await sleep(15);
+    const closePromise = close(session);
+    const [steerOutcome] = await Promise.all([steerPromise, closePromise]);
+    session = null;
+    assert.match(steerOutcome, /closing/i, `steer racing with close must be rejected by closing barrier, got: ${steerOutcome}`);
+    const events = (await readFile(logFile, 'utf8')).trim().split('\n').filter(Boolean).map(JSON.parse);
+    assert.equal(events.some(e => e.type === 'steer' || e.type === 'prompt'), false, 'steer/prompt RPC must NEVER be sent to child after closing barrier is set');
+
+    // Use a missing journal parent so close fails after stopping the child, even as root.
+    const dir2 = join(dir, 'part2');
+    await mkdir(dir2, { recursive: true, mode: 0o700 });
+    const simpleOmp = `#!${process.execPath}
+const path = require('node:path');
+const readline = require('node:readline');
+const sessionDir = process.argv[process.argv.indexOf('--session-dir') + 1];
+const sessionId = '55555555-5555-4555-8555-555555555555';
+const sessionFile = path.join(sessionDir, 'missing', '2026-01-01_' + sessionId + '.jsonl');
+function emit(obj) { process.stdout.write(JSON.stringify(obj) + '\\n'); }
+emit({ type: 'ready', supportedProtocolVersions: [2] });
+readline.createInterface({ input: process.stdin }).on('line', line => {
+  const cmd = JSON.parse(line);
+  if (cmd.type === 'negotiate_protocol') return emit({ type: 'response', id: cmd.id, command: cmd.type, success: true, data: { protocolVersion: 2 } });
+  if (cmd.type === 'get_state') return emit({ type: 'response', id: cmd.id, command: 'get_state', success: true, data: { sessionId, sessionFile, isStreaming: false, isRetrying: false, isSettled: true, pendingMessageCount: 0, messageCount: 0 } });
+});
+`;
+    await writeFile(join(dir, 'omp'), simpleOmp, { mode: 0o700 });
+    process.env.XDG_STATE_HOME = dir2;
+    session = await start({ cwd: dir });
+    await assert.rejects(close(session), /ENOENT/);
+    await assert.rejects(send(session, 'after-stopped-close-failure'), /closing|unavailable|closed/i);
+    session = null;
+  } finally {
+    if (session) { try { await close(session); } catch { try { process.kill(session.pid, 'SIGKILL'); } catch {} } }
+    for (const [key, value] of Object.entries(before)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+    await rm(dir, { recursive: true, force: true });
+  }
+});

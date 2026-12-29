@@ -585,7 +585,9 @@ try {
     ownDescriptor = true;
   }
   if (!usable() || !process.connected || !server.listening) throw failure(fault ?? 'stopped');
-  row = { id, provider: 'agy', pid: child.pid, cwd, title, status: 'idle', send: true, history: true, wait: true, close: true,
+  row = { id, provider: 'agy', pid: child.pid, cwd, title, status: 'idle',
+    ...(opaqueId(providerId) ? { conversationId: providerId } : {}),
+    send: true, history: true, wait: true, close: true,
     historyMode: 'live', _agy: 'managed', _socket: socket, _protocolVersion: protocolVersion, _generation: generation };
   handoff.ready(row);
 } catch (error) {
