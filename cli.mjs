@@ -12,7 +12,7 @@ import { parseLanguage } from './locale.mjs';
 import { translateDiagnostic } from './diagnostics.mjs';
 import { overview, commandHelp, sessionStatus } from './help.mjs';
 import { followConversation } from './view.mjs';
-import { sendTerminalInput, supportedTerminalKeys } from './terminal-input.mjs';
+import { launchNamedTern, sendTerminalInput, supportedTerminalKeys } from './terminal-input.mjs';
 import { cliInvocation, embeddedAgySkill, embeddedOmpExtension, getVersion, repository, kind, entry } from './portable-runtime.mjs';
 import { buildWorkerPrompt, loadPerchConfig, renderPerchSystemPromptWithWarnings, resolveWorkerSkills, skillReceiptMeta } from './perch-config.mjs';
 import { isForceHeadless } from './worker-safety.mjs';
@@ -306,12 +306,8 @@ async function launchPane(values, session, provider, cwd, nativeExecutable, init
     }
     return { backend: 'tern', id: result.block };
   }
-  const args = ['--mode', 'right'];
-  if (values.pane !== 'right') args.push('--backend', values.pane, '--session', values.workspace, '--tab', values.tab);
-  if (command) {
-    args.push('--cwd', cwd, '--', ...command);
-  } else {
-    args.push('--wait-output', '[as-ready]', '--');
+  let argv = command;
+  if (!command) {
     const environment = provider === 'codex'
       ? [`CODEX_HOME=${resolve(cwd, process.env.CODEX_HOME || join(homedir(), '.codex'))}`]
       : provider === 'omp'
@@ -321,8 +317,14 @@ async function launchPane(values, session, provider, cwd, nativeExecutable, init
           ? [...(process.env.XDG_STATE_HOME ? [`XDG_STATE_HOME=${resolve(process.env.XDG_STATE_HOME)}`] : ['-u', 'XDG_STATE_HOME']),
               `HOME=${resolve(homedir())}`]
           : [`CLAUDE_CONFIG_DIR=${resolve(cwd, process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'))}`];
-    args.push('/usr/bin/env', ...environment, ...cliInvocation(), 'view', session.id, '--lang', lang);
+    argv = ['/usr/bin/env', ...environment, ...cliInvocation(), 'view', session.id, '--lang', lang];
   }
+  if (values.pane === 'tern') return launchNamedTern(values, command ? cwd : process.cwd(), argv, !command);
+  const args = ['--mode', 'right'];
+  if (values.pane !== 'right') args.push('--backend', values.pane, '--session', values.workspace, '--tab', values.tab);
+  if (command) args.push('--cwd', cwd);
+  else args.push('--wait-output', '[as-ready]');
+  args.push('--', ...argv);
   let stdout;
   try {
     ({ stdout } = await promisify(execFile)('terminal-pane', args, { maxBuffer: 1024 * 1024 }));
@@ -893,6 +895,7 @@ async function run([command, ...args]) {
       else process.env.PERCH_PENDING_ROLE_PREFIX = previousRolePrefix;
     }
     const thinking = typeof session.thinkingLevel === 'string' && session.thinkingLevel ? { thinkingLevel: session.thinkingLevel } : {};
+    const conversation = typeof session.conversationId === 'string' && session.conversationId ? { conversationId: session.conversationId } : {};
     const forcedHeadlessMeta = forcedHeadless ? { mode: 'managed', forcedHeadless: true } : {};
     if (forcedHeadless && argument !== undefined && heldIdentity === undefined) {
       const managedPrompt = (roleCfg || resolvedSkills?.items.length)
@@ -900,15 +903,16 @@ async function run([command, ...args]) {
         : argument;
       await api.send(session, managedPrompt, { lang });
     }
-    if (heldIdentity === null) return json({ id: session.id, provider: id, ...(roleCfg ? { role: roleCfg.name } : {}), ...thinking, ...forcedHeadlessMeta, _identity: managedIdentity(session) });
+    if (heldIdentity === null) return json({ id: session.id, provider: id, ...(roleCfg ? { role: roleCfg.name } : {}), ...conversation, ...thinking, ...forcedHeadlessMeta, _identity: managedIdentity(session) });
     const privateIdentity = process.env.PERCH_RETURN_IDENTITY === '1' && values.json ? optionalManagedIdentity(session) : undefined;
-    if (values.pane === undefined) return values.json ? json({ id: session.id, provider: id, ...(roleCfg ? { role: roleCfg.name } : {}), ...skillMeta, ...thinking, ...forcedHeadlessMeta, ...(privateIdentity ? { _identity: privateIdentity } : {}) }) : console.log(`${style(tr('Started', '已启动'), 32)}: ${style(quote(session.id), 36)}`);
+    const privatePid = process.env.PERCH_RETURN_IDENTITY === '1' && values.json && Number.isSafeInteger(session.pid) && session.pid > 0 ? { _pid: session.pid } : {};
+    if (values.pane === undefined) return values.json ? json({ id: session.id, provider: id, ...(roleCfg ? { role: roleCfg.name } : {}), ...conversation, ...skillMeta, ...thinking, ...forcedHeadlessMeta, ...privatePid, ...(privateIdentity ? { _identity: privateIdentity } : {}) }) : console.log(`${style(tr('Started', '已启动'), 32)}: ${style(quote(session.id), 36)}`);
     try {
       const pane = await launchPane(values, session, id, cwd);
-      return values.json ? json({ id: session.id, provider: id, ...(roleCfg ? { role: roleCfg.name } : {}), ...skillMeta, ...thinking, ...(privateIdentity ? { _identity: privateIdentity } : {}), pane }) : console.log(`${style(tr('Started', '已启动'), 32)}: ${style(quote(session.id), 36)}\n${tr('Pane', '窗格')}: ${quote(pane.backend)} ${quote(pane.id)}`);
+      return values.json ? json({ id: session.id, provider: id, ...(roleCfg ? { role: roleCfg.name } : {}), ...conversation, ...skillMeta, ...thinking, ...privatePid, ...(privateIdentity ? { _identity: privateIdentity } : {}), pane }) : console.log(`${style(tr('Started', '已启动'), 32)}: ${style(quote(session.id), 36)}\n${tr('Pane', '窗格')}: ${quote(pane.backend)} ${quote(pane.id)}`);
     } catch (error) {
       const message = diagnostic(error.message);
-      if (values.json) json({ id: session.id, provider: id, ...(roleCfg ? { role: roleCfg.name } : {}), ...skillMeta, ...thinking, ...(privateIdentity ? { _identity: privateIdentity } : {}), pane: null, error: message });
+      if (values.json) json({ id: session.id, provider: id, ...(roleCfg ? { role: roleCfg.name } : {}), ...conversation, ...skillMeta, ...thinking, ...privatePid, ...(privateIdentity ? { _identity: privateIdentity } : {}), pane: null, error: message });
       else console.log(`${style(tr('Started', '已启动'), 32)}: ${style(quote(session.id), 36)}`);
       console.error(style(`${tr('Pane launch failed', '窗格启动失败')}: ${multiline(message)}`, 31, process.stderr));
       process.exitCode = 1;
@@ -960,8 +964,11 @@ async function run([command, ...args]) {
     if (!api.resume) throw Error(tr('resume supports managed OMP and AGY sessions only', 'resume 只支持 OMP 和 agy 托管会话'));
     if (values.model !== undefined && provider !== 'agy') throw Error(tr('--model on resume is currently supported only for managed AGY', 'resume 的 --model 目前仅支持托管 AGY'));
     const session = await api.resume(id, values.model !== undefined ? { model: values.model } : undefined);
+    // Gate internal fields behind PERCH_RETURN_IDENTITY === '1' to preserve strict public CLI `resume --json` schema compatibility; omp-extension.ts always sets this env var internally to retrieve conversationId and managed identity.
     const identity = process.env.PERCH_RETURN_IDENTITY === '1' ? optionalManagedIdentity(session) : undefined;
-    return values.json ? json({ id: session.id, provider: session.provider, ...(identity ? { _identity: identity } : {}) }) : console.log(`${style(tr('Available', '会话可用'), 32)}: ${style(quote(session.id), 36)}`);
+    const pidMeta = process.env.PERCH_RETURN_IDENTITY === '1' && Number.isSafeInteger(session.pid) && session.pid > 0 ? { _pid: session.pid } : {};
+    const conversation = process.env.PERCH_RETURN_IDENTITY === '1' && typeof session.conversationId === 'string' && session.conversationId ? { conversationId: session.conversationId } : {};
+    return values.json ? json({ id: session.id, provider: session.provider, ...conversation, ...pidMeta, ...(identity ? { _identity: identity } : {}) }) : console.log(`${style(tr('Available', '会话可用'), 32)}: ${style(quote(session.id), 36)}`);
   }
   const direct = nativeAgy ? await api.lookupNative(id) : await api.lookupBridge?.(id);
   // agy 的已知句柄只查对应桥接或原生进程；旧句柄失效时不扫描其他对话。

@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { setTimeout as delay } from 'node:timers/promises';
 
 const exec = promisify(execFile);
 // Without extended-key negotiation backends can collapse Ctrl+Enter into Enter.
@@ -155,11 +156,66 @@ export async function paneForegroundPid(pane) {
 }
 
 
-async function ternBlocks() {
+async function ternSessions() {
   const data = JSON.parse(await command('tern', ['ls', '--json']));
   if (!Array.isArray(data.sessions)) throw Error('invalid Tern listing');
+  return data.sessions;
+}
+
+function namedTarget(items, name, kind) {
+  const matches = items.filter(item => item.name === name);
+  if (matches.length > 1) throw Error(`Multiple matching Tern ${kind}`);
+  return matches[0];
+}
+
+function ternId(id) {
+  if (!Number.isSafeInteger(id) || id <= 0) throw Error('Invalid Tern ID');
+  return String(id);
+}
+
+// 新会话先独立命名，再设置首个标签页。已有标签页只分屏，保留用户的命名。
+export async function launchNamedTern({ workspace, tab }, cwd, argv, viewer) {
+  const session = namedTarget(await ternSessions(), workspace, 'sessions');
+  const existing = session && namedTarget(session.tabs, tab, 'tabs');
+  const launch = ['--cwd', cwd, '--keep-open', '--json', '--', ...argv];
+  let target;
+  if (existing) {
+    const block = existing.blocks.find(b => b.focused) ?? existing.blocks[0];
+    target = ['split', ternId(block?.id), 'right'];
+  } else {
+    target = session ? ['new', 'tab', ternId(session.id)] : ['new', 'session', workspace];
+  }
+  let created;
+  try {
+    created = JSON.parse(await command('tern', [...target, ...launch], { timeout: 90000 }));
+  } catch (error) {
+    // execFile 的默认错误包含命令行，避免回显启动提示词。
+    throw Error(error.stderr?.trim() || 'Failed to launch Tern pane');
+  }
+  const id = ternId(created.block);
+  try {
+    if (!session) await command('tern', ['rename', 'session', ternId(created.session), workspace, '--json']);
+    if (!existing) await command('tern', ['rename', 'tab', id, tab, '--json']);
+  } catch (error) {
+    // 程序已经启动，仍需返回窗格 ID 供调用方登记，避免重复启动。
+    console.error(`Tern pane ${id} opened but naming failed: ${error.stderr?.trim() || error.code || 'invalid response'}`);
+  }
+  if (viewer) {
+    const deadline = Date.now() + 30000;
+    for (;;) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw Error(`Timed out waiting for viewer in Tern pane ${id}`);
+      const text = await command('tern', ['capture', id, '--surfaces', '--scrollback'], { timeout: remaining });
+      if (text.includes('[as-ready]')) break;
+      await delay(100);
+    }
+  }
+  return { backend: 'tern', id: created.block };
+}
+
+async function ternBlocks() {
   const blocks = [];
-  for (const session of data.sessions) {
+  for (const session of await ternSessions()) {
     if (!Array.isArray(session.tabs)) throw Error('invalid Tern listing');
     for (const tab of session.tabs) {
       if (!Array.isArray(tab.blocks)) throw Error('invalid Tern listing');

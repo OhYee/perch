@@ -765,3 +765,28 @@ test('resolveWorkerSkills falls back to ~/.omp/agent/managed-skills/<name>/SKILL
     /escape project root/,
   );
 });
+
+test('inlined full SKILL.md header forbids redundant re-reads while truncated header still points to full file', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'perch-skill-no-reread-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const skillsRoot = join(root, 'skills');
+  await mkdir(join(skillsRoot, 'short-skill'), { recursive: true });
+  await mkdir(join(skillsRoot, 'long-skill'), { recursive: true });
+  await writeFile(join(skillsRoot, 'short-skill', 'SKILL.md'), '# Short Skill\nFollow step A.\n');
+  await writeFile(join(skillsRoot, 'long-skill', 'SKILL.md'), `# Long Skill\n${'规则内容'.repeat(6000)}\n`);
+
+  const env = { HOME: root, PERCH_SKILLS_DIR: skillsRoot };
+  const shortRes = resolveWorkerSkills({ skills: ['short-skill'], env });
+  assert.equal(shortRes.items.length, 1);
+  assert.equal(shortRes.items[0].truncated, false);
+  assert.match(shortRes.items[0].block, /直接遵循无需重复读取 `SKILL\.md`/);
+  assert.match(shortRes.items[0].block, /references\//);
+  assert.doesNotMatch(shortRes.items[0].block, /因长度限制已截断/);
+
+  const longRes = resolveWorkerSkills({ skills: ['long-skill'], env });
+  assert.equal(longRes.items.length, 1);
+  assert.equal(longRes.items[0].truncated, true);
+  assert.match(longRes.items[0].block, /因长度限制已截断/);
+  assert.match(longRes.items[0].block, /已截断，完整内容请直接读取/);
+  assert.doesNotMatch(longRes.items[0].block, /无需重复读取 `SKILL\.md`/);
+});

@@ -87,6 +87,10 @@ function fixture(t) {
   const terminal = `
     import { appendFileSync } from 'node:fs';
     export { supportedTerminalKeys } from ${JSON.stringify(new URL('../terminal-input.mjs', import.meta.url).href)};
+    export async function launchNamedTern() {
+      appendFileSync(process.env.CALL_LOG, JSON.stringify(['unexpected-tern-launch']) + '\\n');
+      throw Error('Input commands must not launch a Tern pane');
+    }
     export async function sendTerminalInput({ pid, mode, text, enter, confirm }) {
       await confirm();
       appendFileSync(process.env.CALL_LOG, JSON.stringify(['terminal', pid, mode, text, enter]) + '\\n');
